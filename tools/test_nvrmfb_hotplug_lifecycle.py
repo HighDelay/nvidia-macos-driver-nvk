@@ -48,8 +48,9 @@ assert 'fBlackLutDeadline = 0' not in gamma
 assert standby.index('fDpyLost = false;') < standby.index('publishDisplayAudioProperties();')
 assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' in hotplug
 assert hotplug.index('IORecursiveLockUnlock(sl);', hotplug.index('const unsigned displayCount')) < hotplug.index('standby->activateStandby()')
-for method in ('applyMode(', 'flipToMemory(', 'setDisplayMode('):
+for method in ('applyMode(', 'setDisplayMode('):
     assert 'if (fStandby) return' in extract(src, 'NVRMNVDAFramebuffer::' + method)
+assert 'if (fStandby || fSubmissionFaulted) return false;' in extract(src, 'NVRMNVDAFramebuffer::flipToMemory(')
 assert 'if (fDpyLost) return kIOReturnSuccess;' in extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController(')
 vbl = extract(src, 'void NVRMNVDAFramebuffer::vblFire(')
 assert '!me->fStandby && me->fOwnsHead && me->fModeSet && !me->fDpyLost &&' in vbl
