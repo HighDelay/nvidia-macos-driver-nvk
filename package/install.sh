@@ -662,7 +662,8 @@ done
 # update wrote the file fresh and dropped them. Only driver knobs (NVMTL_/NVK_/NVRM_ with plain values) are kept.
 MYCONF_START='# --- my settings, kept on update ---'; MYCONF_END='# --- end my settings ---'
 [ ! -f "$GB/nvmtl/nvrm610.conf" ] || sed -n "/^$MYCONF_START\$/,/^$MYCONF_END\$/p" "$GB/nvmtl/nvrm610.conf" \
-  | grep -E "^($MYCONF_START|$MYCONF_END|(NVMTL|NVK|NVRM)_[A-Z0-9_]+=[A-Za-z0-9._-]{0,64})\$" > "$T/my-conf" || : > "$T/my-conf"
+  | grep -E -e "^($MYCONF_START|$MYCONF_END|(NVMTL|NVK|NVRM)_[A-Z0-9_]+=[A-Za-z0-9.,_-]{0,64})\$" \
+      -e '^NVMTL_SANDBOX_NVDEC=[[:blank:]A-Za-z0-9.,_-]{0,64}$' > "$T/my-conf" || : > "$T/my-conf"
 for b in NVMTLDriver.bundle nvmtl ${GLD_BUNDLE:+"$GLD_BUNDLE"}; do rm -rf "$GB/$b" && ditto "$HERE/Library/GPUBundles/$b" "$GB/$b" || die "无法复制 ${b}（从 ${BK} 恢复）"; done
 rm -rf "$GB/NVIDIAShared.bundle" || die "无法移除旧编译器组件（从 ${BK} 恢复）"
 [ -n "$GLD_BUNDLE" ] || rm -rf "$GB/NVKZinkGLDriver.bundle" || die "无法移除旧的可选 OpenGL 组件（从 $BK 恢复）"

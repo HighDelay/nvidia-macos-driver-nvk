@@ -7,7 +7,7 @@ SRC = (pathlib.Path(__file__).resolve().parents[1] / "package/install.sh").read_
 start = SRC.index("MYCONF_START=")
 end = SRC.index("if [ -d \"$EXT/NMXGPU.kext\" ]", start)
 block = SRC[start:end].replace(
-    'for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl ${GLD_BUNDLE:+"$GLD_BUNDLE"}; do rm -rf "$GB/$b" && ditto "$HERE/Library/GPUBundles/$b" "$GB/$b" || die "无法复制 ${b}（从 ${BK} 恢复）"; done',
+    'for b in NVMTLDriver.bundle nvmtl ${GLD_BUNDLE:+"$GLD_BUNDLE"}; do rm -rf "$GB/$b" && ditto "$HERE/Library/GPUBundles/$b" "$GB/$b" || die "无法复制 ${b}（从 ${BK} 恢复）"; done',
     'rm -rf "$GB/nvmtl" && cp -R "$HERE/Library/GPUBundles/nvmtl" "$GB/nvmtl"')
 assert "cp -R" in block, "the copy line moved: update this test's anchor"
 fails = []
@@ -42,6 +42,12 @@ for accounting in ("0", "1"):
     rc, out, log = run(f"{M0}\nNVMTL_GPU_ACCOUNTING={accounting}\n{M1}\n", "NVK_NEW=2\n")
     arm(f"GPU accounting choice {accounting} survives an update",
         rc == 0 and f"NVMTL_GPU_ACCOUNTING={accounting}\n" in out, log)
+for value in ("Stremio,IINA", "Stremio, My Player", ""):
+    choice = f"NVMTL_SANDBOX_NVDEC={value}\n"
+    user_block = f"{M0}\n{choice}{M1}\n"
+    rc, out, log = run(f"{M0}\nNVMTL_SANDBOX_NVDEC=Stremio;IINA\nNVMTL_BAD=a;b\n{choice}{M1}\n",
+                       "NVMTL_SANDBOX_NVDEC=Stremio\n")
+    arm(f"keeps decoder list {value!r} across an update", rc == 0 and out.endswith(user_block), out)
 rc, out, log = run(None, "NVK_NEW=2\n")
 arm("a first install (no old file) works", rc == 0 and out == "NVK_NEW=2\n", log)
 print(f"{len(fails)} failed")

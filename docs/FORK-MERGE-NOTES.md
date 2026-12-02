@@ -1,5 +1,49 @@
 # Retained fork changes for upstream merges
 
+## HighDelay NVK 3.0.5 integration
+
+The test merge uses the [3.0.5 release and update r2](https://github.com/HighDelay/nvidia-macos-driver-nvk/releases/tag/v3.0.5-nvk)
+as the package baseline and HighDelay main at `85661d44` for source.
+Preserve GeekAudio's private buffered scanout for eligible SDR heads. Route HDR
+and 10-bit heads through the upstream managed aperture copy. The IOGraphics
+DDC path completes requests once and releases the display gate during reply
+waits. Keep the native brightness and speaker controls, per-display timing
+limits and generation invalidation on disconnect. The sandbox decoder list
+and the existing single-Ampere QuickTime policy both remain available.
+
+## 16-bit compute buffer offsets
+
+Preserve scalar 16-bit array accesses when the Metal binding starts between
+Vulkan's 16-byte storage descriptor boundaries. The descriptor uses the
+aligned base and the shader adds the element offset from the existing address
+table. Keep storage bounds checks enabled for these pipelines and include the
+affected binding mask in descriptor reuse decisions.
+
+On RTX 2060 SUPER / Tahoe 26.7.3, the native compute probe passed 64 offset
+combinations with unchanged bytes around the destination. The previous driver
+passed one. A recorded vector map workload and live panning and zooming in
+Chrome and Edge passed with ANGLE Metal and Graphite enabled.
+
+## Display and translator build backports
+
+The 180-degree rotation path publishes scaling metadata while preserving the
+native raster dimensions, existing display overrides and the Surround
+exclusion. [Upstream rotation fix](https://github.com/nullmoth/nvidia-macos-driver/pull/681)
+
+The opt-in DDC/CI path publishes bus ID 0 per external framebuffer so IOGraphics
+can instantiate the interface. The native brightness slider and its retry
+worker are separate changes. [Upstream DDC/CI fix](https://github.com/nullmoth/nvidia-macos-driver/commit/190dcc18)
+
+Strictly verify the copied translator release build before accepting it as an
+input to packaging. [Upstream signature check](https://github.com/nullmoth/nvidia-macos-driver/pull/671)
+
+Use LLVM 21.1.8 with only the LLVM C API exported from the AIR runtime.
+The fork's earlier library crashed the isolated optimizer when Apple LLVM
+loaded first. The rebuilt library passed both load orders and the Metal
+render-feedback and sampler-array probes on RTX 2060 SUPER and Tahoe 26.7.3.
+Retain the packaged zstd dependency. Blender's other renderer and translator
+changes require separate qualification. [Upstream LLVM build](https://github.com/nullmoth/nvidia-macos-driver/pull/619)
+
 ## HighDelay NVK 3.0.4 integration
 
 This integration uses [v3.0.4-nvk at e419a973](https://github.com/HighDelay/nvidia-macos-driver-nvk/releases/tag/v3.0.4-nvk).
@@ -2081,14 +2125,17 @@ launcher setting is required.
 
 ## Wine component package imports, 2026-11-18
 
-Keep the shared DXVK/VKD3D fork-package importer in
+Keep the shared DXVK/VKD3D importer in
 `nvk/wine-macos/component_packages.py` and the symmetric archive/source inputs in
 `provider.py`. The developer bootstrap uses that same DXVK import path. Each
-component fork owns its runtime patch and compiler records; the driver verifies
-and bundles those artifacts without a second local patch or DLL build/strip step.
+component's records identify the verified archive and DLL pair. DXVK 3.2 comes
+from the official upstream archive. VKD3D imports its fork's patch and compiler
+records.
 Preserve archive pins, source/patch/license verification, complete matched x64
 pairs and atomic provider staging. The default inherits existing pairs and records;
-explicit inputs must retain both the DXVK fallback and VKD3D descriptor-set repairs.
+explicit inputs must retain the DXVK shared-resource and VKD3D descriptor-set
+repairs. DXVK 3.2 incorporates the former upstream. Verify the official pair's
+hashes and source revision. Retain the patch record for 3.1.1 providers.
 This tooling cleanup does not require replacing an installed provider or release.
 
 ## Native NVK runtime for Wine / DXVK
@@ -2102,7 +2149,7 @@ WSI/HDR/external-handle extensions and queries, the private staged IOSurface
 import, stable swapchain images and completion/lifetime rules from Minecraft.
 Resize of a valid drawable returns OUT_OF_DATE so Wine can recreate its chain.
 
-Keep the matched DXVK 3.1.1 shared-resource fallback repair, source/license records,
+Keep the matched DXVK 3.2 pair, source/license records,
 `dxvk.enableDescriptorBuffer = False` default, and paired DLL install/rollback
 journal. A rejected external-sharing request must not call an unavailable Win32
 export function. Do not advertise general GPU-handle sharing or fake successful
@@ -2116,8 +2163,8 @@ only; Wine downloads on first setup, while NVK and the matched DXVK pair come
 from the installed driver provider. Prefix DLL originals must
 remain restorable after a runtime update, including interrupted operations.
 
-YAAGL integration is maintained in HighDelay/yaagl-nvk, repaired DXVK in
-HighDelay/dxvk-nvk (`nvk-3.1.1`). YAAGL requires the installed driver provider;
+YAAGL integration is maintained in HighDelay/yaagl-nvk and the DXVK package in
+HighDelay/dxvk-nvk (`nvk-3.2`). YAAGL requires the installed driver provider;
 there is no bundled renderer fallback or separate DXVK download. Its private
 Wine archive is checksum-pinned and prepared without altering ordinary Wine.
 An identical DXVK pair can adopt the provider identity

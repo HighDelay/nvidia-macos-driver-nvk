@@ -92,7 +92,7 @@ void NVRMNVDAFramebuffer::surroundReplicate(struct NvKmsKapiRequestedModeSetConf
             head.modeSetConfig.colorBpc = member.fb->fDviModeValidation ?
                 NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8 : member.fb->fOutputBpc;
             head.modeSetConfig.colorFormat = member.fb->fDviModeValidation ? 0 : member.fb->fOutputFormat;
-            if (member.fb->fOutputRange) nvrmSetColorRange(head, member.fb->fOutputRange, 0);
+            if (member.fb->fOutputRange) nvrmSetColorRange(head, member.fb->fOutputRange);
         }
         head.cursorRequestedConfig.surface = nullptr;
         head.cursorRequestedConfig.flags.surfaceChanged = head.flags.modeChanged;
@@ -167,6 +167,9 @@ bool NVRMNVDAFramebuffer::switchSurround()
     if (!accepted) return false;
 
     fSurHome = {fSurf, fMode, fCurDT, fW, fH, fPitch, fRasterW, fRasterH, fCurTransform, fCurId, fHdrActive, fScan30};
+    fSurHomeWant30 = fScanWant30;
+    if (managesScanoutCopy()) ++fScanoutGeneration;
+    fSurHomeDepth = fModeDepth;
     fSurf = fFrontSurf = surface;
     fW = fRasterW = width;
     fH = fRasterH = height;
@@ -174,8 +177,9 @@ bool NVRMNVDAFramebuffer::switchSurround()
     fMode = fSur[0].mode;
     fCurDT = fSurTiming;
     fCurId = (IODisplayModeID)fSurTiming.detailedTimingModeID;
-    fHdrActive = fScan30 = fCurShownKnown = false;
+    fHdrActive = fScan30 = fScanWant30 = fCurShownKnown = false;
     fCurTransform = 0;
+    fModeDepth = 0;
     fModeSet = true;
     __atomic_store_n(&fSurActive, true, __ATOMIC_RELEASE);
     publishTimingCaps();
@@ -235,6 +239,9 @@ bool NVRMNVDAFramebuffer::releaseSurround()
     fCurId = fSurHome.id;
     fHdrActive = fSurHome.hdr;
     fScan30 = fSurHome.scan30;
+    fScanWant30 = fSurHomeWant30;
+    if (managesScanoutCopy()) ++fScanoutGeneration;
+    fModeDepth = fSurHomeDepth;
     fNDT = 0;
     fBootInDT = fModeSet = fSubmissionSeen = fSubmissionFaulted = false;
     __atomic_store_n(&fSurActive, false, __ATOMIC_RELEASE);

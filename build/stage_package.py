@@ -21,15 +21,23 @@ PLUGIN = Path("Library/GPUBundles/NVMTLDriver.bundle")
 RUNTIME = Path("Library/GPUBundles/nvmtl")
 TRANSLATOR = RUNTIME / "libnvmtl_translate.dylib"
 BUNDLED_TRANSLATOR = PLUGIN / "Contents/MacOS/libnvmtl_translate.dylib"
+AIR_RUNTIME = PLUGIN / "Contents/MacOS/air-runtime"
+AIR_RUNTIME_LICENSE = PLUGIN / "Contents/Resources/air-runtime/LLVM-LICENSE.txt"
 FRAMEBUFFER = Path("Library/Extensions/NVRMFB.kext")
 NVRM = Path("Library/Extensions/NVRM.kext")
 AGDC = Path("Library/Extensions/NVRMAGDC.kext")
 ACCEL = {v: Path("Library/NullMoth/kexts") / v / "NVAccel.kext" for v in ("15", "26")}
+ACTIVE_ACCEL = Path("Library/Extensions/NVAccel.kext")
+NATIVE_GLD = "NVKZinkGLDriver"
 MINECRAFT = RUNTIME / "minecraft"
 WINE = RUNTIME / "wine"
 VIDEO_RECORDS = RUNTIME / "video"
 VIDEO_ADDON = PLUGIN / "Contents/MacOS/libnvencvt.dylib"
 SEQUOIA_RUNTIME_MINIMUM = "15.5"
+MODESET_ABI = b"nvrm-modeset-abi:620.70.06:130:1088:4228\0"
+# The published v3.0.5 core was verified to read these fields at the matching
+# offsets. Its binary predates the embedded ABI marker.
+V305_NVRM_SHA256 = "d9de450b312982a72add805eb64ef11f29e5ed62624de5c2bab5ad189f77da0e"
 
 
 def require(condition, message):
@@ -86,6 +94,37 @@ def bundle(path, executable):
     require(info.get("CFBundleExecutable") == executable, "unexpected bundle executable: " + str(path))
 
 
+def validate_modeset_abi(root):
+    framebuffer = root / FRAMEBUFFER / "Contents/MacOS/NVRMFB"
+    core = root / NVRM / "Contents/MacOS/NVRM"
+    regular(framebuffer)
+    regular(core)
+    require(MODESET_ABI in framebuffer.read_bytes(),
+            "NVRMFB lacks the patched NVIDIA modeset ABI. Rebuild it with the fork's patched headers.")
+    require(MODESET_ABI in core.read_bytes() or digest(core) == V305_NVRM_SHA256,
+            "NVRM does not match the patched NVRMFB modeset ABI. Rebuild the pair using the same patched headers.")
+
+
+def native_gld_metadata(info):
+    personalities = info.get("IOKitPersonalities", {})
+    accelerator = {**personalities.get("NVAccel", {}), "IOGLBundleName": NATIVE_GLD}
+    return {**info, "IOKitPersonalities": {**personalities, "NVAccel": accelerator}}
+
+
+def validate_native_gld(root):
+    if not (root / "Library/GPUBundles" / f"{NATIVE_GLD}.bundle").is_dir():
+        return
+    for path in (ACTIVE_ACCEL, *ACCEL.values()):
+        plist = root / path / "Contents/Info.plist"
+        regular(plist)
+        info = plistlib.loads(plist.read_bytes())
+        driver = info.get("IOKitPersonalities", {}).get("NVAccel", {})
+        require(driver.get("IOGLBundleName") == NATIVE_GLD, f"Native Zink selection missing from {path}")
+    probe = root / RUNTIME / "zink/gld_bundle_probe"
+    regular(probe)
+    require(os.access(probe, os.X_OK), "Native GLD lookup checker is not executable")
+
+
 def preserve_kext_release_metadata(target, original):
     """Retain fork personalities while carrying the matched release's identity."""
     target_plist = target / "Contents/Info.plist"
@@ -104,6 +143,12 @@ def preserve_kext_release_metadata(target, original):
         dependencies = dict(current.get("OSBundleLibraries", {}))
         dependencies.update(release["OSBundleLibraries"])
         merged["OSBundleLibraries"] = dependencies
+    if release.get("CFBundleIdentifier") == "com.nullmoth.NVAccel":
+        driver = release.get("IOKitPersonalities", {}).get("NVAccel", {})
+        if driver.get("IOGLBundleName") == NATIVE_GLD:
+            require("NVAccel" in current.get("IOKitPersonalities", {}),
+                    "replacement accelerator is missing its NVIDIA personality")
+            merged = native_gld_metadata(merged)
     if merged != current:
         target_plist.write_bytes(plistlib.dumps(merged, sort_keys=False))
         run("codesign", "--force", "--sign", "-", "--timestamp=none", target)
@@ -224,6 +269,11 @@ def video_default_config(text):
     for key, description in defaults:
         if not re.search(rf"^\s*{key}\s*=", text, re.M):
             text = text.rstrip("\n") + f"\n\n# {description}\n{key}=1\n"
+    # Sandboxed players decode out of process and are told there is no hardware decoder. Each app listed here
+    # registers the decoders itself; QuickTime's picture froze that way, so there is no wildcard.
+    if not re.search(r"^\s*NVMTL_SANDBOX_NVDEC\s*=", text, re.M):
+        text = (text.rstrip("\n") + "\n\n# Sandboxed apps, by process name, that may decode video on the GPU in their own process."
+                "\n# Separate names with commas. Leave empty to disable.\nNVMTL_SANDBOX_NVDEC=Stremio\n")
     return text
 
 
@@ -245,6 +295,34 @@ def stage_video_runtime(root, video, files):
     conf.chmod(0o644)
     run("codesign", "--force", "--sign", "-", "--timestamp=none", root / PLUGIN)
     run("codesign", "--verify", "--strict", root / PLUGIN)
+
+
+def stage_air_runtime(root, build):
+    library = build / "air-runtime/libLLVM.dylib"
+    build_zstd = build / "air-runtime/libzstd.1.dylib"
+    inherited_zstd = root / AIR_RUNTIME / build_zstd.name
+    license_file = build / "LICENSE.txt"
+    regular(license_file)
+    runtime_dir = root / AIR_RUNTIME
+    require(runtime_dir.resolve() == runtime_dir, "AIR runtime directory uses a symlink")
+    for path in (library, build_zstd, inherited_zstd):
+        regular(path)
+        run("lipo", path, "-verify_arch", "x86_64")
+        run("codesign", "--verify", "--strict", path)
+    run(sys.executable, REPO / "build/check_air_runtime.py", library)
+    require("@loader_path/libzstd.1.dylib" in run("otool", "-L", library).stdout,
+            "AIR runtime lacks the packaged zstd dependency")
+    # The builder may re-sign its zstd copy. Keep the packaged dependency
+    # and require the same Mach-O build identity.
+    built_uuid = run("xcrun", "dwarfdump", "--uuid", build_zstd).stdout.split()[:3]
+    inherited_uuid = run("xcrun", "dwarfdump", "--uuid", inherited_zstd).stdout.split()[:3]
+    require(len(built_uuid) == 3 and built_uuid == inherited_uuid,
+            "AIR runtime zstd differs from the packaged dependency")
+    license_dir = (root / AIR_RUNTIME_LICENSE).parent
+    require(license_dir.resolve() == license_dir, "AIR runtime license directory uses a symlink")
+    license_dir.mkdir(parents=True, exist_ok=True)
+    replace_file(library, root / AIR_RUNTIME / library.name)
+    replace_file(license_file, root / AIR_RUNTIME_LICENSE)
 
 
 def validate_minecraft_runtime(root, checker):
@@ -325,6 +403,15 @@ def validate_wine_frontend(root, record_name="FRONTEND-BUILD.json"):
     return record
 
 
+def dxvk_records(dxvk):
+    require(isinstance(dxvk, dict), "missing DXVK identity")
+    if dxvk.get("version") == "3.1.1+nvk-shared-fallback":
+        return ("DXVK-BUILD.json", "dxvk/source-changes.patch")
+    require(dxvk.get("version") == "3.2" and dxvk.get("modified") is False and "patch" not in dxvk,
+            "Wine/NVK needs a qualified DXVK pair")
+    return ("DXVK-BUILD.json",)
+
+
 def validate_wine_runtime(root, checker):
     require(root.is_dir() and not root.is_symlink(), "missing Wine/NVK provider directory")
     validate_links(root.resolve())
@@ -335,14 +422,13 @@ def validate_wine_runtime(root, checker):
             and "wine" not in fields, "stage a compact provider, not a bundled Wine installation")
     require(fields.get("platform") == {"os": "macos", "arch": "x86_64", "minimum_macos": "15.5"},
             "incompatible Wine/NVK provider platform")
-    require(fields.get("dxvk", {}).get("version") == "3.1.1+nvk-shared-fallback",
-            "Wine/NVK requires the repaired DXVK pair")
     require(fields.get("launch_defaults", {}).get("DXVK_CONFIG") == "dxvk.enableDescriptorBuffer = False",
             "Wine/NVK descriptor-set default is missing")
     required = {"lib/libnvk_wine.dylib", "lib/libnvk_renderer.dylib", "bin/nvk-runtime",
-                "dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll", "dxvk/source-changes.patch", "DXVK-BUILD.json",
+                "dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll",
                 "LICENSES/frontend-PolyForm-Noncommercial-1.0.0.txt", "LICENSES/DXVK-zlib.txt",
                 "LICENSES/Mesa-license.rst", "LICENSES/Wine-LGPL-2.1.txt"}
+    required.update(dxvk_records(fields.get("dxvk")))
     if fields.get("vkd3d") is not None:
         require(isinstance(fields["vkd3d"], dict) and fields["vkd3d"].get("version") == "3.1",
                 "unexpected vkd3d-proton version")
@@ -475,6 +561,7 @@ def stage(args):
     if video:
         video = video.resolve(strict=True)
     video_files = validate_video_runtime(video) if video else ()
+    air_runtime = getattr(args, "air_runtime", None)
     inherited_video = not video and (base / VIDEO_RECORDS / "NVENC-BUILD.json").exists()
     if inherited_video:
         validate_video_runtime(base, inherited=True)
@@ -501,7 +588,7 @@ def stage(args):
             shutil.rmtree(destination)
             shutil.copytree(accelerator, destination, symlinks=True)
         if accelerators["26"]:
-            active = work / "Library/Extensions/NVAccel.kext"
+            active = work / ACTIVE_ACCEL
             if active.exists():
                 bundle(active, "NVAccel")
                 shutil.rmtree(active)
@@ -517,7 +604,7 @@ def stage(args):
         replace_file(plist, work / FRAMEBUFFER / "Contents/Info.plist")
         # Build templates and reused bundles may carry older versions. Keep
         # per-OS release metadata without replacing the fork's personalities.
-        for relative in (*ACCEL.values(), NVRM, FRAMEBUFFER, AGDC, Path("Library/Extensions/NVAccel.kext")):
+        for relative in (*ACCEL.values(), NVRM, FRAMEBUFFER, AGDC, ACTIVE_ACCEL):
             if (work / relative).is_dir() and (base / relative).is_dir():
                 preserve_kext_release_metadata(work / relative, base / relative)
         for source, relative in replacements:
@@ -558,9 +645,11 @@ def stage(args):
                     "bundled translator link must point to the canonical nvmtl translator")
         elif bundled.exists():
             replace_file(work / TRANSLATOR, bundled)
+        if air_runtime is not None:
+            stage_air_runtime(work, air_runtime.resolve(strict=True))
         if video or inherited_video:
             stage_video_runtime(work, video, video_files)
-        elif air_dis is not None:
+        elif air_dis is not None or air_runtime is not None:
             run("codesign", "--force", "--sign", "-", "--timestamp=none", work / PLUGIN)
             run("codesign", "--verify", "--strict", work / PLUGIN)
         # install.sh chooses the OS variant. Refresh only replaced variants.
@@ -572,6 +661,8 @@ def stage(args):
         for name in ("install.sh", "uninstall.sh"):
             (work / name).chmod(0o755)
         validate_links(work)
+        validate_native_gld(work)
+        validate_modeset_abi(work)
         write_manifest(work)
         require(not output.exists() and not output.is_symlink(), "output appeared while staging; refusing to replace it")
         work.rename(output)
@@ -595,6 +686,7 @@ def main():
     parser.add_argument("--plugin", type=Path, help="NVMTLDriver executable (default: current-commit release output)")
     parser.add_argument("--translator", type=Path, help="libnvmtl_translate.dylib (default: out/translator Intel release)")
     parser.add_argument("--air-dis", type=Path, help="matched signed nvmtl-air-dis fallback; required by the 2.9 loader unless already in the base")
+    parser.add_argument("--air-runtime", type=Path, help="isolated LLVM build from build/build_air_runtime.sh")
     parser.add_argument("--nvrm", type=Path, help="optional complete rebuilt NVRM.kext with matching NVIDIA core and firmware")
     parser.add_argument("--framebuffer-plist", type=Path, help="NVRMFB Info.plist (default: this checkout's PR #131 plist)")
     parser.add_argument("--framebuffer", type=Path, help="optional complete rebuilt NVRMFB.kext; uses its plist unless overridden")

@@ -30,6 +30,7 @@ HARNESS = r'''
 #include "nv_iop_pixel.h"
 #include "panel_bridge_abi.h"
 #include "nvrm_vram_abi.h"
+#include "nvrm_copy_present.h"
 #include "nvrm_gopfb.h"
 #include "nm_gopfb.h"
 using IOReturn = int;
@@ -98,15 +99,41 @@ struct IOAccelDisplayPipeTransaction2 {
     IOSurface *getPlaneIOSurface(unsigned, unsigned) { return surface; }
     OSObject *getPlaneResource(unsigned, unsigned) { return resource; }
 };
+static OSObject *const kOSBooleanTrue = nullptr;
 struct IOService : OSObject {
+    OSObject *getProperty(const char *) { return nullptr; }
     bool intel = false, gop = false, blocked = false, legacy = false, leased = false;
     int begins = 0, ends = 0, cancels = 0;
+    unsigned reports = 0;
+    unsigned managedCopies = 0;
+    unsigned *managedTarget = nullptr;
+    unsigned managedPitch = 0;
+    IOReturn managedResult = kIOReturnSuccess;
     unsigned completed = NMINTELFB_CANCEL;
     IOReturn endResult = kIOReturnSuccess;
     NMIntelFBFrame frame = {};
     bool metaCast(const char *name) { return (intel && !strcmp(name, "NMIntelFB")) || (gop && !strcmp(name, NVRM_GOP_PANEL)); }
     virtual IOReturn copyFrame(const NvrmGopCopy *) { assert(false); return kIOReturnUnsupported; }
     IOReturn callPlatformFunction(const OSSymbol *s, bool, void *p, void *, void *, void *) {
+        if (!strcmp(s->name, NVRM_VRAM_FN_COPY_SCANOUT)) {
+            const auto *q = static_cast<const NVRMScanoutCopy *>(p);
+            assert(managedTarget && !intel && !gop && q->version == NVRM_VRAM_ABI_VERSION);
+            assert(q->generation == 37 && q->format == NV_IOP_FMT_L10R);
+            ++managedCopies;
+            if (managedResult != kIOReturnSuccess) return managedResult;
+            for (unsigned y = 0; y < q->height; ++y)
+                nv_iop_convert_row(managedTarget + y * (managedPitch / 4),
+                                   q->pixels + y * (q->pitch / 4), q->width, q->format, false);
+            return kIOReturnSuccess;
+        }
+        if (!strcmp(s->name, NVRM_VRAM_FN_FRAME_READY)) {
+            assert(!intel && !gop);
+            const auto *q = static_cast<const NVRMVramRequest *>(p);
+            assert(q->flags & NVRM_VRAM_SCANOUT_REPORT_FRAME);
+            assert(*static_cast<const unsigned *>(q->kva) == 0xff000000);
+            ++reports;
+            return kIOReturnSuccess;
+        }
         if (!strcmp(s->name, NVRM_GOP_COPY)) {
             assert(gop);
             return copyFrame(static_cast<const NvrmGopCopy *>(p));
@@ -168,6 +195,7 @@ static bool nvAccelSurfCopyReady(IOSurface *, unsigned head, bool strict) {
 static bool nvAccelIopFlip(IOService *fb, unsigned, IOSurface *s, void *) {
     return allowFlip && !fb->intel && !fb->gop && s->fmt == NV_IOP_FMT_BGRA;
 }
+static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *) { return kIOReturnUnsupported; }
 static void nvAccelIopHome(IOService *, unsigned) { ++homes; }
 @@LEASE@@
 enum NVIntelCopyResult { kIntelNoCopy, kIntelCpuCopy, kIntelGpuCopy, kIntelHeld, kIntelUncertain };
@@ -190,6 +218,7 @@ int main(int argc, char **argv) {
     const bool bgra = test.find("bgra") != std::string::npos || test == "resource";
     const bool intel = test.find("intel") != std::string::npos;
     const bool gop = test.compare(0, 4, "gop-") == 0;
+    const bool managed = test == "managed-copy" || test == "managed-stale";
     const std::string kind = test.compare(0, 6, "intel-") == 0 ? test.substr(6) : test;
     NMGopFB fb; fb.intel = intel; fb.gop = gop;
     if (test == "intel-blocked") fb.blocked = true;
@@ -217,6 +246,14 @@ int main(int argc, char **argv) {
     NVAccel a; a.fb = &fb;
     a.scanout.kva = dst.data() + 1; a.scanout.width = s.width;
     a.scanout.height = s.height; a.scanout.pitch = dpitch;
+    if (test == "hdr-copy" || test == "hdr-copy-wrong-dimensions")
+        a.scanout.flags = NVRM_VRAM_SCANOUT_REPORT_FRAME;
+    if (managed) {
+        a.scanout.flags = NVRM_VRAM_SCANOUT_MANAGED_COPY | NVRM_VRAM_SCANOUT_REPORT_FRAME;
+        a.scanout.allocationCookie = 37;
+        fb.managedTarget = dst.data() + 1;
+        fb.managedPitch = dpitch;
+    }
     IOMemoryMap panelMap{dst.data() + 1, dpr * s.height * sizeof(unsigned)};
     fb.fSurfMap = &panelMap;
     fb.fGeometry = {0, 0, panelMap.length, 0, 0, s.width, s.height, dpitch};
@@ -235,7 +272,10 @@ int main(int argc, char **argv) {
     if (test == "missing-descriptor") { s.md = nullptr; expected = kIOReturnNoMemory; }
     if (test == "short-destination") { a.scanout.pitch = 16; expected = kIOReturnBadArgument; }
     if (kind == "unaligned-destination") { a.scanout.pitch = 23; fb.frame.pitch = 23; expected = kIOReturnBadArgument; }
-    if (test == "wrong-dimensions") { ++a.scanout.width; expected = kIOReturnBadArgument; }
+    if (test == "wrong-dimensions" || test == "hdr-copy-wrong-dimensions") {
+        ++a.scanout.width;
+        expected = kIOReturnBadArgument;
+    }
     if (test == "missing-destination") { a.scanout.kva = nullptr; expected = kIOReturnNotReady; }
     if (test == "source-not-current") { current = false; copied = false; }
     if (test == "intel-not-ready") { ready = false; copied = false; }
@@ -246,6 +286,7 @@ int main(int argc, char **argv) {
     if (test == "gop-stopped") { fb.fStopping = true; fb.fSurfMap = nullptr; copied = false; }
     if (test == "gop-wrong-size") { ++fb.fGeometry.width; expected = kIOReturnBadArgument; }
     if (test == "intel-blocked" || test == "bgra-flip" || directDone) copied = false;
+    if (test == "managed-stale") { fb.managedResult = kIOReturnNotReady; copied = false; }
     if (expected != kIOReturnSuccess) copied = false;
     NVDisplayPipe pipe;
     NVVidMemory memory; memory.fKva = md.address; memory.fBytes = md.length;
@@ -258,6 +299,8 @@ int main(int argc, char **argv) {
                                      test == "resource" ? &resource : nullptr};
     const IOReturn result = pipe.performTransaction(&txn);
     CHECK(result == expected);
+    CHECK(fb.reports == (test == "hdr-copy" ? 1u : 0u));
+    CHECK(fb.managedCopies == (managed ? 1u : 0u));
     CHECK(src == original);
     CHECK(dst.front() == guard && dst.back() == guard);
     if (copied) {
@@ -278,7 +321,7 @@ int main(int argc, char **argv) {
     }
     if (!bgra) CHECK(memcpyCalls == 0);
     if (test == "bgra-flip") CHECK(waits == 0 && copyChecks == 0 && homes == 0 && gCntIopOk == 1);
-    if (copied && !bgra) CHECK(waits == 1 && copyChecks == 1 && homes == (gop ? 0 : 1));
+    if (copied && !bgra) CHECK(waits == 1 && copyChecks == 1 && homes == (gop || managed ? 0 : 1));
     if (gop) CHECK(!fb.lock.held && gCntIopOkHead[kNvrmGopSlot] == copied);
     pipe.iopDropSources();
     CHECK(md.wired == 0 && md.refs == 1 && fb.refs == 1);
@@ -288,7 +331,8 @@ int main(int argc, char **argv) {
 '''
 
 CASES = (
-    "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
+    "l10r", "l10r-exact", "source-wide", "l10r-flip-refused", "hdr-copy", "hdr-copy-wrong-dimensions",
+    "managed-copy", "managed-stale",
     "bgra", "bgra-flip", "resource", "intel-bgra", "intel-bgra-direct",
     "intel", "intel-memcpy", "intel-direct", "intel-legacy", "intel-finish-refused",
     "unknown-format", "short-source", "unaligned-source", "zero-width", "oversized-width",

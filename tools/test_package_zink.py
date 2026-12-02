@@ -87,6 +87,8 @@ class PackageZinkTests(unittest.TestCase):
     def bundle(self, path, name):
         self.put(path / 'Contents/Info.plist', plistlib.dumps({'CFBundleExecutable': name}))
         marker = b'\0nmintelfb-frame-abi:2\0' if name in ('NVAccel','NMIntelFB') else b''
+        if name in ('NVRM', 'NVRMFB'):
+            marker = pkg.base_tools.MODESET_ABI
         self.put(path / 'Contents/MacOS' / name, b'base executable ' + name.encode() + marker)
 
     @staticmethod
@@ -387,6 +389,7 @@ class PackageZinkTests(unittest.TestCase):
                     NVKZinkDiagnosticOnly=diagnostic)
         info.write_bytes(plistlib.dumps(data))
         self.put(self.zink / 'gld_bundle_probe', b'lookup checker')
+        (self.zink / 'gld_bundle_probe').chmod(0o755)
         record(self.zink,'gld')
         self.zink_original = self.snapshot(self.zink)
 

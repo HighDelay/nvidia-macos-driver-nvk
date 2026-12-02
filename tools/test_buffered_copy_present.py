@@ -108,6 +108,7 @@ struct NVRMNVDAFramebuffer {
     NVRMHeadGateState &primaryGate() { return headGate; }
     bool fHidden = false, fSurActive = false, fSurBuilding = false;
     bool fSurQuarantined = false, fHdrActive = false, fScan30 = false;
+    bool managesScanoutCopy() const { return fHdrActive || fScan30; }
     bool copyPresentSupported() const;
     bool rmGpuReady() { return true; }
     bool waitFlipDone(unsigned us) { assert(us == 0); return statusAvailable && !pending; }

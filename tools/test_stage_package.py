@@ -111,13 +111,14 @@ class StagePackage(unittest.TestCase):
         self.assertEqual((self.output / STAGE.VIDEO_ADDON).read_bytes(), library.read_bytes())
         conf = (self.output / STAGE.RUNTIME / "nvrm610.conf").read_text()
         self.assertIn("NVMTL_WEBKIT_NVDEC=1\n", conf)
+        self.assertIn("\nNVMTL_SANDBOX_NVDEC=Stremio\n", conf)
         self.assertIn("NVMTL_NVENCVT=OBS\n", conf)
         self.assertNotIn("NVMTL_NVENCVT=1\n", conf)
         self.assert_manifest(self.output)
         self.assert_unchanged()
 
     def test_reused_addon_preserves_safari_optout(self):
-        config = b"NVMTL_NVENCVT=1\nNVMTL_WEBKIT_NVDEC=0\n"
+        config = b"NVMTL_NVENCVT=1\nNVMTL_WEBKIT_NVDEC=0\nNVMTL_SANDBOX_NVDEC=\n"
         self.add_inherited_video_runtime(config)
         self.stage()
         self.assertEqual((self.output / STAGE.RUNTIME / "nvrm610.conf").read_bytes(), config)
@@ -143,6 +144,8 @@ class StagePackage(unittest.TestCase):
 
     def make_bundle(self, path, name, data):
         self.put(path / "Contents/Info.plist", plistlib.dumps({"CFBundleExecutable": name, "CFBundleIdentifier": "com.nullmoth." + name}))
+        if name in ("NVRM", "NVRMFB"):
+            data += STAGE.MODESET_ABI
         self.put(path / "Contents/MacOS" / name, data)
         return path
 
@@ -243,7 +246,8 @@ class StagePackage(unittest.TestCase):
             self.assertEqual((self.output / STAGE.ACCEL[major] / "Contents/MacOS/NVAccel").read_bytes(), expected)
         self.assertEqual(self.snapshot(self.output / STAGE.ACCEL["15"].parent),
                          self.snapshot(self.base / STAGE.ACCEL["15"].parent))
-        self.assertEqual((self.output / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").read_bytes(), b"upstream binary")
+        self.assertEqual((self.output / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").read_bytes(),
+                         (self.base / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").read_bytes())
         self.assertEqual((self.output / STAGE.RUNTIME / "libvulkan_nouveau.dylib").read_bytes(), b"old NVK")
         self.assert_manifest(self.output / STAGE.ACCEL["26"].parent)
         self.assert_manifest(self.output)
@@ -268,15 +272,39 @@ class StagePackage(unittest.TestCase):
     def test_both_os_accelerators_are_replaced_and_have_independent_manifests(self):
         self.args.accel_15 = self.make_bundle(self.build / "15/NVAccel.kext", "NVAccel", b"Sequoia accelerator")
         self.args.accel_26 = self.make_bundle(self.build / "26/NVAccel.kext", "NVAccel", b"Tahoe accelerator")
-        self.make_bundle(self.base / "Library/Extensions/NVAccel.kext", "NVAccel", b"old active accelerator")
+        self.make_bundle(self.base / STAGE.ACTIVE_ACCEL, "NVAccel", b"old active accelerator")
+        self.make_bundle(self.base / "Library/GPUBundles/NVKZinkGLDriver.bundle", "NVKZinkGLDriver", b"native GLD")
+        self.put(self.base / STAGE.RUNTIME / "zink/gld_bundle_probe", b"lookup checker").chmod(0o755)
+        accelerators = (STAGE.ACTIVE_ACCEL, *STAGE.ACCEL.values())
+        for relative in accelerators:
+            path = self.base / relative / "Contents/Info.plist"
+            data = plistlib.loads(path.read_bytes())
+            data["IOKitPersonalities"] = {"NVAccel": {"IOGLBundleName": "NVKZinkGLDriver"}}
+            path.write_bytes(plistlib.dumps(data))
+        for target in (self.args.accel_15, self.args.accel_26):
+            path = target / "Contents/Info.plist"
+            data = plistlib.loads(path.read_bytes())
+            data["IOKitPersonalities"] = {"NVAccel": {"IOClass": "NVAccel", "IOMatchCategory": "new match"}}
+            path.write_bytes(plistlib.dumps(data))
         self.seal_base()
         self.stage()
         for major, expected in (("15", b"Sequoia accelerator"), ("26", b"Tahoe accelerator")):
             self.assertEqual((self.output / STAGE.ACCEL[major] / "Contents/MacOS/NVAccel").read_bytes(), expected)
             self.assert_manifest(self.output / STAGE.ACCEL[major].parent)
-        self.assertEqual((self.output / "Library/Extensions/NVAccel.kext/Contents/MacOS/NVAccel").read_bytes(), b"Tahoe accelerator")
+        self.assertEqual((self.output / STAGE.ACTIVE_ACCEL / "Contents/MacOS/NVAccel").read_bytes(), b"Tahoe accelerator")
+        for relative in accelerators:
+            data = plistlib.loads((self.output / relative / "Contents/Info.plist").read_bytes())
+            self.assertEqual(data["IOKitPersonalities"]["NVAccel"], {
+                "IOClass": "NVAccel", "IOMatchCategory": "new match", "IOGLBundleName": "NVKZinkGLDriver"
+            })
         self.assert_manifest(self.output)
         self.assert_unchanged()
+        plist = self.output / STAGE.ACCEL["26"] / "Contents/Info.plist"
+        plist.write_bytes((self.args.accel_26 / "Contents/Info.plist").read_bytes())
+        STAGE.write_manifest(self.output / STAGE.ACCEL["26"].parent)
+        STAGE.write_manifest(self.output)
+        with self.assertRaisesRegex(ValueError, "Native Zink selection missing"):
+            STAGE.validate_native_gld(self.output)
 
     def test_nvrm_replacement_removes_stale_resources_and_retains_release_dependencies(self):
         self.args.nvrm = self.make_bundle(self.build / "NVRM.kext", "NVRM", b"rebuilt RM core")
@@ -288,7 +316,7 @@ class StagePackage(unittest.TestCase):
         self.seal_base()
         self.stage()
         target = self.output / STAGE.NVRM
-        self.assertEqual((target / "Contents/MacOS/NVRM").read_bytes(), b"rebuilt RM core")
+        self.assertEqual((target / "Contents/MacOS/NVRM").read_bytes(), b"rebuilt RM core" + STAGE.MODESET_ABI)
         self.assertFalse((target / "Contents/stale-resource").exists())
         self.assertEqual(plistlib.loads((target / "Contents/Info.plist").read_bytes()), info)
         self.assert_manifest(self.output)
@@ -422,6 +450,22 @@ class StagePackage(unittest.TestCase):
         self.args.framebuffer = self.make_bundle(self.build / "NVRMFB.kext", "NVRMFB", b"ARM64-only framebuffer")
         self.seal_base()
         with self.assertRaisesRegex(ValueError, "lipo failed"):
+            self.stage()
+        self.assertFalse(self.output.exists())
+        self.assert_unchanged()
+
+    def test_unmarked_inherited_framebuffer_is_rejected_even_with_valid_checksums(self):
+        (self.base / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").write_bytes(b"stock ABI")
+        self.seal_base()
+        with self.assertRaisesRegex(ValueError, "NVRMFB lacks the patched NVIDIA modeset ABI"):
+            self.stage()
+        self.assertFalse(self.output.exists())
+        self.assert_unchanged()
+
+    def test_marked_framebuffer_cannot_use_an_unverified_core(self):
+        (self.base / STAGE.NVRM / "Contents/MacOS/NVRM").write_bytes(b"different NVRM core")
+        self.seal_base()
+        with self.assertRaisesRegex(ValueError, "NVRM does not match"):
             self.stage()
         self.assertFalse(self.output.exists())
         self.assert_unchanged()
