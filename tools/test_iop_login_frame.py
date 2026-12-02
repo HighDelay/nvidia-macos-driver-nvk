@@ -205,6 +205,11 @@ static unsigned nvSurfWriterCurrent(unsigned sid) {
     assert(sid == 77);
     return ++writerReads == 2 && changeWriter ? 18 : 17;
 }
+static unsigned nvSurfWriterCandidate(unsigned sid) { return nvSurfWriterCurrent(sid); }
+static unsigned nvSurfWriterForCopy(unsigned sid, unsigned queuedWriter) {
+    assert(sid == 77);
+    return queuedWriter;
+}
 static bool nvSurfWaitReady(unsigned id) { assert(id == 77); ++waits; return ready; }
 static bool nvAccelSurfCopyReady(IOSurface *, unsigned head, bool strict) {
     const bool expectedStrict = head == kNvrmGopSlot || (NVAccel::gAccel && NVAccel::gAccel->fb->buffered);

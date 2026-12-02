@@ -22,6 +22,8 @@ void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropp
 #import <objc/runtime.h>
 #import <objc/message.h>
 static pthread_mutex_t g_nvmtl_frame_trace_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMapTable *g_nvmtl_frame_queue_ids;
+static uint64_t g_nvmtl_frame_next_queue_id;
 
 static int nvmtl_frame_trace_mode(void) {
     static int mode; static dispatch_once_t once;
@@ -93,6 +95,19 @@ static uint64_t nvmtl_frame_cb_id(NVMTLCommandBuffer *cb) {
     return id;
 }
 uint64_t nvmtl_frame_trace_command_buffer_id(NVMTLCommandBuffer *cb) { return nvmtl_frame_cb_id(cb); }
+uint64_t nvmtl_frame_trace_queue_id(NVMTLCommandBuffer *cb) {
+    if (!nvmtl_frame_trace_on() || !cb || !cb->_queue) return 0;
+    pthread_mutex_lock(&g_nvmtl_frame_trace_lock);
+    if (!g_nvmtl_frame_queue_ids) g_nvmtl_frame_queue_ids = [NSMapTable weakToStrongObjectsMapTable];
+    NSNumber *value = [g_nvmtl_frame_queue_ids objectForKey:cb->_queue];
+    if (!value) {
+        value = @(++g_nvmtl_frame_next_queue_id);
+        [g_nvmtl_frame_queue_ids setObject:value forKey:cb->_queue];
+    }
+    const uint64_t queueID = value.unsignedLongLongValue;
+    pthread_mutex_unlock(&g_nvmtl_frame_trace_lock);
+    return queueID;
+}
 void nvmtl_frame_trace_submit(NVMTLCommandBuffer *cb, NSUInteger part, uint64_t submitSeq) {
     if (!nvmtl_frame_trace_on() || !cb || !submitSeq) return;
     pthread_mutex_lock(&g_nvmtl_frame_trace_lock);
@@ -106,6 +121,41 @@ static uint64_t nvmtl_frame_next_draw(NVMTLCommandBuffer *cb) {
 static NVMTLTexture *nvmtl_frame_root_texture(NVMTLTexture *t) {
     while (t && t->_parent) t = t->_parent;
     return t;
+}
+
+static BOOL nvmtl_frame_surface_traceable(NVMTLTexture *root) {
+    root = nvmtl_frame_root_texture(root);
+    // The Metal view format can differ from the IOSurface's actual backing format.
+    // Read the FourCC only after the caller has enabled tracing.
+    return root && root->_surf && root->_i.bpp == 4 && IOSurfaceGetPixelFormat(root->_surf) == 0x42475241u; // 'BGRA'
+}
+BOOL nvmtl_frame_trace_surface_handoff_identity(NVMTLTexture *texture, uint32_t *surfaceID, uint32_t *plane,
+                                                 uintptr_t *backing, uint32_t *route) {
+    if (!nvmtl_frame_trace_on()) return NO;
+    NVMTLTexture *root = nvmtl_frame_root_texture(texture);
+    if (!nvmtl_frame_surface_traceable(root) || !root->_vramOn || root->_surfaceLinear.img || !root->_vramBuf.mem) return NO;
+    if (surfaceID) *surfaceID = (uint32_t)IOSurfaceGetID(root->_surf);
+    if (plane) *plane = (uint32_t)root->_plane;
+    if (backing) *backing = (uintptr_t)root->_vramBuf.mem;
+    if (route) *route = 1u; // exact imported shared-VRAM backing; staging/private images cannot join this epoch
+    return YES;
+}
+BOOL nvmtl_frame_trace_part_surface_input(NVMTLCommandBuffer *cb, NSUInteger part, NVMTLTexture *texture) {
+    if (!nvmtl_frame_trace_on() || !cb || !texture) return NO;
+    NVMTLTexture *root = nvmtl_frame_root_texture(texture);
+    if (!nvmtl_frame_surface_traceable(root)) return NO;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(root->_surf), plane = (uint32_t)root->_plane;
+    BOOL found = NO;
+    pthread_mutex_lock(&g_nvmtl_frame_trace_lock);
+    for (NSDictionary *record in cb->_frameTraceWrites[@(part)]) {
+        NVMTLTexture *written = record[@"texture"];
+        if (written == root && written->_surf && IOSurfaceGetID(written->_surf) == sid && written->_plane == plane) {
+            found = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_nvmtl_frame_trace_lock);
+    return found;
 }
 #include "nvmtl_frame_surface_info.h"
 #include "nvmtl_frame_private_completion.h"
@@ -193,16 +243,36 @@ static void nvmtl_frame_edge(NVMTLCommandBuffer *cb, NSUInteger part, uint64_t d
     if (sourceTexture && sourceTextureWriterCB && sourceTextureWriterCB != nvmtl_frame_cb_id(cb) && sourceTextureGeneration == 1)
         nvmtl_frame_check_private_after_fence(cb, part, src);
 }
-void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer) {
+static void nvmtl_frame_trace_mark_kind(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer, BOOL group) {
     if (!nvmtl_frame_trace_on() || !cb) return;
     pthread_mutex_lock(&g_nvmtl_frame_trace_lock);
         if (!cb->_frameTraceWriters) cb->_frameTraceWriters = [NSMutableDictionary new];
         cb->_frameTraceWriters[@(surfaceID)] = @(writer);
     pthread_mutex_unlock(&g_nvmtl_frame_trace_lock);
     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
-        "NMFRAME event=mark t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu cb=%{public}llu sid=%{public}u writer=%{public}u",
+        "NMFRAME event=mark t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu cb=%{public}llu sid=%{public}u writer=%{public}u group=%{public}d",
         (unsigned long long)mach_absolute_time(), getpid(), nvmtl_frame_process(), (unsigned long long)nvmtl_frame_session(),
-        (unsigned long long)nvmtl_frame_cb_id(cb), surfaceID, writer);
+        (unsigned long long)nvmtl_frame_cb_id(cb), surfaceID, writer, group ? 1 : 0);
+}
+void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer) {
+    nvmtl_frame_trace_mark_kind(cb, surfaceID, writer, NO);
+}
+void nvmtl_frame_trace_mark_group(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer) {
+    nvmtl_frame_trace_mark_kind(cb, surfaceID, writer, YES);
+}
+void nvmtl_frame_trace_writer_handoff(NVMTLCommandBuffer *cb, NSUInteger part, uint32_t surfaceID, uint32_t plane,
+                                      uint32_t seed, uint64_t request, uint64_t queueID,
+                                      uint64_t submitSeq, uint32_t writer, NSUInteger members,
+                                      uint64_t publishBegin, uint64_t publishReturn, uint32_t route) {
+    if (!nvmtl_frame_trace_on() || !cb || !surfaceID || !request || !writer || !submitSeq || !publishReturn) return;
+    nvmtl_frame_trace_mark_group(cb, surfaceID, writer);
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+        "NMFRAME event=writer_handoff t=%{public}llu logged_t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu sid=%{public}u plane=%{public}u seed=%{public}u writer=%{public}u request=%{public}llu cb=%{public}llu part=%{public}lu queue=%{public}llu backing=shared_vram backing_match=1 submit_seq=%{public}llu members=%{public}lu route=%{public}u pub=1 closed=1 successor=0 publish_begin=%{public}llu publish_return=%{public}llu",
+        (unsigned long long)publishReturn, (unsigned long long)mach_absolute_time(), getpid(), nvmtl_frame_process(),
+        (unsigned long long)nvmtl_frame_session(), surfaceID, plane, seed, writer, (unsigned long long)request,
+        (unsigned long long)nvmtl_frame_cb_id(cb), (unsigned long)part, (unsigned long long)queueID,
+        (unsigned long long)submitSeq, (unsigned long)members, route,
+        (unsigned long long)publishBegin, (unsigned long long)publishReturn);
 }
 static uint32_t nvmtl_frame_writer(NVMTLCommandBuffer *cb, uint32_t surfaceID) {
     pthread_mutex_lock(&g_nvmtl_frame_trace_lock);

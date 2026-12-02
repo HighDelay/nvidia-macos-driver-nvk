@@ -23,6 +23,7 @@ FIELDS = {
     "tex_invalidate": "t pid session cb part draw tex",
     "tex_read_check": "t pid session cb part tex tex_gen valid submit_seq vkq",
     "mark": "t pid session cb sid writer",
+    "writer_handoff": "t pid session cb part sid seed plane writer request submit_seq pub closed successor members",
     "writer_check": "t sid writer flip valid",
     "copy_begin": "t head sid writer flip",
     "copy": "t sid writer",
@@ -41,13 +42,15 @@ OPTIONAL_FIELDS = {
     "copy_begin": "route head_space op copy_begin pipe",
     "copy": "route head_space op phase dst begin copy_begin copy_end queued writer0 ready writer_ready source_ready pipe kmshead head flip src",
     "copy_check": "route head_space op copy_begin copy_end pipe",
+    "mark": "group handoff seed part submit_seq request",
+    "writer_handoff": "queue backing publish_begin publish_return",
     "swap": "head_space pipe",
     "latch": "head_space pipe",
 }
 
 STRING_FIELDS = {
     "origin", "role", "drawkind", "dstrole", "srcw_state", "head_space",
-    "route", "phase", "stage", "reason", "access", "dst", "identity", "src",
+    "route", "phase", "stage", "reason", "access", "dst", "identity", "src", "queue", "backing",
 }
 
 
@@ -168,6 +171,7 @@ class Capture:
         self.private_read_checks = defaultdict(list)
         self.private_unknown_parts = set()
         self.marks = defaultdict(list)
+        self.writer_handoffs = defaultdict(list)
         self.checks = defaultdict(list)
         self.copies = []
         self.buffered_copies = defaultdict(list)
@@ -232,6 +236,8 @@ class Capture:
                 self.private_read_checks[key].append(event)
             elif kind == "mark":
                 self.marks[event["sid"], event["writer"]].append(event)
+            elif kind == "writer_handoff":
+                self.writer_handoffs[event["sid"], event["writer"]].append(event)
             elif kind == "writer_check":
                 self.checks[event["flip"]].append(event)
             elif kind == "copy":
@@ -601,6 +607,39 @@ class Capture:
                     gaps.add("path_limit")
         return paths, gaps
 
+    def _group_handoff_for_mark(self, sid, writer, mark, consume_time):
+        if mark.get("group", 0) != 1:
+            return None, "group_writer_mark_missing_or_invalid"
+        if "handoff" in mark and mark["handoff"] != 1:
+            return None, "group_writer_mark_not_handed_off"
+        handoffs = list(unique_events(
+            self.writer_handoffs.get((sid, writer), ()),
+            lambda event: tuple(sorted(event.items()))))
+        if len(handoffs) != 1:
+            return None, "missing_or_conflicting_writer_handoff"
+        handoff = handoffs[0]
+        publish_begin = handoff.get("publish_begin", 0)
+        publish_return = handoff.get("publish_return", handoff.get("t", 0))
+        if (handoff.get("sid") != sid or handoff.get("writer") != writer
+                or handoff.get("plane") != 0 or handoff.get("pub") != 1
+                or handoff.get("closed") != 1 or handoff.get("successor") != 0
+                or handoff.get("request", 0) <= 0 or handoff.get("submit_seq", 0) <= 0
+                or handoff.get("members", 0) <= 0 or handoff.get("seed", 0) <= 0
+                or handoff.get("part", -1) < 0 or publish_begin <= 0 or publish_return < publish_begin
+                or handoff.get("t", 0) < publish_return
+                or not handoff.get("queue") or handoff["queue"] == "0"
+                or not handoff.get("backing") or handoff["backing"] == "0"):
+            return None, "invalid_writer_handoff_identity"
+        if publish_return > consume_time or mark["t"] > consume_time:
+            return None, "writer_handoff_after_source_selection"
+        if ((mark.get("pid"), mark.get("session"), mark.get("cb")) !=
+                (handoff.get("pid"), handoff.get("session"), handoff.get("cb"))):
+            return None, "writer_handoff_mark_identity_mismatch"
+        for field in ("part", "seed", "submit_seq", "request"):
+            if field in mark and mark[field] != handoff[field]:
+                return None, f"writer_handoff_mark_{field}_mismatch"
+        return handoff, ""
+
     def trace_writer(self, endpoint, consume_time=None):
         sid, writer = endpoint["sid"], endpoint["writer"]
         marks = list(unique_events(self.marks.get((sid, writer), ()),
@@ -612,18 +651,30 @@ class Capture:
             consume_time = endpoint["t"]
         if mark["t"] > consume_time:
             return [], {"writer_mark_after_copy_begin"}
+        group = mark.get("group", 0)
+        handoff = None
+        if group == 1:
+            handoff, error = self._group_handoff_for_mark(sid, writer, mark, consume_time)
+            if error:
+                return [], {error}
+        elif group != 0:
+            return [], {"group_writer_mark_missing_or_invalid"}
         cb = (mark["pid"], mark["session"], mark["cb"])
         writes = {}
         for output in self.outputs.get(cb, ()):
             if (output["sid"] != sid or output["plane"] != 0 or output["writer"] != writer or output["pub"] != 1
                     or output["t"] > consume_time):
                 continue
+            if handoff and (output["part"] != handoff["part"] or output["seed"] != handoff["seed"]
+                            or output.get("submit_seq", 0) != handoff["submit_seq"]):
+                continue
             node = (output["part"], output["draw"])
             if node in writes and writes[node] != output:
                 return [], {"conflicting_output_writer"}
             writes[node] = output
         if not writes:
-            return [], {"missing_writer_publication_before_copy_begin"}
+            return [], {"writer_handoff_output_lineage_mismatch" if handoff
+                        else "missing_writer_publication_before_copy_begin"}
         return self.lineage(writes.values(), consume_time, set())
 
     def _copy_identity_matches(self, *events):

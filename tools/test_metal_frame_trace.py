@@ -146,6 +146,22 @@ def cross_process_published_drawable(*, publish_t=25, done_t=24, bind_t=35):
     return rows
 
 
+def grouped_buffered_multi_draw(*, include_handoff=True, publish_return=980,
+                                handoff_seed=35306, handoff_cb=181297):
+    rows = buffered_multi_draw()
+    mark = next(i for i, line in enumerate(rows)
+                if "event=mark " in line and "sid=6 " in line and "writer=1870" in line)
+    rows[mark] += " group=1 handoff=1"
+    if include_handoff:
+        rows.append(event("writer_handoff", t=max(970, publish_return),
+                          publish_begin=970, publish_return=publish_return,
+                          pid=205, session=69763824647, cb=handoff_cb, part=0,
+                          sid=6, seed=handoff_seed, plane=0, writer=1870,
+                          request=55, submit_seq=102, members=2, route=1,
+                          queue=39321, backing=39322, pub=1, closed=1, successor=0))
+    return rows
+
+
 def private_buffered_scanout(*, producer_pid=90, producer_session=5, producer_cb=1,
                              producer_part=0, consumer_pid=None, consumer_session=None,
                              consumer_cb=None, consumer_part=None, producer_draw=1,
@@ -471,6 +487,32 @@ class FrameTraceTests(unittest.TestCase):
                                       for p in flip["paths"]})
         self.assertTrue(any(any(hop["sid"] == 5 for hop in p["metal"])
                             for p in flip["paths"]))
+
+    def test_group_writer_handoff_links_buffered_copy_to_final_surface_output(self):
+        copies = [row for row in report(grouped_buffered_multi_draw())
+                  if row.get("copy_route") == "buffered"]
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0]["status"], "partial")
+        self.assertEqual(copies[0]["paths"][0]["source"]["pts"], 138660)
+        self.assertEqual(copies[0]["paths"][0]["source"]["sid"], 363)
+
+    def test_group_writer_handoff_rejects_missing_late_or_mismatched_proof(self):
+        cases = [
+            (grouped_buffered_multi_draw(include_handoff=False),
+             "missing_or_conflicting_writer_handoff"),
+            (grouped_buffered_multi_draw(publish_return=995),
+             "writer_handoff_after_source_selection"),
+            (grouped_buffered_multi_draw(handoff_seed=35307),
+             "writer_handoff_output_lineage_mismatch"),
+            (grouped_buffered_multi_draw(handoff_cb=181296),
+             "writer_handoff_mark_identity_mismatch"),
+        ]
+        for rows, expected_gap in cases:
+            with self.subTest(expected_gap=expected_gap):
+                paired = next(row for row in report(rows)
+                              if row.get("copy_route") == "buffered")
+                self.assertFalse(paired["paths"])
+                self.assertIn(expected_gap, paired["gaps"])
 
     def test_buffered_copy_keeps_old_pts_after_surface_reuse(self):
         rows = report(buffered_multi_draw(writer_after_copy=True))

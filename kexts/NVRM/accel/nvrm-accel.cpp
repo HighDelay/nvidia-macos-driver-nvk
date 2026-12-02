@@ -35,6 +35,8 @@
 #include "IOAccelTask.h"
 #include "IOAccelMemoryMap.h"
 #include "../nvrm_gpuva_abi.h"
+#define NVRM_SS_KERNEL_ABI 1
+#include "../nvrm_surfshare_abi.h"
 #include "../nvrm_utilization_abi.h"
 class NVMemoryMap;
 static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
@@ -1558,6 +1560,9 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
                                        NVRMCopyFrameTrace *trace);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
+static void nvSurfMark(unsigned int id, bool pending);
+static unsigned int nvSurfWriterForCopy(unsigned int id, unsigned int queuedWriter);
+static unsigned int nvSurfWriterCandidate(unsigned int id);
 static IOReturn nvAccelIopHome(IOService *fb, unsigned head);
 static unsigned int nvSurfWriterCurrent(unsigned int id);
 static bool nvAccelFrameTraceEnabled();
@@ -1586,12 +1591,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
-    // Keep the writer observed before any wait, page-off or HOME operation. Only a completed
-    // copy to the NVIDIA scanout aperture consumes this snapshot. Other routes return earlier.
+    // Keep the entry writer for copies that may page off. The private VRAM route can
+    // resolve a publication made during the wait before selecting its backing.
     const bool traceCopy = nvAccelFrameTraceEnabled() && fb->metaCast("NVRMNVDAFramebuffer");
     const unsigned long long copyQueued = traceCopy ? mach_absolute_time() : 0;
     const unsigned copySid = traceCopy && s ? s->getSurfaceID() : 0;
-    const unsigned copyWriter0 = copySid ? nvSurfWriterCurrent(copySid) : 0;
+    const unsigned copyWriter0 = copySid ? nvSurfWriterCandidate(copySid) : 0;
     unsigned copyWriter = copyWriter0, copyWriterReady = 0;
     int copyGpuReady = -1;
     unsigned long long copySourceReady = 0;
@@ -1643,7 +1648,6 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             copyWriterReady = nvSurfWriterCurrent(copySid);
             if (copyWriter && copyWriterReady != copyWriter) copyWriter = 0;
         }
-        if (copyTrace.version == NVRM_COPY_FRAME_TRACE_VERSION) copyTrace.writerToken = copyWriter;
         if (buffered && fb->getProperty(NVRM_COPY_PRESENT_VRAM_PROPERTY) == kOSBooleanTrue) {
             const IOReturn result = nvAccelPresentVramCopy(a, fb, s, &copyTrace);
             nvAccelFrameTraceCheckCopy(&copyTrace);
@@ -1674,6 +1678,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
                 return kIOReturnSuccess;
             }
         }
+        // The mapped route selects its own source before page-off can take a
+        // snapshot of VRAM. A refused private copy may have selected earlier.
+        if (copyTrace.version == NVRM_COPY_FRAME_TRACE_VERSION)
+            copyWriter = nvSurfWriterForCopy(copySid, copyWriter0);
         if (!nvAccelSurfCopyReady(s, head, buffered || gopPanel)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
         from10 = (fmt == NV_IOP_FMT_L10R);
@@ -1938,6 +1946,17 @@ static IOLock *gSurfPendLock;
 static const unsigned kSurfPendOverflowSlots = 64;
 static unsigned int gSurfPendOverflow[kSurfPendOverflowSlots];
 static bool gSurfPendOverflowUnknown;
+// Serializes the writer state transition with the matching real pending/ready mark. The waiter never holds this lock
+// while sleeping; READY and a new BEGIN therefore cannot reorder the two halves of the surface wait update.
+static IOLock *gSurfTransitionLock;
+static IOLock *nvSurfTransitionLock()
+{
+    if (!gSurfTransitionLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfTransitionLock)) IOLockFree(l);
+    }
+    return gSurfTransitionLock;
+}
 static IOLock *nvSurfLock()
 {
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
@@ -1980,16 +1999,32 @@ static bool nvSurfTraceIdentitySafe(unsigned int id)
 // in flight. The bounded table retains the last unambiguous token after READY. Overlapping writers or an untraced write
 // invalidate the token until all pending marks drain; an absent token is reported as zero instead of guessed.
 static const unsigned kNmFrameWriterSlots = 512;
+static const unsigned kNmFrameGroupMaxMembers = 1024;
+enum {
+    kNmFrameGroupNone = 0,
+    kNmFrameGroupStarting = 1,
+    kNmFrameGroupOpen = 2,
+    kNmFrameGroupReady = 3,
+    kNmFrameGroupPublished = 4,
+    kNmFrameGroupAborted = 5
+};
 struct NVSurfWriter {
     unsigned int id;
     unsigned int token;
     unsigned int pending;
     unsigned int ambiguous;
     unsigned long long age;
+    unsigned int groupCookie;
+    unsigned int groupMembers;
+    unsigned int groupState;
+    unsigned int legacyPending;
+    unsigned long long generation;
 };
 static NVSurfWriter gSurfWriter[kNmFrameWriterSlots];
 static IOSimpleLock *gSurfWriterLock;
-static unsigned int gSurfWriterNextToken;
+static unsigned int gSurfWriterNextToken = 0x03ffffffu;
+static unsigned int gSurfGroupNextCookie;
+static unsigned long long gSurfWriterGeneration;
 static unsigned long long gSurfWriterAge;
 static IOSimpleLock *nvSurfWriterLock()
 {
@@ -2019,20 +2054,27 @@ static int nvSurfWriterSlotLocked(unsigned int id, bool create)
 }
 static unsigned int nvSurfWriterTokenLocked()
 {
-    // Avoid reusing any token still represented in the bounded table, including READY entries.
-    for (unsigned tries = 0; tries <= kNmFrameWriterSlots; tries++) {
-        gSurfWriterNextToken = gSurfWriterNextToken >= 0x7fffffffu ? 1u : gSurfWriterNextToken + 1u;
-        bool used = false;
-        for (unsigned i = 0; i < kNmFrameWriterSlots; i++)
-            if (gSurfWriter[i].token == gSurfWriterNextToken) { used = true; break; }
-        if (!used) return gSurfWriterNextToken;
-    }
-    return 0;
+    // Keep legacy tokens disjoint from the bounded low group-cookie namespace and never reuse one in this boot.
+    if (gSurfWriterNextToken >= 0x7fffffffu) return 0;
+    return ++gSurfWriterNextToken;
 }
-static unsigned int nvSurfWriterMark(unsigned int id, bool pending, bool traced)
+static unsigned int nvSurfWriterGroupCookieLocked()
 {
+    // Cookies are one-shot identities. Exhaustion fails closed instead of wrapping into a stale async request.
+    if (gSurfGroupNextCookie >= 0x03ffffffu) return 0;
+    return ++gSurfGroupNextCookie;
+}
+static unsigned int nvSurfWriterMark(unsigned int id, bool pending, bool traced,
+                                      bool *markPending, bool *markReady)
+{
+    if (markPending) *markPending = pending;
+    if (markReady) *markReady = !pending;
     IOSimpleLock *l = nvSurfWriterLock();
-    if (!l || !id) return 0;
+    if (!id) return 0;
+    if (!l) {
+        nvSurfMark(id, pending);
+        return 0;
+    }
     unsigned int token = 0;
     IOSimpleLockLock(l);
     const int slot = nvSurfWriterSlotLocked(id, pending);
@@ -2040,22 +2082,54 @@ static unsigned int nvSurfWriterMark(unsigned int id, bool pending, bool traced)
         NVSurfWriter &r = gSurfWriter[slot];
         r.age = ++gSurfWriterAge;
         if (pending) {
-            if (r.pending) {
-                // GPU_MARK is a boolean hold: the plugin emits one READY only after its counted set drains.
+            if (r.groupMembers) {
+                // A legacy writer cannot join a qualified group. Keep a separate counted-set hold so neither
+                // protocol can release the shared surface wait before both drain.
+                r.legacyPending = 1;
+                r.groupState = kNmFrameGroupAborted;
                 r.token = 0;
                 r.ambiguous = 1;
+                r.pending = 1;
+            } else if (r.pending) {
+                // GPU_MARK is a boolean hold: the plugin emits one READY only after its counted set drains.
+                r.generation = ++gSurfWriterGeneration;
+                r.token = 0;
+                r.ambiguous = 1;
+                r.groupCookie = 0;
+                r.groupMembers = 0;
+                r.groupState = kNmFrameGroupNone;
             } else {
+                r.generation = ++gSurfWriterGeneration;
                 r.pending = 1;
                 r.token = traced ? nvSurfWriterTokenLocked() : 0;
                 r.ambiguous = !traced || !r.token;
+                r.groupCookie = 0;
+                r.groupMembers = 0;
+                r.groupState = kNmFrameGroupNone;
+                r.legacyPending = 1;
             }
-            if (traced && !r.ambiguous) token = r.token;
-        } else if (r.pending) {
+            if (markPending) *markPending = true;
+            if (markReady) *markReady = false;
+            if (traced && !r.ambiguous && !r.groupMembers) token = r.token;
+        } else if (r.groupMembers) {
+            if (r.legacyPending) r.legacyPending = 0;
+            // A legacy READY cannot release a group hold that still has joined GPU submissions.
+            r.groupState = kNmFrameGroupAborted;
+            r.token = 0;
+            r.ambiguous = 1;
+            r.pending = 1;
+            if (markReady) *markReady = false;
+        } else if (r.pending || r.legacyPending) {
+            r.legacyPending = 0;
             r.pending = 0;
             r.ambiguous = 0;  // a zero token remains zero until a new traced writer is marked
+            r.groupCookie = 0;
+            r.groupState = kNmFrameGroupNone;
         }
     }
     IOSimpleLockUnlock(l);
+    if (markPending && *markPending) nvSurfMark(id, true);
+    if (markReady && *markReady) nvSurfMark(id, false);
     return token;
 }
 static unsigned int nvSurfWriterCurrent(unsigned int id)
@@ -2066,16 +2140,57 @@ static unsigned int nvSurfWriterCurrent(unsigned int id)
     unsigned int token = 0;
     IOSimpleLockLock(l);
     const int slot = nvSurfWriterSlotLocked(id, false);
-    if (slot >= 0 && !gSurfWriter[slot].ambiguous) token = gSurfWriter[slot].token;
+    if (slot >= 0 && !gSurfWriter[slot].ambiguous) {
+        NVSurfWriter &r = gSurfWriter[slot];
+        if (r.groupState == kNmFrameGroupNone) token = r.token;
+        else if (r.groupState == kNmFrameGroupPublished && !r.groupMembers && !r.pending) token = r.groupCookie;
+    }
     IOSimpleLockUnlock(l);
     return token;
+}
+static unsigned int nvSurfWriterCandidate(unsigned int id)
+{
+    IOSimpleLock *l = gSurfWriterLock;
+    if (!l || !id || !__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) || !gSurfGpuOn ||
+        !nvSurfTraceIdentitySafe(id)) return 0;
+    unsigned int token = 0;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, false);
+    if (slot >= 0 && !gSurfWriter[slot].ambiguous) {
+        const NVSurfWriter &r = gSurfWriter[slot];
+        if (r.groupState == kNmFrameGroupNone) token = r.token;
+        else if (r.groupState == kNmFrameGroupOpen || r.groupState == kNmFrameGroupReady ||
+                 r.groupState == kNmFrameGroupPublished) token = r.groupCookie;
+    }
+    IOSimpleLockUnlock(l);
+    return token;
+}
+static unsigned long long nvSurfWriterGenerationFor(unsigned int id)
+{
+    IOSimpleLock *l = gSurfWriterLock;
+    if (!l || !id) return 0;
+    unsigned long long generation = 0;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, false);
+    if (slot >= 0) generation = gSurfWriter[slot].generation;
+    IOSimpleLockUnlock(l);
+    return generation;
 }
 static void nvSurfWriterReset()
 {
     IOSimpleLock *l = gSurfWriterLock;
     if (!l) return;
     IOSimpleLockLock(l);
-    for (unsigned i = 0; i < kNmFrameWriterSlots; i++) gSurfWriter[i] = {};
+    for (unsigned i = 0; i < kNmFrameWriterSlots; i++) {
+        NVSurfWriter &r = gSurfWriter[i];
+        if (r.groupMembers || r.legacyPending) {
+            r.token = 0;
+            r.ambiguous = 1;
+            r.pending = 1;
+            if (r.groupMembers) r.groupState = kNmFrameGroupAborted;
+            else { r.groupCookie = 0; r.groupState = kNmFrameGroupNone; }
+        } else r = {};
+    }
     gSurfWriterAge = 0;
     IOSimpleLockUnlock(l);
 }
@@ -2086,11 +2201,176 @@ static void nvSurfWriterInvalidate(unsigned int id)
     IOSimpleLockLock(l);
     const int slot = nvSurfWriterSlotLocked(id, false);
     if (slot >= 0) {
-        gSurfWriter[slot].token = 0;
-        gSurfWriter[slot].pending = 0;
-        gSurfWriter[slot].ambiguous = 0;
+        NVSurfWriter &r = gSurfWriter[slot];
+        if ((r.groupState != kNmFrameGroupNone && r.groupMembers) || r.legacyPending) {
+            // A wait timeout is not proof that submitted GPU work stopped; keep the hold count until READY drains it.
+            if (r.groupMembers) r.groupState = kNmFrameGroupAborted;
+            r.token = 0;
+            r.ambiguous = 1;
+        } else {
+            r.token = 0;
+            r.pending = 0;
+            r.ambiguous = 0;
+            r.groupCookie = 0;
+            r.groupMembers = 0;
+            r.groupState = kNmFrameGroupNone;
+            r.legacyPending = 0;
+        }
     }
     IOSimpleLockUnlock(l);
+}
+static void nvSurfWriterInvalidateIfGeneration(unsigned int id, unsigned long long generation)
+{
+    IOSimpleLock *l = gSurfWriterLock;
+    if (!l || !id || !generation) return;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, false);
+    if (slot >= 0 && gSurfWriter[slot].generation == generation) {
+        NVSurfWriter &r = gSurfWriter[slot];
+        if (r.groupMembers || r.legacyPending) {
+            if (r.groupMembers) r.groupState = kNmFrameGroupAborted;
+            r.token = 0;
+            r.ambiguous = 1;
+            r.pending = 1;
+        } else {
+            r.token = 0;
+            r.pending = 0;
+            r.ambiguous = 0;
+            r.groupCookie = 0;
+            r.groupMembers = 0;
+            r.groupState = kNmFrameGroupNone;
+            r.legacyPending = 0;
+        }
+    }
+    IOSimpleLockUnlock(l);
+}
+static unsigned int nvSurfWriterForCopy(unsigned int id, unsigned int queuedWriter)
+{
+    IOSimpleLock *l = gSurfWriterLock;
+    if (!l || !id || !__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) || !gSurfGpuOn ||
+        !nvSurfTraceIdentitySafe(id)) return 0;
+    unsigned int token = 0;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, false);
+    if (slot >= 0) {
+        const NVSurfWriter &r = gSurfWriter[slot];
+        if (!r.ambiguous && !r.pending && r.groupState == kNmFrameGroupPublished &&
+            r.groupCookie && r.groupMembers == 0 && (!queuedWriter || queuedWriter == r.groupCookie)) {
+            token = r.groupCookie;
+        } else if (!r.ambiguous && !r.pending && !r.legacyPending && r.groupState == kNmFrameGroupNone && queuedWriter &&
+                   r.token == queuedWriter) {
+            // Preserve the old, explicitly queued single-writer path; never infer a legacy token from zero.
+            token = queuedWriter;
+        }
+    }
+    IOSimpleLockUnlock(l);
+    return token;
+}
+static unsigned int nvSurfWriterGroupOp(unsigned int id, unsigned int op, unsigned int cookie,
+                                        bool *markPending, bool *markReady)
+{
+    if (markPending) *markPending = false;
+    if (markReady) *markReady = false;
+    IOSimpleLock *l = nvSurfWriterLock();
+    if (!l || !id) return 0;
+    unsigned int result = 0;
+    IOSimpleLockLock(l);
+    const int slot = nvSurfWriterSlotLocked(id, op == NVRM_SS_PLANE_GPU_GROUP_BEGIN);
+    if (slot >= 0) {
+        NVSurfWriter &r = gSurfWriter[slot];
+        r.age = ++gSurfWriterAge;
+        if (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN) {
+            if (!r.pending && !r.groupMembers && !r.legacyPending) {
+                const unsigned int next = nvSurfWriterGroupCookieLocked();
+                if (next) {
+                    r = {};
+                    r.id = id;
+                    r.age = ++gSurfWriterAge;
+                    r.token = next;
+                    r.pending = 1;
+                    r.groupCookie = next;
+                    r.groupMembers = 1;
+                    r.groupState = kNmFrameGroupStarting;
+                    r.generation = ++gSurfWriterGeneration;
+                    if (markPending) *markPending = true;
+                    result = next;
+                }
+            }
+        } else if (cookie && r.groupCookie == cookie) {
+            switch (op) {
+                case NVRM_SS_PLANE_GPU_GROUP_JOIN:
+                    if ((r.groupState == kNmFrameGroupOpen || r.groupState == kNmFrameGroupAborted) &&
+                        r.groupMembers && r.groupMembers < kNmFrameGroupMaxMembers) {
+                        ++r.groupMembers;
+                        result = cookie;
+                    } else if (r.groupState == kNmFrameGroupOpen && r.groupMembers >= kNmFrameGroupMaxMembers) {
+                        r.groupState = kNmFrameGroupAborted; r.token = 0; r.ambiguous = 1;
+                    }
+                    break;
+                case NVRM_SS_PLANE_GPU_GROUP_READY:
+                    if ((r.groupState == kNmFrameGroupOpen || r.groupState == kNmFrameGroupAborted) && r.groupMembers) {
+                        --r.groupMembers;
+                        result = cookie;
+                        if (!r.groupMembers) {
+                            r.pending = r.legacyPending ? 1u : 0u;
+                            if (r.groupState == kNmFrameGroupOpen) r.groupState = kNmFrameGroupReady;
+                            if (!r.pending && markReady) *markReady = true;
+                        }
+                    }
+                    break;
+                case NVRM_SS_PLANE_GPU_GROUP_PUBLISH:
+                    if (r.groupState == kNmFrameGroupReady && !r.groupMembers && !r.pending && !r.legacyPending && !r.ambiguous) {
+                        r.groupState = kNmFrameGroupPublished;
+                        r.token = cookie;
+                        result = cookie;
+                    }
+                    break;
+                case NVRM_SS_PLANE_GPU_GROUP_ABORT:
+                    if (r.groupState != kNmFrameGroupNone && r.groupState != kNmFrameGroupStarting) {
+                        r.groupState = kNmFrameGroupAborted;
+                        r.token = 0;
+                        r.ambiguous = 1;
+                        result = cookie;
+                    }
+                    break;
+            }
+        }
+    }
+    IOSimpleLockUnlock(l);
+    return result;
+}
+static unsigned int nvSurfWriterGroupEscape(unsigned int id, unsigned int op, unsigned int cookie, bool pending)
+{
+    if (op == NVRM_SS_PLANE_GPU_GROUP_PROBE)
+        return (!id && !pending && cookie == NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE)
+            ? NVRM_SS_PLANE_GPU_GROUP_CAPABILITY : 0;
+    if (!id) return NVRM_SS_OFF;
+    if (!__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) &&
+        (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN || op == NVRM_SS_PLANE_GPU_GROUP_JOIN ||
+         op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH)) return 0;
+    if (!gSurfGpuOn && op != NVRM_SS_PLANE_GPU_GROUP_READY && op != NVRM_SS_PLANE_GPU_GROUP_ABORT)
+        return NVRM_SS_OFF;
+    if (op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH && !nvSurfTraceIdentitySafe(id)) {
+        bool ignoredPending = false, ignoredReady = false;
+        (void)nvSurfWriterGroupOp(id, NVRM_SS_PLANE_GPU_GROUP_ABORT, cookie, &ignoredPending, &ignoredReady);
+        return 0;
+    }
+    bool markPending = false, markReady = false;
+    unsigned int result = nvSurfWriterGroupOp(id, op, cookie, &markPending, &markReady);
+    if (markPending) {
+        nvSurfMark(id, true);
+        IOSimpleLock *l = gSurfWriterLock;
+        if (l) {
+            IOSimpleLockLock(l);
+            const int slot = nvSurfWriterSlotLocked(id, false);
+            if (slot >= 0 && gSurfWriter[slot].groupCookie == result &&
+                gSurfWriter[slot].groupState == kNmFrameGroupStarting)
+                gSurfWriter[slot].groupState = kNmFrameGroupOpen;
+            IOSimpleLockUnlock(l);
+        }
+    }
+    if (markReady) nvSurfMark(id, false);
+    return result;
 }
 static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS
 {
@@ -2098,19 +2378,25 @@ static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value != 0 && value != 1) return EINVAL;
+    IOLock *transition = nvSurfTransitionLock();
+    if (!transition) return EBUSY;
+    IOLockLock(transition);
     IOLock *pendingLock = nvSurfLock();
-    if (!pendingLock) return EBUSY;  // without the pending table we cannot prove capture-start quiescence
+    if (!pendingLock) { IOLockUnlock(transition); return EBUSY; }  // without the pending table we cannot prove capture-start quiescence
     IOLockLock(pendingLock);
     for (unsigned i = 0; i < 32; i++) if (gSurfPend[i].id) {
         IOLockUnlock(pendingLock);
+        IOLockUnlock(transition);
         return EBUSY;
     }
     if (gSurfPendOverflowUnknown) {
         IOLockUnlock(pendingLock);
+        IOLockUnlock(transition);
         return EBUSY;
     }
     for (unsigned i = 0; i < kSurfPendOverflowSlots; i++) if (gSurfPendOverflow[i]) {
         IOLockUnlock(pendingLock);
+        IOLockUnlock(transition);
         return EBUSY;
     }
     const int prior = __atomic_exchange_n(&gNmFrameTrace, value, __ATOMIC_ACQ_REL);
@@ -2120,6 +2406,7 @@ static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS
         __atomic_store_n(&gNmFrameTraceLines, 0, __ATOMIC_RELEASE);
     }
     IOLockUnlock(pendingLock);
+    IOLockUnlock(transition);
     return 0;
 }
 static bool nvAccelFrameTraceEnabled()
@@ -2211,6 +2498,8 @@ static void nvSurfMark(unsigned int id, bool pending)
 }
 static bool nvSurfWaitReady(unsigned int id)
 {
+    const unsigned long long writerGeneration = __atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE)
+        ? nvSurfWriterGenerationFor(id) : 0;
     IOLock *l = gSurfPendLock;
     if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
     uint64_t start = mach_absolute_time(), deadline = 0;
@@ -2229,7 +2518,16 @@ static bool nvSurfWaitReady(unsigned int id)
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
-    if (timedOut) nvSurfWriterInvalidate(id);  // a timeout cannot certify which writer reached the source
+    if (timedOut && writerGeneration) {
+        // The wait may wake after a newer BEGIN. Serialize with mark transitions and only invalidate the generation
+        // this wait observed; a late timeout must not erase the identity of a successor surface write.
+        IOLock *transition = nvSurfTransitionLock();
+        if (transition) {
+            IOLockLock(transition);
+            nvSurfWriterInvalidateIfGeneration(id, writerGeneration);
+            IOLockUnlock(transition);
+        }
+    }
     if (waited) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
@@ -2243,8 +2541,11 @@ static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     value = value != 0;
+    IOLock *transition = nvSurfTransitionLock();
+    if (!transition) return EBUSY;
+    IOLockLock(transition);
     IOLock *l = nvSurfLock();
-    if (!l) return EBUSY;
+    if (!l) { IOLockUnlock(transition); return EBUSY; }
     IOLockLock(l);
     const int prior = __atomic_exchange_n(&gSurfGpuOn, value, __ATOMIC_ACQ_REL);
     if (prior != value) {
@@ -2258,6 +2559,7 @@ static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS
         nvSurfWriterReset();
     }
     IOLockUnlock(l);
+    IOLockUnlock(transition);
     return 0;
 }
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as nvaccel_surface_gpu_on)");
@@ -2429,8 +2731,6 @@ static IOReturn nvAccelGpuVaCall(const char *fn, struct NVRMGpuVaRequest *g)
     return r;
 }
 
-#define NVRM_SS_KERNEL_ABI 1
-#include "../nvrm_surfshare_abi.h"
 extern "C" {
 void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
 void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(void *accel, void *surface, unsigned int plane);
@@ -2553,20 +2853,59 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
-    if (!p->surfaceID) return 0;
     const bool pending = (p->plane & 1u) != 0;
+    if (p->plane & NVRM_SS_PLANE_GPU_GROUP) {
+        const unsigned op = (p->plane & NVRM_SS_PLANE_GPU_GROUP_OP_MASK) >> NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT;
+        const unsigned cookie = (p->plane & NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK) >> NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT;
+        if (op == NVRM_SS_PLANE_GPU_GROUP_PROBE)
+            return nvSurfWriterGroupEscape(p->surfaceID, op, cookie, pending);
+        if (!__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) &&
+            (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN || op == NVRM_SS_PLANE_GPU_GROUP_JOIN ||
+             op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH)) return 0;
+        IOLock *transition = nvSurfTransitionLock();
+        if (!transition) return NVRM_SS_OFF;
+        IOLockLock(transition);
+        unsigned result = 0;
+        if ((op == NVRM_SS_PLANE_GPU_GROUP_BEGIN && pending && !cookie) ||
+            (op == NVRM_SS_PLANE_GPU_GROUP_JOIN && pending && cookie) ||
+            ((op == NVRM_SS_PLANE_GPU_GROUP_READY || op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH ||
+              op == NVRM_SS_PLANE_GPU_GROUP_ABORT) && !pending && cookie)) {
+            if ((op != NVRM_SS_PLANE_GPU_GROUP_BEGIN && op != NVRM_SS_PLANE_GPU_GROUP_JOIN) ||
+                nvSurfTraceIdentitySafe(p->surfaceID))
+                result = nvSurfWriterGroupEscape(p->surfaceID, op, cookie, pending);
+        }
+        IOLockUnlock(transition);
+        return result;
+    }
+    if (!p->surfaceID) return 0;
+    IOLock *transition = nvSurfTransitionLock();
+    if (!transition) return NVRM_SS_OFF;
+    IOLockLock(transition);
     if (!gSurfGpuOn) {
         // A READY can still drain a hold captured before nvaccel_surface_gpu_on was disabled. Pending marks while off
-        // remain ordinary plugin-owned waits; recording only READY has no presentation-path effect.
-        if (!pending) nvSurfMark(p->surfaceID, false);
+        // remain ordinary plugin-owned waits; writer state keeps the legacy/group drain counts exact.
+        if (!pending) {
+            if (__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE)) {
+                bool markPending = false, markReady = false;
+                (void)nvSurfWriterMark(p->surfaceID, false, false, &markPending, &markReady);
+            } else nvSurfMark(p->surfaceID, false);
+        }
+        IOLockUnlock(transition);
         return NVRM_SS_OFF;
     }
-    nvSurfMark(p->surfaceID, pending);
-    // The extra plane bit is opt-in diagnostics only. Existing GPU_MARK callers keep status=0; traced pending marks
-    // receive a bounded writer token, while READY always returns the ordinary success status.
-    if (!__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE)) return 0;
-    const bool traced = (p->plane & NVRM_SS_PLANE_GPU_MARK_TRACE) != 0;
-    return nvSurfWriterMark(p->surfaceID, pending, traced && nvSurfTraceIdentitySafe(p->surfaceID));
+    const bool tracing = __atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) != 0;
+    if (!tracing) {
+        // Preserve the pre-trace hot path: only the real completion mark, with no writer table or generation lookup.
+        nvSurfMark(p->surfaceID, pending);
+        IOLockUnlock(transition);
+        return 0;
+    }
+    const bool traced = tracing && (p->plane & NVRM_SS_PLANE_GPU_MARK_TRACE) && nvSurfTraceIdentitySafe(p->surfaceID);
+    bool markPending = false, markReady = false;
+    const unsigned token = nvSurfWriterMark(p->surfaceID, pending, traced, &markPending, &markReady);
+    IOLockUnlock(transition);
+    // Wait semantics remain active with NMFRAME tracing disabled; only token attribution is opt-in.
+    return tracing && (p->plane & NVRM_SS_PLANE_GPU_MARK_TRACE) ? token : 0;
 }
 static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
 {
@@ -2944,10 +3283,11 @@ static int nvAccelFlipOutcome(IOReturn rr)
     // the boot (issue 470: the hang after display sleep followed that switch).
     return rr == kIOReturnSuccess ? kNvFlipShown : rr == kIOReturnBusy ? kNvFlipKept : rr == kIOReturnNotReady ? kNvFlipAsleep : kNvFlipRefused;
 }
-static void nvAccelFrameTraceValidateWriter(struct NVRMFlipRequest *f, unsigned sid)
+static void nvAccelFrameTraceValidateWriter(struct NVRMFlipRequest *f, unsigned sid, bool requirePublished)
 {
     if (!f || !(f->flags & NVRM_FLIP_FLAG_FRAME_TRACE) || !f->writerToken) return;
-    if (nvSurfWriterCurrent(sid) != f->writerToken) f->writerToken = 0;
+    const unsigned current = requirePublished ? nvSurfWriterCurrent(sid) : nvSurfWriterCandidate(sid);
+    if (current != f->writerToken) f->writerToken = 0;
 }
 static void nvAccelFrameTraceCheckAfter(struct NVRMFlipRequest *f, unsigned head)
 {
@@ -2975,9 +3315,9 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     IOSurface *s = e->s; e->s = nullptr;
   again:
     const unsigned int sid = s->getSurfaceID();
-    nvAccelFrameTraceValidateWriter(&e->f, sid);  // enqueue snapshot must still name this surface's current writer
+    nvAccelFrameTraceValidateWriter(&e->f, sid, false);
     nvSurfWaitReady(sid);   // WindowServer did not wait for this composite; the flip does, off its thread
-    nvAccelFrameTraceValidateWriter(&e->f, sid);  // a newer writer may have arrived while the worker waited
+    nvAccelFrameTraceValidateWriter(&e->f, sid, true);
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
@@ -3109,12 +3449,12 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     if (f.traceFlip) {
         f.flags |= NVRM_FLIP_FLAG_FRAME_TRACE;
         f.surfaceID = s->getSurfaceID();
-        f.writerToken = nvSurfWriterCurrent(f.surfaceID);  // snapshot at transaction enqueue, before an async worker
+        f.writerToken = nvSurfWriterCandidate(f.surfaceID);  // immutable candidate snapshot at transaction enqueue
     }
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    nvAccelFrameTraceValidateWriter(&f, s->getSurfaceID());
+    nvAccelFrameTraceValidateWriter(&f, s->getSurfaceID(), false);
     nvSurfWaitReady(s->getSurfaceID());
-    nvAccelFrameTraceValidateWriter(&f, s->getSurfaceID());
+    nvAccelFrameTraceValidateWriter(&f, s->getSurfaceID(), true);
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
@@ -3204,7 +3544,13 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
     const unsigned id = s->getSurfaceID();
     if (s->getPixelFormat() != NV_IOP_FMT_BGRA || !width || !height ||
         width > 16384 || height > 16384 || pitch < width * 4 || pitch > 16384ull * 8 || (pitch & 3) ||
-        !nvSVPend(id, 2) || !nvFamLock(a, true)) return kIOReturnUnsupported;
+        !nvSVPend(id, 2)) return kIOReturnUnsupported;
+    if (trace && (!id || trace->surfaceID != id || trace->version != NVRM_COPY_FRAME_TRACE_VERSION))
+        trace = nullptr;
+    // A group may have published while this transaction waited. Sample before looking
+    // up the allocation. The post-copy check rejects a successor during lookup or copy.
+    const unsigned writer = trace ? nvSurfWriterForCopy(id, trace->writerToken) : 0;
+    if (!nvFamLock(a, true)) return kIOReturnUnsupported;
     void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(a, s, 0);
     OSObject *object = cache ? *reinterpret_cast<OSObject *volatile *>(static_cast<unsigned char *>(cache) + 0x20) : nullptr;
     auto *resource = OSDynamicCast(NVResource, object);
@@ -3225,6 +3571,7 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
     // family lock before entering the framebuffer's allocation and display gate.
     const OSSymbol *present = OSSymbol::withCStringNoCopy(NVRM_COPY_PRESENT_VRAM_FN);
     if (!present) return kIOReturnUnsupported;
+    if (trace) trace->writerToken = writer;
     const IOReturn result = fb->callPlatformFunction(present, false, &request, trace, nullptr, nullptr);
     present->release();
     return result;

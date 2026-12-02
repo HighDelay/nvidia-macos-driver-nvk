@@ -189,9 +189,17 @@ typedef struct {
   uint32_t part, seed, matches, seedChanged;
 } nvmtl_frame_source_writer;
 uint64_t nvmtl_frame_trace_command_buffer_id(NVMTLCommandBuffer *cb);
+uint64_t nvmtl_frame_trace_queue_id(NVMTLCommandBuffer *cb);
 BOOL nvmtl_frame_trace_source_writer_lookup(NVMTLCommandBuffer *consumer, NVMTLTexture *source, uint32_t sourceSeed, nvmtl_frame_source_writer *out);
 void nvmtl_frame_trace_submit(NVMTLCommandBuffer *cb, NSUInteger part, uint64_t submitSeq);
 void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer);
+void nvmtl_frame_trace_mark_group(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer);
+BOOL nvmtl_frame_trace_surface_handoff_identity(NVMTLTexture *texture, uint32_t *surfaceID, uint32_t *plane, uintptr_t *backing, uint32_t *route);
+BOOL nvmtl_frame_trace_part_surface_input(NVMTLCommandBuffer *cb, NSUInteger part, NVMTLTexture *texture);
+void nvmtl_frame_trace_writer_handoff(NVMTLCommandBuffer *cb, NSUInteger part, uint32_t surfaceID, uint32_t plane,
+                                      uint32_t seed, uint64_t request, uint64_t queueID,
+                                      uint64_t submitSeq, uint32_t writer, NSUInteger members,
+                                      uint64_t publishBegin, uint64_t publishReturn, uint32_t route);
 void nvmtl_frame_trace_publish(NVMTLCommandBuffer *cb, NSUInteger completedPart, NSArray<NVMTLTexture *> *textures);
 void nvmtl_frame_trace_gpu_fence(NVMTLCommandBuffer *cb, NSUInteger part, int result, uint64_t submitSeq, uint64_t gpuDoneTick);
 void nvmtl_frame_trace_gpu_done(NVMTLCommandBuffer *cb, NSUInteger part, int result, BOOL submitted, uint64_t submitSeq, BOOL published, uint64_t gpuDoneTick);

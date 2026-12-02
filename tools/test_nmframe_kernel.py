@@ -91,6 +91,8 @@ abi_fb = ABI_FB.read_text()
 assert abi_accel == abi_fb, "duplicated NVRM flip ABI headers must remain byte-identical"
 
 writer_helpers = extract_writer_helpers(accel)
+transition_helper = extract_function(accel, "static IOLock *nvSurfTransitionLock(")
+gpu_mark_dispatch = extract_function(accel, "static unsigned nvSurfGpuEscape(")
 flip_outcome_enum = accel[accel.index("enum { kNvFlipShown"):
                           accel.index("static int nvAccelFlipOutcome(")]
 flip_outcome = extract_function(accel, "static int nvAccelFlipOutcome(")
@@ -102,18 +104,68 @@ frame_trace_slots = fb[slot_start:slot_end]
 writer_harness = r'''#include <cassert>
 #include <cstdint>
 #include <cstdio>
+#define NVRM_SS_PLANE_GPU_GROUP 0x40000000u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 27u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_MASK 0x38000000u
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT 1u
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK 0x07fffffeu
+#define NVRM_SS_PLANE_GPU_GROUP_PROBE 0u
+#define NVRM_SS_PLANE_GPU_GROUP_BEGIN 1u
+#define NVRM_SS_PLANE_GPU_GROUP_JOIN 2u
+#define NVRM_SS_PLANE_GPU_GROUP_READY 3u
+#define NVRM_SS_PLANE_GPU_GROUP_PUBLISH 4u
+#define NVRM_SS_PLANE_GPU_GROUP_ABORT 5u
+#define NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE 0x004e4d46u
+#define NVRM_SS_PLANE_GPU_GROUP_CAPABILITY 0x4e4d4632u
+#define NVRM_SS_PLANE_GPU_MARK 0x80000000u
+#define NVRM_SS_PLANE_GPU_MARK_TRACE 0x20000000u
+#define NVRM_SS_OFF 0x80000002u
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <thread>
 using SInt64 = int64_t;
 using IOReturn = int;
 static constexpr IOReturn kIOReturnSuccess = 0;
 static constexpr IOReturn kIOReturnBusy = -1;
-static constexpr IOReturn kIOReturnNotReady = -2;  // distinct host sentinel for the asleep outcome
-struct IOSimpleLock { unsigned lockDepth = 0; };
+static constexpr IOReturn kIOReturnNotReady = -2;
+struct IOSimpleLock { std::mutex mutex; unsigned lockDepth = 0; };
 static IOSimpleLock gFakeSimpleLock;
 static IOSimpleLock *IOSimpleLockAlloc() { return &gFakeSimpleLock; }
 static void IOSimpleLockFree(IOSimpleLock *) {}
-static void IOSimpleLockLock(IOSimpleLock *lock) { ++lock->lockDepth; }
-static void IOSimpleLockUnlock(IOSimpleLock *lock) { assert(lock->lockDepth); --lock->lockDepth; }
+static void IOSimpleLockLock(IOSimpleLock *lock) { lock->mutex.lock(); ++lock->lockDepth; }
+static void IOSimpleLockUnlock(IOSimpleLock *lock) { assert(lock->lockDepth); --lock->lockDepth; lock->mutex.unlock(); }
+struct IOLock { std::mutex mutex; };
+static IOLock gFakeIOLock;
+static IOLock *IOLockAlloc() { return &gFakeIOLock; }
+static void IOLockFree(IOLock *) {}
+static void IOLockLock(IOLock *lock) { lock->mutex.lock(); }
+static void IOLockUnlock(IOLock *lock) { lock->mutex.unlock(); }
+static IOLock *gSurfTransitionLock;
 static bool nvSurfTraceIdentitySafe(unsigned) { return true; }  // the real predicate is exercised in test_surface_mark_dispatch.py
+static unsigned fakeSurfacePending[128] = {};
+static unsigned fakePendingMarks, fakeReadyMarks;
+static std::mutex fakeMarkMutex;
+static std::condition_variable fakeMarkCondition;
+static bool pauseReadyMark, readyMarkEntered, releaseReadyMark;
+static void nvSurfMark(unsigned id, bool pending) {
+    if (id == 56 && !pending && pauseReadyMark) {
+        std::unique_lock<std::mutex> lock(fakeMarkMutex);
+        readyMarkEntered = true;
+        fakeMarkCondition.notify_all();
+        fakeMarkCondition.wait(lock, [] { return releaseReadyMark; });
+    }
+    if (id < 128) fakeSurfacePending[id] = pending ? 1u : 0u;
+    if (pending) ++fakePendingMarks; else ++fakeReadyMarks;
+}
+struct NVRMSurfShareEsc { unsigned surfaceID = 0; unsigned plane = 0; };
+static int proc_selfname(char *name, size_t size) {
+    std::strncpy(name, "WindowServer", size);
+    if (size) name[size - 1] = '\0';
+    return 0;
+}
 static bool OSCompareAndSwapPtr(void *oldValue, void *newValue, void *volatile *address) {
     if (*address != oldValue) return false;
     *address = newValue;
@@ -121,42 +173,109 @@ static bool OSCompareAndSwapPtr(void *oldValue, void *newValue, void *volatile *
 }
 static int gNmFrameTrace = 1;
 static int gSurfGpuOn = 1;
+''' + transition_helper + r'''
 ''' + writer_helpers + r'''
+''' + gpu_mark_dispatch + r'''
 ''' + flip_outcome_enum + flip_outcome + r'''
 static NVSurfWriter *find_writer(unsigned id) {
     for (unsigned i = 0; i < kNmFrameWriterSlots; ++i)
         if (gSurfWriter[i].id == id) return &gSurfWriter[i];
     return nullptr;
 }
+static unsigned writer_mark(unsigned id, bool pending, bool traced) {
+    bool markPending = false, markReady = false;
+    return nvSurfWriterMark(id, pending, traced, &markPending, &markReady);
+}
 int main() {
     nvSurfWriterReset();
-    const unsigned first = nvSurfWriterMark(41, true, true);
-    assert(first != 0 && nvSurfWriterCurrent(41) == first);
-    assert(nvSurfWriterMark(41, false, false) == 0);
-    assert(nvSurfWriterCurrent(41) == first && "a completed unambiguous writer remains joinable");
+    const unsigned first = writer_mark(41, true, true);
+    assert(first >= 0x04000000u && first < 0x80000000u && fakeSurfacePending[41]);
+    assert(nvSurfWriterCurrent(41) == first);
+    (void)writer_mark(41, false, false);
+    assert(!fakeSurfacePending[41] && nvSurfWriterCurrent(41) == first);
+    assert(nvSurfWriterForCopy(41, 0) == 0 && "legacy writers may not be inferred without the queued token");
+    assert(nvSurfWriterForCopy(41, first) == first);
 
-    const unsigned overlapBase = nvSurfWriterMark(42, true, true);
-    assert(overlapBase != 0);
-    assert(nvSurfWriterMark(42, true, true) == 0);
+    (void)writer_mark(43, true, true);
+    const unsigned staleLegacy = nvSurfWriterCandidate(43);
+    (void)writer_mark(43, false, false);
+    const unsigned freshLegacy = writer_mark(43, true, true);
+    assert(freshLegacy && freshLegacy != staleLegacy);
+    (void)writer_mark(43, false, false);
+    assert(nvSurfWriterForCopy(43, staleLegacy) == 0);
+    assert(nvSurfWriterForCopy(43, freshLegacy) == freshLegacy);
+
+    const unsigned overlapBase = writer_mark(42, true, true);
+    assert(overlapBase != 0 && writer_mark(42, true, true) == 0);
     assert(nvSurfWriterCurrent(42) == 0 && "overlapping writers must fail closed");
     NVSurfWriter *overlap = find_writer(42);
     assert(overlap && overlap->pending != 0 && overlap->ambiguous);
-    // The plugin emits exactly one kernel READY after its per-surface hold set drains.
-    assert(nvSurfWriterMark(42, false, false) == 0);
+    (void)writer_mark(42, false, false);
     overlap = find_writer(42);
     assert(overlap && overlap->pending == 0 && overlap->token == 0);
-    assert(nvSurfWriterCurrent(42) == 0 && "one final READY clears overlap, not its lost identity");
-    const unsigned recovered = nvSurfWriterMark(42, true, true);
-    assert(recovered != 0 && recovered != overlapBase);
+    assert(nvSurfWriterCurrent(42) == 0);
+    const unsigned recovered = writer_mark(42, true, true);
+    assert(recovered && recovered != overlapBase && nvSurfWriterCurrent(42) == recovered);
+    (void)writer_mark(42, false, false);
     assert(nvSurfWriterCurrent(42) == recovered);
-    assert(nvSurfWriterMark(42, false, false) == 0);
-    assert(nvSurfWriterCurrent(42) == recovered);
+
+    assert(nvSurfWriterGroupEscape(0, NVRM_SS_PLANE_GPU_GROUP_PROBE,
+           NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE, false) == NVRM_SS_PLANE_GPU_GROUP_CAPABILITY);
+    const unsigned group = nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true);
+    assert(group && group < 0x04000000u && nvSurfWriterCandidate(51) == group);
+    assert(nvSurfWriterCurrent(51) == 0 && nvSurfWriterForCopy(51, 0) == 0);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_JOIN, group, true) == group);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_READY, group, false) == group);
+    assert(fakeSurfacePending[51] && "one READY cannot release a two-member group");
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_READY, group, false) == group);
+    assert(!fakeSurfacePending[51] && nvSurfWriterCurrent(51) == 0);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_PUBLISH, group, false) == group);
+    assert(nvSurfWriterCurrent(51) == group && nvSurfWriterForCopy(51, 0) == group);
+
+    const unsigned successor = nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true);
+    assert(successor && successor != group && nvSurfWriterCurrent(51) == 0);
+    assert(nvSurfWriterForCopy(51, group) == 0 && "an old async copy cannot inherit a successor cookie");
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_PUBLISH, group, false) == 0);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_ABORT, successor, false) == successor);
+    assert(nvSurfWriterCandidate(51) == 0 && nvSurfWriterCurrent(51) == 0);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_JOIN, successor, true) == successor);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true) == 0);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_READY, successor, false) == successor);
+    assert(fakeSurfacePending[51]);
+    assert(nvSurfWriterGroupEscape(51, NVRM_SS_PLANE_GPU_GROUP_READY, successor, false) == successor);
+    assert(!fakeSurfacePending[51]);
+
+    const unsigned failed = nvSurfWriterGroupEscape(52, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true);
+    const unsigned long long failedGeneration = nvSurfWriterGenerationFor(52);
+    nvSurfWriterInvalidateIfGeneration(52, failedGeneration);
+    assert(nvSurfWriterCandidate(52) == 0 && nvSurfWriterCurrent(52) == 0);
+    assert(nvSurfWriterGroupEscape(52, NVRM_SS_PLANE_GPU_GROUP_READY, failed, false) == failed);
+    assert(!fakeSurfacePending[52]);
+
+    const unsigned mixedA = nvSurfWriterGroupEscape(53, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true);
+    (void)writer_mark(53, true, true);
+    assert(nvSurfWriterGroupEscape(53, NVRM_SS_PLANE_GPU_GROUP_READY, mixedA, false) == mixedA);
+    assert(fakeSurfacePending[53] && "group READY preserves a legacy hold");
+    (void)writer_mark(53, false, false);
+    assert(!fakeSurfacePending[53]);
+    const unsigned mixedB = nvSurfWriterGroupEscape(54, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true);
+    (void)writer_mark(54, true, true);
+    (void)writer_mark(54, false, false);
+    assert(fakeSurfacePending[54] && "legacy READY preserves a group hold");
+    assert(nvSurfWriterGroupEscape(54, NVRM_SS_PLANE_GPU_GROUP_READY, mixedB, false) == mixedB);
+    assert(!fakeSurfacePending[54]);
+
+    const unsigned resetGroup = nvSurfWriterGroupEscape(55, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true);
+    nvSurfWriterReset();
+    assert(nvSurfWriterCurrent(55) == 0 && fakeSurfacePending[55]);
+    assert(nvSurfWriterGroupEscape(55, NVRM_SS_PLANE_GPU_GROUP_READY, resetGroup, false) == resetGroup);
+    assert(!fakeSurfacePending[55] && "reset invalidates attribution but leaves READY able to drain the hold");
 
     assert(nvAccelFlipOutcome(kIOReturnSuccess) == kNvFlipShown);
     assert(nvAccelFlipOutcome(kIOReturnBusy) == kNvFlipKept);
     assert(nvAccelFlipOutcome(kIOReturnNotReady) == kNvFlipAsleep);
     assert(nvAccelFlipOutcome(1) == kNvFlipRefused);
-    std::puts("PASS writer lifetime, overlap invalidation/recovery, and busy outcome");
+    std::puts("PASS writer namespaces, group publication, abort/timeout/reset drain, mixed holds, and busy outcome");
 }
 '''
 

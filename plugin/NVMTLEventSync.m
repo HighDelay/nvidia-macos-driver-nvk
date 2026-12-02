@@ -5,6 +5,8 @@
  */
 
 #import <mach/mach_time.h>
+#include "nvmtl_writer_handoff.h"
+#include "../kexts/NVRM/nvrm_surfshare_abi.h"
 
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
@@ -155,13 +157,34 @@ static BOOL nvmtl_ws_surface_wait(void) {
     }
     return on == 1;
 }
-// What one WindowServer command buffer holds: the surfaces it marked pending in the kernel, and the textures whose shared
-// VRAM its commit marked newest. early is fixed at commit (nvmtl_ws_surface_wait): the marks are released part by part.
-@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; } @end
+@class NVMTLWSWriterGroup, NVMTLWSWriterGroupMember, NVMTLDeferredPublication;
+@interface NVMTLWSWriterGroupMember : NSObject {
+@public __weak NVMTLCommandBuffer *owner; __weak NVMTLWSWriterGroup *group; uint32_t surfaceID, cookie;
+    NSUInteger stateIndex; BOOL kernelJoined, readyRequested, readySuccess, readySent, surfaceReleased, finalPartRecorded;
+}
+@end
+@implementation NVMTLWSWriterGroupMember @end
+@interface NVMTLWSWriterGroup : NSObject {
+@public nvmtl_writer_handoff_group evidence; uint32_t surfaceID, plane, cookie, route;
+    uintptr_t backing; uint64_t request; NSUInteger kernelMembers, kernelReady, unjoinedHolds;
+    BOOL aborted, closed, surfaceSettled, surfaceOutFailed, published, emitted, traceFlushed, legacyFallbackPending;
+    NVMTLDeferredPublication *finalOutput; NSMutableArray *finalOutputs, *members;
+    uint32_t finalSeed; uint64_t publishBegin, publishReturn;
+}
+@end
+@implementation NVMTLWSWriterGroup @end
+// What one WindowServer command buffer holds: surfaces and (when the traced group
+// ABI is available) one producer epoch membership per eligible BGRA surface.
+@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early;
+    NSMutableDictionary *writerGroups, *writerMembers;
+} @end
 @implementation NVMTLSurfaceHolds @end
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
 // dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
-@interface NVMTLDeferredPublication : NSObject { @public NVMTLTexture *texture; BOOL dirtied; __weak NVMTLCommandBuffer *owner; NSUInteger part; } @end
+@interface NVMTLDeferredPublication : NSObject { @public NVMTLTexture *texture; BOOL dirtied; __weak NVMTLCommandBuffer *owner;
+    NSUInteger part; uint64_t submitSeq; uintptr_t queue, backing; uint32_t plane, route; BOOL finalPart;
+    NVMTLWSWriterGroupMember *groupMember;
+} @end
 @implementation NVMTLDeferredPublication @end
 // The kernel keeps one pending bit per surface, with no owner. WindowServer commits overlapping command buffers that
 // write the same surface, so the holders are counted here and the kernel mark is released only when the last of them has
@@ -174,12 +197,119 @@ static BOOL nvmtl_ws_surface_wait(void) {
 // a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
 static NSCountedSet *nvmtl_ws_pending_holds;
 static NSMutableDictionary<NSNumber *, NSMutableArray<NVMTLDeferredPublication *> *> *nvmtl_ws_deferred;
+static NSMutableDictionary<NSNumber *, NVMTLWSWriterGroup *> *nvmtl_ws_writer_groups;
+static _Atomic uint64_t nvmtl_ws_next_writer_request;
+static BOOL nvmtl_ws_group_resolve_locked(NVMTLWSWriterGroup *group);
 static NSObject *nvmtl_ws_lock(void) {
     static NSObject *lock; static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [NSObject new]; });
     return lock;
 }
-static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NSUInteger part, NVMTLTexture *t, BOOL dirtied, uint32_t sid) {
+static NVMTLTexture *nvmtl_ws_root_texture(NVMTLTexture *texture) {
+    while (texture && texture->_parent) texture = texture->_parent;
+    return texture;
+}
+static BOOL nvmtl_ws_surface_handoff_info(NVMTLCommandBuffer *cb, uint32_t sid,
+        uint32_t *plane, uintptr_t *backing, uint32_t *route) {
+    BOOL found = NO, direct = YES, same = YES;
+    uint32_t foundPlane = 0, foundRoute = 0;
+    uintptr_t foundBacking = 0;
+    for (NVMTLSubmissionPart *part in cb->_parts) {
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        for (NVMTLTexture *texture in part->surfaces) {
+            NVMTLTexture *root = nvmtl_ws_root_texture(texture);
+            if (!root->_surf || IOSurfaceGetID(root->_surf) != sid) continue;
+            uint32_t candidateSid = 0, candidatePlane = (uint32_t)root->_plane, candidateRoute = 0;
+            uintptr_t candidateBacking = 0;
+            const BOOL eligible = nvmtl_frame_trace_surface_handoff_identity(root, &candidateSid, &candidatePlane,
+                                                                              &candidateBacking, &candidateRoute);
+            if (!eligible || candidateSid != sid) direct = NO;
+            if (!found) {
+                found = YES; foundPlane = candidatePlane;
+                foundBacking = eligible ? candidateBacking : 0;
+                foundRoute = eligible ? candidateRoute : 0;
+            } else if (foundPlane != candidatePlane || !eligible || candidateBacking != foundBacking ||
+                       candidateRoute != foundRoute) same = NO;
+        }
+    }
+    if (plane) *plane = foundPlane;
+    if (backing) *backing = foundBacking;
+    if (route) *route = foundRoute;
+    return found && direct && same && foundBacking != 0;
+}
+static void nvmtl_ws_group_abort_locked(NVMTLWSWriterGroup *group) {
+    if (!group) return;
+    group->evidence.invalid = 1;
+    if (group->aborted) return;
+    group->aborted = YES;
+    (void)nvmtl_vk_surface_gpu_group(group->surfaceID, NVRM_SS_PLANE_GPU_GROUP_ABORT, group->cookie, NO);
+}
+// Called with nvmtl_ws_lock held. Every accepted JOIN is paired with one READY
+// at command-buffer completion, including members of an aborted epoch.
+static NVMTLWSWriterGroupMember *nvmtl_ws_group_join_locked(NVMTLCommandBuffer *cb,
+        NVMTLSurfaceHolds *holds, uint32_t sid, uint32_t plane, uintptr_t backing,
+        uint32_t route, BOOL eligible) {
+    if (!nvmtl_frame_trace_enabled() || !nvmtl_vk_surface_gpu_group_supported()) return nil;
+    if (!nvmtl_ws_writer_groups) nvmtl_ws_writer_groups = [NSMutableDictionary new];
+    NSNumber *key = @(sid);
+    NVMTLWSWriterGroup *group = nvmtl_ws_writer_groups[key];
+    uintptr_t queue = (uintptr_t)(__bridge void *)cb->_queue;
+    const uintptr_t candidateBacking = eligible ? backing : 0;
+    const uint32_t candidateRoute = eligible ? route : 0;
+    if (group && group->kernelReady == group->kernelMembers && !group->unjoinedHolds) {
+        // A drained but unpublished epoch cannot lend its cookie to a successor.
+        nvmtl_ws_group_abort_locked(group);
+        [nvmtl_ws_writer_groups removeObjectForKey:key];
+        group = nil;
+    }
+    BOOL began = NO;
+    if (!group) {
+        if (!eligible) return nil;
+        const uint32_t cookie = nvmtl_vk_surface_gpu_group(sid, NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, YES);
+        if (!cookie || (cookie & 0x80000000u)) return nil;
+        group = [NVMTLWSWriterGroup new];
+        group->surfaceID = sid; group->plane = plane; group->cookie = cookie;
+        group->backing = backing; group->route = route; group->members = [NSMutableArray new]; group->finalOutputs = [NSMutableArray new];
+        group->request = atomic_fetch_add_explicit(&nvmtl_ws_next_writer_request, 1, memory_order_relaxed) + 1;
+        if (!group->request) group->request = atomic_fetch_add_explicit(&nvmtl_ws_next_writer_request, 1, memory_order_relaxed) + 1;
+        if (!nvmtl_writer_handoff_init(&group->evidence, sid, plane, cookie, queue, backing, route)) {
+            (void)nvmtl_vk_surface_gpu_group(sid, NVRM_SS_PLANE_GPU_GROUP_ABORT, cookie, NO);
+            (void)nvmtl_vk_surface_gpu_group(sid, NVRM_SS_PLANE_GPU_GROUP_READY, cookie, NO);
+            return nil;
+        }
+        nvmtl_ws_writer_groups[key] = group;
+        began = YES;
+    } else if (group->closed || !eligible || group->plane != plane || group->backing != backing ||
+               group->route != route || group->evidence.queue != queue) {
+        nvmtl_ws_group_abort_locked(group);
+    }
+    const uint32_t joined = began ? group->cookie :
+        nvmtl_vk_surface_gpu_group(sid, NVRM_SS_PLANE_GPU_GROUP_JOIN, group->cookie, YES);
+    NVMTLWSWriterGroupMember *member = [NVMTLWSWriterGroupMember new];
+    member->owner = cb; member->group = group; member->surfaceID = sid; member->cookie = group->cookie;
+    member->stateIndex = NSUIntegerMax;
+    if (!joined || (joined & 0x80000000u) || joined != group->cookie) {
+        nvmtl_ws_group_abort_locked(group);
+        (void)nvmtl_vk_surface_gpu_mark(sid, YES);
+        group->legacyFallbackPending = YES;
+        member->kernelJoined = NO;
+        group->unjoinedHolds++;
+    } else {
+        member->kernelJoined = YES;
+        const int index = nvmtl_writer_handoff_join(&group->evidence, (uintptr_t)(__bridge void *)cb,
+            sid, plane, queue, candidateBacking, candidateRoute);
+        if (index >= 0) member->stateIndex = (NSUInteger)index;
+        else nvmtl_ws_group_abort_locked(group);
+        group->kernelMembers++;
+    }
+    [group->members addObject:member];
+    if (!holds->writerGroups) holds->writerGroups = [NSMutableDictionary new];
+    if (!holds->writerMembers) holds->writerMembers = [NSMutableDictionary new];
+    holds->writerGroups[key] = group; holds->writerMembers[key] = member;
+    return member;
+}
+static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NSUInteger part, NVMTLTexture *t, BOOL dirtied,
+        uint32_t sid, BOOL finalPart, NVMTLWSWriterGroupMember *member) {
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_deferred) nvmtl_ws_deferred = [NSMutableDictionary new];
         NSMutableArray *waiting = nvmtl_ws_deferred[@(sid)];
@@ -189,20 +319,80 @@ static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NSUInteger part, NVMTLText
         for (NSUInteger i = 0; i < waiting.count; i++) if (((NVMTLDeferredPublication *)waiting[i])->texture == t) { [waiting removeObjectAtIndex:i]; break; }
         NVMTLDeferredPublication *d = [NVMTLDeferredPublication new];
         d->texture = t; d->dirtied = dirtied; d->owner = owner; d->part = part;
+        if (member) {
+            NVMTLTexture *root = nvmtl_ws_root_texture(t);
+            NVMTLSubmissionPart *submission = part < owner->_parts.count && [owner->_parts[part] isKindOfClass:[NVMTLSubmissionPart class]]
+                ? owner->_parts[part] : nil;
+            d->submitSeq = submission && submission->queueSubmitted ? submission->commands.fx_seq : 0;
+            d->queue = (uintptr_t)(__bridge void *)owner->_queue; d->plane = (uint32_t)root->_plane;
+            d->route = root->_vramOn && !root->_surfaceLinear.img ? 1u : 0u;
+            d->backing = d->route ? (uintptr_t)root->_vramBuf.mem : 0;
+            d->finalPart = finalPart; d->groupMember = member;
+        }
         [waiting addObject:d];
     }
 }
+static void nvmtl_ws_group_drain_ready_locked(NVMTLWSWriterGroup *group) {
+    if (!group || group->unjoinedHolds) return;
+    for (NVMTLWSWriterGroupMember *member in group->members) {
+        if (!member->kernelJoined || !member->readyRequested || member->readySent) continue;
+        NVMTLCommandBuffer *owner = member->owner;
+        if (!owner) nvmtl_ws_group_abort_locked(group);
+        // One attempt per accepted member: an RPC error can be ambiguous about
+        // whether the kernel consumed READY, so retrying could decrement a peer.
+        member->readySent = YES;
+        const uint32_t status = nvmtl_vk_surface_gpu_group(member->surfaceID,
+            NVRM_SS_PLANE_GPU_GROUP_READY, member->cookie, NO);
+        if (status == member->cookie) {
+            if (owner && member->stateIndex != NSUIntegerMax &&
+                !nvmtl_writer_handoff_ready(&group->evidence, (uintptr_t)(__bridge void *)owner, member->readySuccess))
+                nvmtl_ws_group_abort_locked(group);
+            group->kernelReady++;
+        } else nvmtl_ws_group_abort_locked(group);
+    }
+}
+static void nvmtl_ws_group_ready_locked(NVMTLWSWriterGroupMember *member, BOOL successful) {
+    NVMTLWSWriterGroup *group = member ? member->group : nil;
+    if (!member || !group || member->readySent) return;
+    member->readyRequested = YES;
+    member->readySuccess = successful && member->finalPartRecorded;
+    if (!member->readySuccess) nvmtl_ws_group_abort_locked(group);
+    if (!member->kernelJoined) { member->readySent = YES; return; }
+    nvmtl_ws_group_drain_ready_locked(group);
+}
 // One holder lets go of a surface. The last one releases the kernel mark and moves the textures waiting for it to settled.
-static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled) {
+static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled, BOOL successful) {
     NSNumber *n = @(sid);
     @synchronized (nvmtl_ws_lock()) {
         if (![holds->ids containsObject:n]) return;
+        NVMTLWSWriterGroupMember *member = holds->writerMembers[n];
+        if (member) nvmtl_ws_group_ready_locked(member, successful);
         [holds->ids removeObject:n];
         [nvmtl_ws_pending_holds removeObject:n];
+        if (member && !member->surfaceReleased) {
+            member->surfaceReleased = YES;
+            if (!member->kernelJoined && member->group && member->group->unjoinedHolds)
+                member->group->unjoinedHolds--;
+            if (member->group) nvmtl_ws_group_drain_ready_locked(member->group);
+        }
         if ([nvmtl_ws_pending_holds countForObject:n]) return;
-        nvmtl_ws_mark(sid, NO);
+        NVMTLWSWriterGroup *group = holds->writerGroups[n];
+        if (group) {
+            group->closed = YES;
+            nvmtl_writer_handoff_close(&group->evidence);
+            nvmtl_ws_group_drain_ready_locked(group);
+            if (group->legacyFallbackPending && !group->unjoinedHolds) {
+                nvmtl_ws_mark(sid, NO);
+                group->legacyFallbackPending = NO;
+            }
+        } else nvmtl_ws_mark(sid, NO);
         NSArray *waiting = nvmtl_ws_deferred[n];
-        if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+        if (waiting.count) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+        else if (group) {
+            group->surfaceSettled = YES; group->surfaceOutFailed = YES;
+            nvmtl_ws_group_abort_locked(group);
+            (void)nvmtl_ws_group_resolve_locked(group);
+        }
     }
 }
 // Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
@@ -219,21 +409,135 @@ static BOOL nvmtl_ws_trace_unambiguous_owner(NVMTLDeferredPublication *d, NSArra
     }
     return YES;
 }
+static void nvmtl_ws_group_note_final_part(NVMTLWSWriterGroupMember *member, NVMTLCommandBuffer *cb,
+        NSUInteger partIndex, NVMTLSubmissionPart *part) {
+    if (!member || !member->kernelJoined || !member->group || !part) return;
+    @synchronized (nvmtl_ws_lock()) {
+        if (member->finalPartRecorded) return; // same surface and final part through another texture view
+        if (!nvmtl_writer_handoff_final_part(&member->group->evidence, (uintptr_t)(__bridge void *)cb,
+                (uint32_t)partIndex, part->commands.fx_seq, part->queueSubmitted, 1))
+            nvmtl_ws_group_abort_locked(member->group);
+        else member->finalPartRecorded = YES;
+    }
+}
+static NVMTLWSWriterGroupMember *nvmtl_ws_group_member_at(NVMTLWSWriterGroup *group, NSUInteger stateIndex) {
+    if (!group) return nil;
+    for (NVMTLWSWriterGroupMember *member in group->members)
+        if (member->kernelJoined && member->stateIndex == stateIndex) return member;
+    return nil;
+}
+static BOOL nvmtl_ws_group_record_output_locked(NVMTLWSWriterGroup *group, NVMTLDeferredPublication *d) {
+    if (!group || group->aborted || !d || !d->groupMember || d->groupMember->group != group || !d->finalPart) return NO;
+    NVMTLCommandBuffer *owner = d->owner;
+    if (!owner || !d->submitSeq || d->queue != group->evidence.queue || d->backing != group->backing ||
+        d->plane != group->plane || d->route != group->route) { nvmtl_ws_group_abort_locked(group); return NO; }
+    const BOOL finalInput = nvmtl_frame_trace_part_surface_input(owner, d->part, d->texture);
+    if (!nvmtl_writer_handoff_output(&group->evidence, (uintptr_t)(__bridge void *)owner, (uint32_t)d->part,
+            d->plane, d->queue, d->backing, 1, finalInput)) {
+        nvmtl_ws_group_abort_locked(group);
+        return NO;
+    }
+    if (!group->finalOutputs) group->finalOutputs = [NSMutableArray new];
+    if (![group->finalOutputs containsObject:d]) [group->finalOutputs addObject:d];
+    if (group->evidence.output_command_buffer == (uintptr_t)(__bridge void *)owner &&
+        group->evidence.output_part == d->part && group->evidence.output_submit_seq == d->submitSeq)
+        group->finalOutput = d;
+    return YES;
+}
+static BOOL nvmtl_ws_group_try_publish_locked(NVMTLWSWriterGroup *group) {
+    if (!group || group->published || group->aborted || !group->closed || !group->surfaceSettled ||
+        group->surfaceOutFailed || group->kernelReady != group->kernelMembers || group->unjoinedHolds ||
+        !group->finalOutput || !group->finalOutputs.count) return NO;
+    NSNumber *key = @(group->surfaceID);
+    if (nvmtl_ws_writer_groups[key] != group) { nvmtl_ws_group_abort_locked(group); return NO; }
+    uint32_t selected = UINT32_MAX;
+    if (!nvmtl_writer_handoff_qualify(&group->evidence, &selected)) {
+        nvmtl_ws_group_abort_locked(group);
+        return NO;
+    }
+    NVMTLWSWriterGroupMember *member = nvmtl_ws_group_member_at(group, selected);
+    NVMTLCommandBuffer *owner = member ? member->owner : nil;
+    NVMTLDeferredPublication *d = group->finalOutput;
+    if (!owner || d->owner != owner || !nvmtl_frame_trace_part_surface_input(owner, d->part, d->texture)) {
+        nvmtl_ws_group_abort_locked(group);
+        return NO;
+    }
+    group->publishBegin = mach_absolute_time();
+    const uint32_t published = nvmtl_vk_surface_gpu_group(group->surfaceID,
+        NVRM_SS_PLANE_GPU_GROUP_PUBLISH, group->cookie, NO);
+    group->publishReturn = mach_absolute_time();
+    if (published != group->cookie) { nvmtl_ws_group_abort_locked(group); return NO; }
+    group->finalSeed = d->texture->_surf ? IOSurfaceGetSeed(d->texture->_surf) : 0;
+    group->published = YES;
+    [nvmtl_ws_writer_groups removeObjectForKey:key];
+    return YES;
+}
+static BOOL nvmtl_ws_group_resolve_locked(NVMTLWSWriterGroup *group) {
+    if (!group || !group->closed || !group->surfaceSettled ||
+        group->kernelReady != group->kernelMembers || group->unjoinedHolds) return NO;
+    if (nvmtl_ws_group_try_publish_locked(group)) return YES;
+    nvmtl_ws_group_abort_locked(group);
+    NSNumber *key = @(group->surfaceID);
+    if (nvmtl_ws_writer_groups[key] == group) [nvmtl_ws_writer_groups removeObjectForKey:key];
+    if (!group->traceFlushed) { group->traceFlushed = YES; return YES; }
+    return NO;
+}
+static void nvmtl_ws_group_emit(NVMTLWSWriterGroup *group) {
+    if (!group || !group->finalOutputs.count || !nvmtl_frame_trace_enabled()) return;
+    if (group->published && !group->emitted) {
+        NVMTLDeferredPublication *d = group->finalOutput;
+        NVMTLCommandBuffer *owner = d->owner;
+        if (owner) nvmtl_frame_trace_writer_handoff(owner, d->part, group->surfaceID, group->plane,
+            group->finalSeed, group->request, nvmtl_frame_trace_queue_id(owner), d->submitSeq,
+            group->cookie, group->kernelMembers, group->publishBegin, group->publishReturn, group->route);
+        for (NVMTLDeferredPublication *output in group->finalOutputs) {
+            NVMTLCommandBuffer *outputOwner = output->owner;
+            if (outputOwner) nvmtl_frame_trace_publish(outputOwner, output->part, @[output->texture]);
+        }
+        group->emitted = YES;
+        return;
+    }
+    if (group->traceFlushed && !group->emitted) {
+        for (NVMTLDeferredPublication *output in group->finalOutputs) {
+            NVMTLCommandBuffer *owner = output->owner;
+            if (owner) nvmtl_frame_trace_publish(owner, output->part, @[output->texture]);
+        }
+        group->emitted = YES;
+    }
+}
 static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
     BOOL ok = YES;
+    NSMutableSet<NVMTLWSWriterGroup *> *groups = nil;
     for (NVMTLDeferredPublication *d in settled) {
+        NVMTLWSWriterGroup *group = d->groupMember ? d->groupMember->group : nil;
+        if (group) { if (!groups) groups = [NSMutableSet new]; [groups addObject:group]; }
         if (d->dirtied ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut]) {
             // The last holder may be a different command buffer from the writer. Publish trace evidence under the
             // original writer and part, and only when that owner is still live and no competing owner names the same
             // surface version. If ownership has disappeared, the pixels still publish but attribution stays missing.
-            if (nvmtl_frame_trace_enabled() && nvmtl_ws_trace_unambiguous_owner(d, settled)) {
+            BOOL delayedForHandoff = NO;
+            if (group && d->finalPart) {
+                @synchronized (nvmtl_ws_lock()) { delayedForHandoff = nvmtl_ws_group_record_output_locked(group, d); }
+            }
+            if (!delayedForHandoff && nvmtl_frame_trace_enabled() && nvmtl_ws_trace_unambiguous_owner(d, settled)) {
                 NVMTLCommandBuffer *owner = d->owner;
                 if (owner) nvmtl_frame_trace_publish(owner, d->part, @[d->texture]);
             }
             continue;
         }
+        if (group) {
+            @synchronized (nvmtl_ws_lock()) { group->surfaceOutFailed = YES; nvmtl_ws_group_abort_locked(group); }
+        }
         if (cb && d->owner == cb) ok = NO;
         else nvlog("WindowServer surface %u: publication after its last write refused", (unsigned)IOSurfaceGetID(d->texture->_surf));
+    }
+    for (NVMTLWSWriterGroup *group in groups) {
+        BOOL flush = NO;
+        @synchronized (nvmtl_ws_lock()) {
+            group->surfaceSettled = YES;
+            flush = nvmtl_ws_group_resolve_locked(group);
+        }
+        if (flush) nvmtl_ws_group_emit(group);
     }
     return ok;
 }
@@ -267,6 +571,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!ids) return;
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
     holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
+    const BOOL groupTrace = holds->early && nvmtl_frame_trace_enabled() && nvmtl_vk_surface_gpu_group_supported();
     if (holds->early) {
         // One kernel mark per surface plane per commit. A surface that several parts of this command buffer write, or
         // that several textures (views, planes' wrappers) share, was marked once for each of them, back to back with no
@@ -292,7 +597,12 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
             [nvmtl_ws_pending_holds addObject:n];
             if (nvmtl_frame_trace_enabled()) {
                 const uint32_t sid = n.unsignedIntValue;
-                nvmtl_frame_trace_mark(cb, sid, nvmtl_vk_surface_gpu_mark_trace(sid, YES));
+                uint32_t plane = 0, route = 0; uintptr_t backing = 0;
+                const BOOL eligible = groupTrace && nvmtl_ws_surface_handoff_info(cb, sid, &plane, &backing, &route);
+                NVMTLWSWriterGroupMember *member = groupTrace
+                    ? nvmtl_ws_group_join_locked(cb, holds, sid, plane, backing, route, eligible) : nil;
+                if (member) nvmtl_frame_trace_mark(cb, sid, 0);
+                else nvmtl_frame_trace_mark(cb, sid, nvmtl_vk_surface_gpu_mark_trace(sid, YES));
             } else nvmtl_ws_mark(n.unsignedIntValue, YES);
         }
     }
@@ -313,17 +623,19 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
     for (NVMTLTexture *t in part->surfaces) {
         if (!t->_surf) { [publish addObject:t]; continue; }
         const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
-        // deferred before the release below, so the release that turns out to be the last one publishes it
-        nvmtl_ws_defer(cb, index, t, [holds->dirtied containsObject:t], sid);
         BOOL later = NO;
         for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
             NVMTLSubmissionPart *next = cb->_parts[i];
             if (![next isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *other in next->surfaces) if (other->_surf && (uint32_t)IOSurfaceGetID(other->_surf) == sid) { later = YES; break; }
         }
+        NVMTLWSWriterGroupMember *member = holds->writerMembers[@(sid)];
+        // defer before the release below, so the release that turns out to be the last one publishes it
+        nvmtl_ws_defer(cb, index, t, [holds->dirtied containsObject:t], sid, !later, member);
+        if (!later) nvmtl_ws_group_note_final_part(member, cb, index, part);
         if (!later) [last addObject:@(sid)];
     }
-    for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+    for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled, YES);
     return publish;
 }
 // The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
@@ -332,7 +644,7 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     if (!holds) return;
     NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
     NSMutableArray *settled = [NSMutableArray new];
-    for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+    for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled, NO);
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     (void)nvmtl_ws_publish_settled(settled, nil);
 }

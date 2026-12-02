@@ -2834,6 +2834,34 @@ uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t surfaceID, int pending)
         NVRM_SS_PLANE_GPU_MARK | NVRM_SS_PLANE_GPU_MARK_TRACE | (pending ? 1u : 0u));
     return status & 0x80000000u ? 0 : status;
 }
+static uint32_t nvmtl_vk_surface_gpu_group_plane(uint32_t operation, uint32_t cookie, int pending)
+{
+    return NVRM_SS_PLANE_GPU_MARK | NVRM_SS_PLANE_GPU_GROUP |
+        ((operation << NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) & NVRM_SS_PLANE_GPU_GROUP_OP_MASK) |
+        ((cookie << NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT) & NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK) |
+        (pending ? 1u : 0u);
+}
+int nvmtl_vk_surface_gpu_group_supported(void)
+{
+    static int supported = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint32_t status = 0;
+        if (pnvk_surface_dirty && g_dev)
+            status = pnvk_surface_dirty(g_dev, 0,
+                nvmtl_vk_surface_gpu_group_plane(NVRM_SS_PLANE_GPU_GROUP_PROBE,
+                    NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE, 0));
+        supported = status == NVRM_SS_PLANE_GPU_GROUP_CAPABILITY;
+    });
+    return supported;
+}
+uint32_t nvmtl_vk_surface_gpu_group(uint32_t surfaceID, uint32_t operation, uint32_t cookie, int pending)
+{
+    if (!surfaceID || !pnvk_surface_dirty || !g_dev || !nvmtl_vk_surface_gpu_group_supported() ||
+        operation > NVRM_SS_PLANE_GPU_GROUP_ABORT || cookie > (NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK >> NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT)) return 0;
+    return pnvk_surface_dirty(g_dev, surfaceID,
+        nvmtl_vk_surface_gpu_group_plane(operation, cookie, pending));
+}
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
 int nvmtl_vk_accel_surface_wait(void)
 {

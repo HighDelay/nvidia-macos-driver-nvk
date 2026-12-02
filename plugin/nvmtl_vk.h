@@ -639,4 +639,6 @@ int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane);
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane);
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending);
 uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t surfaceID, int pending);
+int nvmtl_vk_surface_gpu_group_supported(void);
+uint32_t nvmtl_vk_surface_gpu_group(uint32_t surfaceID, uint32_t operation, uint32_t cookie, int pending);
 int nvmtl_vk_accel_surface_wait(void);
