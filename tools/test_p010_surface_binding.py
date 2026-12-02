@@ -166,6 +166,9 @@ static IOReturn IOSurfaceUnlock(IOSurfaceRef s, uint32_t flags, uint32_t *seed) 
 
 static unsigned sync_uploads, async_uploads, async_planes, pending_checks;
 static unsigned direct_uploads, mapping_requests, traced_uploads, frame_upload_events;
+static void nvmtl_p010_mapping_log(const char *kind, const char *details) {
+    (void)kind; (void)details;
+}
 static nvk_queue test_queue;
 static nvk_image *submitted_images[2];
 static int async_result, direct_result, mapping_enabled=1;

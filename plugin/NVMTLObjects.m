@@ -2157,6 +2157,17 @@ static int nvmtl_p010_host_budget_reserve(size_t bytes) {
 static void nvmtl_p010_host_budget_release(size_t bytes) {
     atomic_fetch_sub_explicit(&g_p010_host_import_bytes, bytes, memory_order_acq_rel);
 }
+static void nvmtl_p010_mapping_log(const char *kind, const char *details) {
+    char line[1024];
+    const char *process = getprogname();
+    if (!process || !*process) process = "unknown";
+    snprintf(line, sizeof line, "%s proc=%s pid=%d time_ns=%llu %s", kind, process, getpid(),
+             (unsigned long long)clock_gettime_nsec_np(CLOCK_REALTIME), details ? details : "");
+    // Unlike nvlog_line, the unified-log path is visible for release WindowServer
+    // even when its privileged environment cannot opt into a private log file.
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "%{public}s", line);
+    if (nvmtl_process_env_on()) nvlog_every("%s", line);
+}
 @interface NVMTLP010HostMapping : NSObject {
 @public IOSurfaceRef _surface; uint32_t _surfaceID; uintptr_t _base; size_t _size; uint64_t _lastUse;
     nvk_buffer _buffer; BOOL _budgeted;
@@ -2244,10 +2255,13 @@ static void nvmtl_p010_mapping_prune_locked(uint64_t now) {
             removed++;
         } else i++;
     }
-    if (removed && nvmtl_p010_mapping_stats_on())
-        nvlog("P010 mapping cache idle expiry: evicted=%llu entries=%lu live_bytes=%llu",
-              (unsigned long long)removed, (unsigned long)g_p010_mapping_cache.count,
-              (unsigned long long)atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed));
+    if (removed && nvmtl_p010_mapping_stats_on()) {
+        char details[256];
+        snprintf(details, sizeof details, "evicted=%llu entries=%lu live_bytes=%llu",
+                 (unsigned long long)removed, (unsigned long)g_p010_mapping_cache.count,
+                 (unsigned long long)atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed));
+        nvmtl_p010_mapping_log("NVMTL_P010_IDLE", details);
+    }
 }
 static BOOL nvmtl_p010_mapping_make_room_locked(size_t bytes, uint64_t now) {
     const uint64_t importLimit = nvmtl_p010_mapping_import_cap();
@@ -3149,25 +3163,28 @@ static void nvmtl_p010_note_queued(BOOL pair, BOOL pool, BOOL warm, NVMTLTexture
         const uint64_t imports = atomic_load_explicit(&g_p010_mapping_imports, memory_order_relaxed);
         const uint64_t importNs = atomic_load_explicit(&g_p010_mapping_import_ns, memory_order_relaxed);
         const BOOL poolRing = nvmtl_p010_mapping_pool_ring_on();
-        nvlog("P010 mapping stats: profile=%s stats_uploads=%llu pool_uploads=%llu cap_mib=%llu cache_limit=%llu idle_ms=%llu hits=%llu misses=%llu imports=%llu import_failures=%llu import_avg_us=%llu import_max_us=%llu evict_idle=%llu evict_budget=%llu evict_count=%llu budget_reject=%llu live_bytes=%llu peak_bytes=%llu peak_entries=%llu",
-              poolRing ? "pool-ring" : "default",
-              (unsigned long long)statsUploads, (unsigned long long)n,
-              (unsigned long long)(nvmtl_p010_mapping_import_cap() >> 20),
-              (unsigned long long)nvmtl_p010_mapping_cache_limit(),
-              (unsigned long long)(nvmtl_p010_mapping_idle_ns() / 1000000ull),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_hits, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_misses, memory_order_relaxed),
-              (unsigned long long)imports,
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_import_failures, memory_order_relaxed),
-              (unsigned long long)(imports ? importNs / imports / 1000u : 0),
-              (unsigned long long)(atomic_load_explicit(&g_p010_mapping_import_max_ns, memory_order_relaxed) / 1000u),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_idle_evictions, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_budget_evictions, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_count_evictions, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_budget_rejections, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_peak_bytes, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit(&g_p010_mapping_peak_entries, memory_order_relaxed));
+        char details[768];
+        snprintf(details, sizeof details,
+                 "profile=%s stats_uploads=%llu pool_uploads=%llu cap_mib=%llu cache_limit=%llu idle_ms=%llu hits=%llu misses=%llu imports=%llu import_failures=%llu import_avg_us=%llu import_max_us=%llu evict_idle=%llu evict_budget=%llu evict_count=%llu budget_reject=%llu live_bytes=%llu peak_bytes=%llu peak_entries=%llu",
+                 poolRing ? "pool-ring" : "default",
+                 (unsigned long long)statsUploads, (unsigned long long)n,
+                 (unsigned long long)(nvmtl_p010_mapping_import_cap() >> 20),
+                 (unsigned long long)nvmtl_p010_mapping_cache_limit(),
+                 (unsigned long long)(nvmtl_p010_mapping_idle_ns() / 1000000ull),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_hits, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_misses, memory_order_relaxed),
+                 (unsigned long long)imports,
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_import_failures, memory_order_relaxed),
+                 (unsigned long long)(imports ? importNs / imports / 1000u : 0),
+                 (unsigned long long)(atomic_load_explicit(&g_p010_mapping_import_max_ns, memory_order_relaxed) / 1000u),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_idle_evictions, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_budget_evictions, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_count_evictions, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_budget_rejections, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_peak_bytes, memory_order_relaxed),
+                 (unsigned long long)atomic_load_explicit(&g_p010_mapping_peak_entries, memory_order_relaxed));
+        nvmtl_p010_mapping_log("NVMTL_P010_STATS", details);
     }
 }
 static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb, NVMTLTexture *t,

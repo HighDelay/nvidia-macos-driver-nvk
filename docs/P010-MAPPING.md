@@ -39,6 +39,15 @@ kernel trace to stop collection while leaving playback in the same process.
 Use `NVMTL_P010_MAPPING_STATS=1` only for a deliberately continuous diagnostic.
 With statistics unset or disabled, timing calls and counter updates are skipped.
 
+Statistics and idle-expiry summaries are emitted as public unified-log events
+with `proc`, `pid` and `time_ns` fields, so release WindowServer events remain
+collectable even though privileged processes do not write the opt-in NVMTL log
+file. Query a short capture with:
+
+```sh
+/usr/bin/log show --last 5m --style compact --predicate 'eventMessage CONTAINS "NVMTL_P010_STATS" OR eventMessage CONTAINS "NVMTL_P010_IDLE"'
+```
+
 The summary reports cache hits and misses, host-import count/failures and
 average/maximum import time, idle/budget/count eviction reasons, budget
 rejections, live and peak imported bytes, and peak entry count. Idle expiry also
