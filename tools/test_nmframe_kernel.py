@@ -371,8 +371,12 @@ slot_harness = r'''#include <cassert>
 using UInt64 = unsigned long long;
 using UInt32 = unsigned int;
 using SInt32 = int;
+using SInt64 = long long;
 static int OSAddAtomic(int delta, volatile SInt32 *value) {
     return __atomic_add_fetch(value, delta, __ATOMIC_ACQ_REL);
+}
+static bool OSCompareAndSwap(UInt32 oldValue, UInt32 newValue, volatile UInt32 *value) {
+    return __atomic_compare_exchange_n(value, &oldValue, newValue, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 static void IOLog(const char *format, ...) {
     va_list args; va_start(args, format); std::vprintf(format, args); va_end(args);

@@ -552,6 +552,36 @@ struct NVRMFrameTraceSlot {
     volatile UInt64 flip;
     volatile UInt32 sid, writer, pipe;
 };
+// Vblank evidence is capture-only and bounded per framebuffer; the IRQ callback only snapshots and queues it.
+static const SInt32 kNmFrameTraceVblankMax = 4096;
+static volatile SInt64 gNmFrameTraceVblankEpoch = 1;
+static bool nvrmFrameTraceSlotActive(NVRMFrameTraceSlot *slots, unsigned head)
+{
+    if (!slots || head >= 8) return false;
+    const UInt64 flip = __atomic_load_n(&slots[head].flip, __ATOMIC_ACQUIRE);
+    return flip != 0 && flip != ~0ull;
+}
+static bool nvrmFrameTraceClaimVblankLine(volatile SInt32 *lines)
+{
+    if (!lines) return false;
+    const SInt32 old = OSAddAtomic(0, lines);
+    if (old < 0 || old >= kNmFrameTraceVblankMax) return false;
+    // A concurrent timer and hardware delivery may race for the final slot; losing one record is safer than spinning.
+    return OSCompareAndSwap((UInt32)old, (UInt32)(old + 1), (volatile UInt32 *)lines);
+}
+static void nvrmFrameTraceVblankEmit(volatile SInt32 *lines, UInt64 t, UInt32 gpu,
+                                    unsigned head, UInt64 count, UInt64 epoch,
+                                    const char *source, const char *observation)
+{
+    if (!t || !count || !epoch || head >= 8 || !source || !observation ||
+        !nvrmFrameTraceClaimVblankLine(lines)) return;
+    IOLog("NMFRAME event=physical_vblank t=%llu gpu=%u head=%u count=%llu epoch=%llu source=%s observation=%s\n",
+          (unsigned long long)t, (unsigned)gpu, head, (unsigned long long)count,
+          (unsigned long long)epoch, source, observation);
+    kprintf("NMFRAME event=physical_vblank t=%llu gpu=%u head=%u count=%llu epoch=%llu source=%s observation=%s\n",
+            (unsigned long long)t, (unsigned)gpu, head, (unsigned long long)count,
+            (unsigned long long)epoch, source, observation);
+}
 // The traced flip path holds NVRMDisplayGate and its primary-head gate from prepare through notifier polling, so a
 // second submit cannot replace this per-instance/per-head payload. Latch snapshots identity before the one-shot cookie CAS.
 static void nvrmFrameTraceEmit(const char *event, UInt64 t, UInt32 sid, UInt32 writer,
@@ -773,7 +803,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     void notifyConnectionChanged(unsigned delayMs);
     static void connectNotifyFire(thread_call_param_t p0, thread_call_param_t);
     volatile SInt32 fStopping = 0;
-    void scheduleCall(thread_call_t call, uint64_t deadline);
+    void scheduleCall(thread_call_t call, uint64_t deadline, bool hwVblTrace = false,
+                      UInt64 hwVblTraceTick = 0, UInt64 hwVblTraceCount = 0);
     thread_call_t fSampler = nullptr; unsigned fSamples = 0;
     static void trace(const char *s);
     thread_call_t fVblTimer = nullptr;
@@ -781,6 +812,10 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     thread_call_t fHwVblCall = nullptr;
     volatile uint64_t fHwVblLast = 0;
     volatile unsigned long long fHwVblCalls = 0;
+    volatile UInt64 fHwVblTraceCount = 0, fVblFallbackTraceCount = 0;
+    UInt64 fHwVblTraceEpoch = 0, fHwVblTraceTick = 0, fHwVblTracePendingCount = 0;
+    bool fHwVblTracePending = false;
+    volatile SInt32 fNmFrameTraceVblLines = 0;
     unsigned fModeSetTicks = 0;
     bool fGopResources = false;
     NvrmRuntimeDemand fRuntimeDemand;
@@ -3445,14 +3480,36 @@ static bool hwVblRetryDue(unsigned tries, unsigned ticksSinceTry)
 void NVRMNVDAFramebuffer::hwVblIntr(NvU64 param, NvU64)
 {
     NVRMNVDAFramebuffer *me = (NVRMNVDAFramebuffer *)(uintptr_t)param;
+    // NVKMS supplies a second callback argument, but this fork has no ABI definition for its clock domain.
+    // Use a local Mach tick only while a traced flip is live; it is callback observation time, not raster-edge time.
+    const bool traceActive = nvrmFrameTraceSlotActive(me->fNmFrameTraceSlots, me->fHead);
+    const UInt64 traceTick = traceActive ? mach_absolute_time() : 0;
+    const UInt64 traceCount = traceActive
+        ? __atomic_add_fetch(&me->fHwVblTraceCount, 1, __ATOMIC_RELAXED) : 0;
     uint64_t now = 0; clock_get_uptime(&now); me->fHwVblLast = now;
-    me->scheduleCall(me->fHwVblCall, 0);
+    me->scheduleCall(me->fHwVblCall, 0, traceActive, traceTick, traceCount);
 }
 void NVRMNVDAFramebuffer::hwVblDeliver(thread_call_param_t p0, thread_call_param_t)
 {
     NVRMNVDAFramebuffer *me = (NVRMNVDAFramebuffer *)p0;
     NVRMCallReference callReference(me);
     if (OSAddAtomic(0, &me->fStopping)) return;
+    UInt64 traceTick = 0, traceCount = 0;
+    bool tracePending = false;
+    if (me->fFlipCacheLock) {
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(me->fFlipCacheLock);
+        tracePending = me->fHwVblTracePending;
+        if (tracePending) {
+            traceTick = me->fHwVblTraceTick;
+            traceCount = me->fHwVblTracePendingCount;
+            me->fHwVblTracePending = false;
+        }
+        IOSimpleLockUnlockEnableInterrupt(me->fFlipCacheLock, state);
+    }
+    if (tracePending)
+        nvrmFrameTraceVblankEmit(&me->fNmFrameTraceVblLines, traceTick, me->fGpuId,
+                                 me->fHead, traceCount, me->fHwVblTraceEpoch,
+                                 "hw", "interrupt_callback");
     if (!me->fHwVblCb) return;
     if (me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; }
     if (++me->fHwVblCalls == 1) FBLOG("hw vblank: first VBL from head %u's real vblank (period %llu abs)", me->fHead, me->vblPeriodAbs());
@@ -3489,7 +3546,17 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     }
     {   uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->vblPeriodAbs();
         const bool hwLive = me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
-        if (!hwLive && me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; } }
+        if (!hwLive && me->fVbl.proc) {
+            const bool traceActive = nvrmFrameTraceSlotActive(me->fNmFrameTraceSlots, me->fHead);
+            const UInt64 traceTick = traceActive ? mach_absolute_time() : 0;
+            const UInt64 traceCount = traceActive
+                ? __atomic_add_fetch(&me->fVblFallbackTraceCount, 1, __ATOMIC_RELAXED) : 0;
+            me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++;
+            if (traceActive)
+                nvrmFrameTraceVblankEmit(&me->fNmFrameTraceVblLines, traceTick, me->fGpuId,
+                                         me->fHead, traceCount, me->fHwVblTraceEpoch,
+                                         "timer", "timer_callback");
+        } }
     uint64_t period = 0, now = 0;
     period = me->vblPeriodAbs();
     clock_get_uptime(&now);
@@ -3698,6 +3765,8 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     }
     fKms = (struct NvKmsKapiFunctionsTable *)displayPtrs.kapi;
     fGpuId = (NvU32)propU64(provider, "gpu-id");
+    // Distinguish counter resets when this framebuffer object is restarted by hotplug or service teardown.
+    fHwVblTraceEpoch = (UInt64)OSAddAtomic64(1, &gNmFrameTraceVblankEpoch);
     fIndex = (unsigned)propU64(provider, "fb-index");
     UInt32 hdrArg = 0, tenBitArg = 0;
     fHdrEnabled = PE_parse_boot_argn("nvfbhdr", &hdrArg, sizeof hdrArg) && hdrArg == 1;
@@ -3872,11 +3941,17 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     }
     return true;
 }
-void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline)
+void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline, bool hwVblTrace,
+                                       UInt64 hwVblTraceTick, UInt64 hwVblTraceCount)
 {
     if (!call || !fFlipCacheLock) return;
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
     if (!fStopping) {
+        if (hwVblTrace) {
+            fHwVblTraceTick = hwVblTraceTick;
+            fHwVblTracePendingCount = hwVblTraceCount;
+            fHwVblTracePending = true;
+        }
         retain();
         const bool cursor = call == fCursorCall;
         if (cursor) OSAddAtomic(1, &fCursorOutstanding);
