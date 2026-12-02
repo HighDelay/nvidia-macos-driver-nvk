@@ -7,6 +7,7 @@
 #import <mach/mach_time.h>
 #include "nvmtl_writer_handoff.h"
 #include "../kexts/NVRM/nvrm_surfshare_abi.h"
+#include <sys/sysctl.h>
 
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
@@ -129,18 +130,58 @@ BOOL nvmtl_frame_trace_source_writer_lookup(NVMTLCommandBuffer *consumer, NVMTLT
 // older NVAccel, debug.nvaccel_surface_gpu_on=0) keeps WindowServer's own wait; that answer is re-read every second.
 static _Atomic int nvmtl_ws_marks_on = -1;
 static _Atomic uint64_t nvmtl_ws_marks_checked;
+enum { NVMTL_WS_WAIT_DEFAULT, NVMTL_WS_WAIT_COMPLETION, NVMTL_WS_WAIT_TRACE_MARKS };
+static dispatch_once_t nvmtl_ws_config_once;
+static int nvmtl_ws_process_is_server, nvmtl_ws_policy_value;
+static void nvmtl_ws_configure(void) {
+    dispatch_once(&nvmtl_ws_config_once, ^{
+        const char *process = getprogname();
+        nvmtl_ws_process_is_server = process && !strcmp(process, "WindowServer");
+        const char *value = getenv("NVMTL_WS_WAIT_COMPLETION");
+        // Preserve the historical presence-means-completion contract for every value except this explicit WindowServer mode.
+        nvmtl_ws_policy_value = !value ? NVMTL_WS_WAIT_DEFAULT : !strcmp(value, "trace-marks")
+            ? NVMTL_WS_WAIT_TRACE_MARKS : NVMTL_WS_WAIT_COMPLETION;
+    });
+}
+static BOOL nvmtl_ws_is_windowserver(void) {
+    nvmtl_ws_configure();
+    return nvmtl_ws_process_is_server;
+}
+static int nvmtl_ws_wait_policy(void) {
+    nvmtl_ws_configure();
+    return nvmtl_ws_policy_value;
+}
+static BOOL nvmtl_ws_nmframe_trace_enabled(void) {
+    int enabled = 0;
+    size_t size = sizeof enabled;
+    // A missing or unreadable trace gate is deliberately off: normal playback must retain the completion wait.
+    return sysctlbyname("debug.nvaccel_nmframe_trace", &enabled, &size, NULL, 0) == 0 &&
+        size == sizeof enabled && enabled != 0;
+}
 static BOOL nvmtl_ws_kernel_waits(void) {
-    static int ws = -1;
-    if (ws < 0) ws = getprogname() && !strcmp(getprogname(), "WindowServer") && !getenv("NVMTL_WS_WAIT_COMPLETION");
-    if (!ws) return NO;
+    if (!nvmtl_ws_is_windowserver()) return NO;
+    const int policy = nvmtl_ws_wait_policy();
+    if (policy == NVMTL_WS_WAIT_COMPLETION) return NO;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (atomic_load(&nvmtl_ws_marks_on) < 0 || now - atomic_load(&nvmtl_ws_marks_checked) > 1000000000ull) {
-        const int on = nvmtl_vk_surface_gpu_mark(0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
+        // trace-marks keeps WindowServer's completion wait, but opts into kernel writer marks only while NMFRAME is
+        // explicitly enabled. Both probes share this one-second gate; unsupported/missing sysctls fail closed.
+        const int trace = policy != NVMTL_WS_WAIT_TRACE_MARKS || nvmtl_ws_nmframe_trace_enabled();
+        const int on = trace && nvmtl_vk_surface_gpu_mark(0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
         if (on != atomic_exchange(&nvmtl_ws_marks_on, on))
-            nvlog("WindowServer frame completion: %s", on ? "the swap waits in NVAccel (no composite wait here)" : "waiting for each composite here");
+            nvlog("WindowServer frame completion: %s%s", on ? "the swap waits in NVAccel (no composite wait here)" : "waiting for each composite here",
+                  policy == NVMTL_WS_WAIT_TRACE_MARKS ? (trace ? " (trace-marks opt-in)" : " (trace-marks gate off)") : "");
         atomic_store(&nvmtl_ws_marks_checked, now);
     }
     return atomic_load(&nvmtl_ws_marks_on) == 1;
+}
+static BOOL nvmtl_ws_waits_for_gpu_completion(void) {
+    if (!nvmtl_ws_is_windowserver()) return NO;
+    const int policy = nvmtl_ws_wait_policy();
+    // This mode always waits for actual GPU completion, even while the sampled trace gate changes. Marks add attribution;
+    // they never decide whether WindowServer returns after scheduled or completed.
+    if (policy != NVMTL_WS_WAIT_DEFAULT) return YES;
+    return !nvmtl_ws_kernel_waits();
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
 static void nvmtl_ws_mark(uint32_t sid, BOOL pending) { (void)nvmtl_vk_surface_gpu_mark(sid, pending); }

@@ -9406,10 +9406,8 @@ static void nvmtl_late_present(void) {
 // page-off orders CPU captures. Keep the completion fallback when the kernel
 // does not accept the marks or NVMTL_WS_WAIT_COMPLETION requests it.
 - (BOOL)commitAndWaitUntilSubmitted {
-    static int ws = -1;
-    if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
     [self commit];
-    if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; else [self waitUntilScheduled];
+    if (nvmtl_ws_waits_for_gpu_completion()) [self waitUntilCompleted]; else [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
 - (void)commit {
