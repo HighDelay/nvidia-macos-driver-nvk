@@ -11,6 +11,13 @@ waits. Keep the native brightness and speaker controls, per-display timing
 limits and generation invalidation on disconnect. The sandbox decoder list
 and the existing single-Ampere QuickTime policy both remain available.
 
+Preserve the per-head frame tracing and queued P010 upload. The capture can
+join an IOSurface's confirmed writer to a buffered copy and that head's KMS
+flip and latch. A managed HDR aperture copy reports the framebuffer's actual
+copy interval and head. Build the Metal plugin and NVEncVT with the same
+pool-lease ABI before staging the driver. Reims informed the design of these
+independently implemented changes.
+
 ## 16-bit compute buffer offsets
 
 Preserve scalar 16-bit array accesses when the Metal binding starts between

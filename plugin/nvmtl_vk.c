@@ -7,10 +7,12 @@
 #include "nvmtl_game_priority.h"
 #include <dlfcn.h>
 #include <notify.h>
+#include <os/log.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +39,8 @@
 #include "nvmtl_icb_record.h"
 #include "nvmtl_copy_compat.h"
 #include "nvmtl_sampler_state.h"
+#include "nvmtl_p010_copy.h"
+#include "../kexts/NVRM/nvrm_surfshare_abi.h"
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 static uint32_t g_cbuf_limit, g_cbuf_dynamic_limit, g_cbuf_stage_limit;
@@ -348,6 +352,8 @@ typedef struct nvmtl_grace_img { nvk_image img; void *bufview, *alias; uint64_t 
 static pthread_mutex_t g_grace_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_grace_img *g_grace_head, *g_grace_tail; static uint64_t g_grace_n, g_grace_reaped, g_cmd_finished_seq;
 static void nvmtl_vk_image_destroy_now(nvk_image *i);
+static int nvmtl_asyncplanes_pending_image(VkImage img);
+static void nvmtl_asyncplanes_wake_waiters(void);
 static void nvmtl_dlss_views_drop(VkImage img);   // DLSS Super Resolution section, near the end
 /* The lifetime horizon and all changes to its counts share g_grace_lock.
    Diagnostic readers may read the atomic counts without that lock. Queue sequence
@@ -386,6 +392,8 @@ static void nvmtl_image_grace_reap(void)
     nvmtl_grace_img *due = NULL, **tail = &due; uint64_t n = 0;
     pthread_mutex_lock(&g_grace_lock);
     while (g_grace_head && g_grace_head->seq <= g_cmd_finished_seq) {
+        if (!g_grace_head->bufview && !g_grace_head->alias &&
+            nvmtl_asyncplanes_pending_image((VkImage)g_grace_head->img.img)) break;
         nvmtl_grace_img *e = g_grace_head; g_grace_head = e->next; if (!g_grace_head) g_grace_tail = NULL;
         e->next = NULL; *tail = e; tail = &e->next; g_grace_n--; g_grace_reaped++; n++;
     }
@@ -2820,6 +2828,41 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
 {
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
     return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : 0u));
+}
+uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t surfaceID, int pending)
+{
+    if (!pnvk_surface_dirty || !g_dev) return 0;
+    const uint32_t status = pnvk_surface_dirty(g_dev, surfaceID,
+        NVRM_SS_PLANE_GPU_MARK | NVRM_SS_PLANE_GPU_MARK_TRACE | (pending ? 1u : 0u));
+    return status & 0x80000000u ? 0 : status;
+}
+static uint32_t nvmtl_vk_surface_gpu_group_plane(uint32_t operation, uint32_t cookie, int pending)
+{
+    return NVRM_SS_PLANE_GPU_MARK | NVRM_SS_PLANE_GPU_GROUP |
+        ((operation << NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) & NVRM_SS_PLANE_GPU_GROUP_OP_MASK) |
+        ((cookie << NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT) & NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK) |
+        (pending ? 1u : 0u);
+}
+int nvmtl_vk_surface_gpu_group_supported(void)
+{
+    static int supported = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint32_t status = 0;
+        if (pnvk_surface_dirty && g_dev)
+            status = pnvk_surface_dirty(g_dev, 0,
+                nvmtl_vk_surface_gpu_group_plane(NVRM_SS_PLANE_GPU_GROUP_PROBE,
+                    NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE, 0));
+        supported = status == NVRM_SS_PLANE_GPU_GROUP_CAPABILITY;
+    });
+    return supported;
+}
+uint32_t nvmtl_vk_surface_gpu_group(uint32_t surfaceID, uint32_t operation, uint32_t cookie, int pending)
+{
+    if (!surfaceID || !pnvk_surface_dirty || !g_dev || !nvmtl_vk_surface_gpu_group_supported() ||
+        operation > NVRM_SS_PLANE_GPU_GROUP_ABORT || cookie > (NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK >> NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT)) return 0;
+    return pnvk_surface_dirty(g_dev, surfaceID,
+        nvmtl_vk_surface_gpu_group_plane(operation, cookie, pending));
 }
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
 int nvmtl_vk_accel_surface_wait(void)
@@ -7432,14 +7475,15 @@ static void nvmtl_dt_collect(nvk_cmdbuf *c)
     free(c->dt); c->dt = NULL;
 }
 
-void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
+int nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
 {
+    int dispatched = 0;
     const int dt_slot = nvmtl_dt_begin(c, threads, tgIn);
     uint32_t tg[3], groups[3];
-    for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
-    if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
+    for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return 0; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
+    if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return 0; }
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
-    if (!s[0] || !s[1]) { c->nobind = 1; return; }
+    if (!s[0] || !s[1]) { c->nobind = 1; return 0; }
     c->nobind = 0;
     int bound = 0;
     for (uint32_t mask = 0; mask < 8; mask++) {
@@ -7479,11 +7523,13 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
             pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
             nvmtl_fx_note_dispatch(c, p);
             pvkCmdDispatch(c->cb, n[0], n[1], n[2]);
+            dispatched = 1;
             nvmtl_order_barrier(c);
     nvmtl_dwit_mark(c, c->fx.total);
         }
     }
     nvmtl_dt_end(c, dt_slot);
+    return dispatched;
 }
 // Indirect grid witness (diagnostic builds; NVMTL_INDIRECT_WITNESS=0/1 overrides): before every indirect compute dispatch
 // the 12-byte grid it is about to read is copied ON THE GPU into a host-visible ring, so a device loss can print the grid
@@ -8550,18 +8596,19 @@ static int nvmtl_fetch_split(nvk_cmdbuf *c, uint32_t count, uint32_t instances)
     }
     return count > 3 || instances > 1;
 }
-void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance)
+int nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance)
 {
-    if (c->nobind) return;
+    if (c->nobind || !count) return 0;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
         for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
             if (k || i) nvmtl_fetch_barrier(c);
             NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, 3, 1, first + i, baseInstance + k));
         }
-        return;
+        return 1;
     }
     NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, count, n, first, baseInstance));
+    return 1;
 }
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
 {
@@ -8657,21 +8704,22 @@ static void nvmtl_bind_index(nvk_cmdbuf *c, const nvk_buffer *idx, size_t offset
     pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, (VkIndexType)type);
     c->dyn_ib = idx->buf; c->dyn_ib_off = offset; c->dyn_ib_type = type;
 }
-void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
+int nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance)
 {
-    if (!nvmtl_index_range_ok(idx, offset)) return;
+    if (!count || !nvmtl_index_range_ok(idx, offset)) return 0;
     nvmtl_bind_index(c, idx, offset, is32);
-    if (c->nobind) return;
+    if (c->nobind) return 0;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
         for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
             if (k || i) nvmtl_fetch_barrier(c);
             NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, 3, 1, i, baseVertex, baseInstance + k));
         }
-        return;
+        return 1;
     }
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, count, n, 0, baseVertex, baseInstance));
+    return 1;
 }
 
 void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4])
@@ -8882,9 +8930,58 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
     for (unsigned i = 0; i < p->nhold; i++) if (p->hold[i] && nvmtl_pre_release_hook) nvmtl_pre_release_hook(p->hold[i]);
     p->nhold = 0;
 }
-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; uint64_t accounting_submitted; };
+struct nvmtl_inflight {
+    nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; uint64_t accounting_submitted;
+    VkResult queue_submit_result; int queue_submit_attempted;
+};
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
+typedef struct {
+    int active, emitted;
+    nvmtl_surface_upload_trace tag;
+    nvmtl_p010_fence_route route;
+    nvmtl_fence_wait_measure wait;
+} nvmtl_p010_fence_context;
+static __thread nvmtl_p010_fence_context g_p010_fence_trace;
+int nvmtl_p010_fence_trace_on(void)
+{
+    static _Atomic int state = -1;
+    int value = atomic_load_explicit(&state, memory_order_relaxed);
+    if (value < 0) {
+        const char *e = getenv("NVMTL_P010_FENCE_TRACE");
+        const int wanted = e && !strcmp(e, "1");
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&state, &expected, wanted, memory_order_relaxed, memory_order_relaxed);
+        value = atomic_load_explicit(&state, memory_order_relaxed);
+    }
+    return value;
+}
+static int nvmtl_p010_fence_context_make(nvmtl_p010_fence_context *out,
+                                        const nvmtl_surface_upload_trace *tag,
+                                        nvmtl_p010_fence_route route)
+{
+    if (!out || !tag || tag->format != NVMTL_SURFACE_UPLOAD_P010 ||
+        (tag->plane != NVMTL_SURFACE_UPLOAD_Y && tag->plane != NVMTL_SURFACE_UPLOAD_UV &&
+         tag->plane != NVMTL_SURFACE_UPLOAD_PAIR) ||
+        !nvmtl_p010_fence_trace_on()) return 0;
+    memset(out, 0, sizeof *out);
+    out->active = 1; out->tag = *tag; out->route = route;
+    return 1;
+}
+static void nvmtl_p010_fence_emit(nvmtl_p010_fence_context *trace,
+                                  nvmtl_p010_fence_result result, int vk_result, int rc)
+{
+    if (!trace || !trace->active) return;
+    trace->emitted = 1;
+    const nvmtl_p010_fence_event event = {
+        .t = mach_absolute_time(), .pid = (int32_t)getpid(), .sid = trace->tag.sid, .seed = trace->tag.seed,
+        .plane = trace->tag.plane, .wait_ns = trace->wait.wait_ns, .calls = trace->wait.calls,
+        .result = result, .route = trace->route, .vk_result = vk_result, .rc = rc,
+    };
+    char line[512];
+    if (nvmtl_p010_fence_format_event(line, sizeof line, &event) > 0)
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "%{public}s", line);
+}
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
 {
     static void (*fn)(uint64_t *, unsigned); static int looked;
@@ -8917,11 +9014,34 @@ static void nvmtl_subwho_note(const char *who, uint64_t ns)
         nvlog("vk: submit census over %llu submissions - %s", (unsigned long long)total, line);
     }
 }
-int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
+static int nvmtl_vk_submit_finish_traced(nvmtl_inflight *f, nvmtl_p010_fence_context *trace);
+static int nvmtl_vk_submit_wait_context_at(nvk_cmdbuf *c, const char *who, nvmtl_p010_fence_context *trace)
 {
     nvmtl_inflight f;
     const int r = nvmtl_vk_submit_begin_at(c, &f, who);
-    return r ? r : nvmtl_vk_submit_finish(&f);
+    if (r) {
+        if (trace) nvmtl_p010_fence_emit(trace,
+            f.queue_submit_attempted ? NVMTL_P010_FENCE_SUBMIT_ERROR : NVMTL_P010_FENCE_NOT_SUBMITTED,
+            f.queue_submit_attempted ? (int)f.queue_submit_result : 0, r);
+        return r;
+    }
+    return nvmtl_vk_submit_finish_traced(&f, trace);
+}
+int nvmtl_vk_submit_wait_traced_at(nvk_cmdbuf *c, const char *who,
+                                   const nvmtl_surface_upload_trace *tag, nvmtl_p010_fence_route route)
+{
+    nvmtl_p010_fence_context trace;
+    return nvmtl_p010_fence_context_make(&trace, tag, route)
+        ? nvmtl_vk_submit_wait_context_at(c, who, &trace)
+        : nvmtl_vk_submit_wait_context_at(c, who, NULL);
+}
+int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
+{
+    return nvmtl_vk_submit_wait_context_at(c, who, NULL);
+}
+static int nvmtl_vk_upload_submit_wait_at(nvk_cmdbuf *c, const char *who, nvmtl_p010_fence_context *trace)
+{
+    return nvmtl_vk_submit_wait_context_at(c, who, trace);
 }
 int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
 {
@@ -8982,7 +9102,15 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
     if (atomic_load_explicit(&g_accounting_on, memory_order_relaxed))
         f->accounting_submitted = mach_absolute_time();
-    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+    if (g_state == 1) {
+        f->queue_submit_attempted = 1;
+        result = pvkQueueSubmit(g_queue, 1, &si, fence);
+    } else result = VK_ERROR_DEVICE_LOST;
+    f->queue_submit_result = result;
+    if (result != VK_SUCCESS) {
+        g_state = -1;
+        nvmtl_asyncplanes_wake_waiters();
+    }
     /* Keep the software sequence in the same order as actual queue submissions.
        A later submit must never acquire an earlier lifetime sequence. */
     c->fx_seq = nvmtl_life_submit();
@@ -8992,22 +9120,21 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     if (pre->begun) for (nvmtl_address_page *pg = pre->cb.address_pages; pg; pg = pg->next) nvmtl_pl_stamp(&pg->life, c->fx_seq);
     if (nvmtl_fx_records_on()) { pthread_mutex_lock(&g_fx_lock); nvmtl_fx_submit(&g_fx, c->fx_seq, c->cb, &c->fx); pthread_mutex_unlock(&g_fx_lock); }
     if (result != VK_SUCCESS) {
-        g_state = -1;
         nvlog("vk: queue submit -> %d; disabling backend and retaining uncertain in-flight resources", result);
         nvmtl_vk_note_loss("submit", (int)result, 0);
         nvmtl_fx_dump("queue submit failed");
-        return -2;
+        return f->queue_submit_attempted ? -4 : -2;
     }
     f->fence = fence;
     return 0;
 }
-int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+static int nvmtl_vk_submit_finish_traced(nvmtl_inflight *f, nvmtl_p010_fence_context *trace)
 {
     nvk_cmdbuf *const c = f->c; const VkFence fence = f->fence; uint64_t *const pt = f->pt;
     nvmtl_prologue *const pre = &f->pre;
     const long budget_ms = nvmtl_gpu_wait_budget_ms();
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    VkResult wr; long waited_ms = 0, said_ms = 0;
+    VkResult wr; long waited_ms = 0, said_ms = 0; int timeout_giveup = 0;
     // A fence that is late is a GPU that is busy, not a GPU that is gone. Giving up at the budget used to disable the
     // backend for the rest of the process; in WindowServer every later command buffer was then refused and CoreDisplay
     // aborted the session, which is what three Macs on macOS 26 reported as a crash. The wait now runs on past the
@@ -9018,12 +9145,15 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     const long give_up_ms = budget_ms * 10;
     for (;;) {
         const long slice_ms = budget_ms < 250 ? 500 : budget_ms * 2;
+        const uint64_t trace_before = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         wr = pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, (uint64_t)slice_ms * 1000 * 1000);
+        if (trace) nvmtl_fence_wait_measure_add(&trace->wait, trace_before, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
         waited_ms = (long)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000000ull);
         if (wr != VK_TIMEOUT) break;
         if (g_state != 1) break;
         if (waited_ms >= give_up_ms) {
             nvlog("vk: fence still pending after %ld ms in %s with no error from the device; giving it up as lost", waited_ms, getprogname());
+            timeout_giveup = 1;
             break;
         }
         if (waited_ms >= budget_ms && waited_ms - said_ms >= budget_ms) {
@@ -9040,7 +9170,9 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvlog("vk: slowest submit so far %ld ms (budget %ld ms) - this is the wait the old 5 s watchdog called a dead device", waited_ms, budget_ms);
     }
     if (wr != VK_SUCCESS || g_state != 1) {
+        if (trace) nvmtl_p010_fence_emit(trace, timeout_giveup ? NVMTL_P010_FENCE_TIMEOUT_GIVEUP : NVMTL_P010_FENCE_WAIT_ERROR, (int)wr, -2);
         g_state = -1;
+        nvmtl_asyncplanes_wake_waiters();
         nvmtl_vk_note_loss("fence", (int)wr, waited_ms);
         nvlog("vk: fence wait -> %d after %ld ms (budget %ld ms); the device is lost, disabling backend without retiring in-flight resources", wr, waited_ms, budget_ms);
         nvmtl_fx_dump("fence wait failed: the device is lost");
@@ -9062,6 +9194,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         }
         return -2;
     }
+    if (trace) nvmtl_p010_fence_emit(trace, NVMTL_P010_FENCE_SUCCESS, (int)wr, 0);
     // Every submit up to this one has completed (one in-order queue): dead images whose last possible reader was
     // among them can go now (NVMTL_IMAGE_GRACE).
     if (c->fx_seq) { pthread_mutex_lock(&g_grace_lock); if (c->fx_seq > g_cmd_finished_seq) __atomic_store_n(&g_cmd_finished_seq, c->fx_seq, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_grace_lock);
@@ -9133,6 +9266,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     nvmtl_perf_submit(perf_sets, pt);
     return 0;
 }
+int nvmtl_vk_submit_finish(nvmtl_inflight *f) { return nvmtl_vk_submit_finish_traced(f, NULL); }
 
 static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
 static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
@@ -9157,6 +9291,13 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
     }
     nvmtl_vk_buffer_destroy_body(b);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
+}
+int nvmtl_vk_buffer_destroy_host_import_now(nvk_buffer *b)
+{
+    // A direct P010 upload can retire the imported host allocation as soon as its transfer fence signals.
+    if (g_state != 1 || !b || !b->buf || !b->imported) return -1;
+    nvmtl_vk_buffer_destroy_body(b);
+    return b->buf ? -1 : 0;
 }
 // Graced buffers whose last possible reader has completed are destroyed now (called where the completed sequence advances).
 static void nvmtl_buffer_grace_reap(void)
@@ -9249,9 +9390,11 @@ void nvmtl_vk_image_destroy(nvk_image *i)
 }
 static void nvmtl_vk_image_destroy_now(nvk_image *i)
 {
-    if (i->sparse) { free(i->sparse); i->sparse = NULL; }
+    if (!i || g_state != 1) return;
     if (!i->img) { if (i->view) { nvmtl_vw_note_died(i->view); pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL); i->view = NULL; } return; }   // a view held by the grace (texel entries: nvmtl_image_grace_reap)
     nvmtl_vk_image_upload_barrier(i);   // an async upload must finish before we free this image's memory (#96)
+    if (g_state != 1) return;           // a failed fence leaves uncertain uploads pinned; leak the image backing safely
+    if (i->sparse) { free(i->sparse); i->sparse = NULL; }
     if (i->view) { nvmtl_vw_note_died(i->view); pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL); }
     nvmtl_dlss_views_drop((VkImage)i->img);   // DLSS's own views of this image go with it
     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
@@ -9268,6 +9411,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vfl || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
     nvmtl_vk_image_upload_barrier(i);   // migrating the image recreates its memory: drain a pending upload first
+    if (g_state != 1) return -1;
     if (!to_sysmem == !i->sysmem) return 1;
     const uint32_t t = i->mtl_type;
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (VkImageCreateFlags)i->vkflags,
@@ -9339,6 +9483,8 @@ void nvmtl_vk_image_recycled(nvk_image *i) { if (nvmtl_fx_records_on() && i && i
 void nvmtl_vk_image_free_backing(nvk_image *o)
 {
     if (g_state != 1 || !o || !o->img) return;
+    nvmtl_vk_image_upload_barrier(o);
+    if (g_state != 1) return;
     if (nvmtl_fx_records_on()) {
         pthread_mutex_lock(&g_sl_lock); nvmtl_im_died(&g_im, o->img, g_cmd_submitted); pthread_mutex_unlock(&g_sl_lock);
     }
@@ -9750,13 +9896,27 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
     nvk_cmdbuf c;
     if (nvmtl_vk_cmd_begin(q, &c)) { nvmtl_host_pages_done(cache, hp); return -1; }
     nvmtl_record_host_upload(&c, img, hp, at, (uint32_t)(row_bytes / bpp));
-    const int rc = nvmtl_vk_submit_wait_at(&c, "surface upload (imported pages)");
+    const int rc = nvmtl_vk_upload_submit_wait_at(&c, "surface upload (imported pages)",
+        g_p010_fence_trace.active ? &g_p010_fence_trace : NULL);
     nvmtl_host_pages_done(cache, hp);
     return rc;
 }
+int nvmtl_vk_image_write_host_traced(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes,
+                                     nvk_buffer *cache, const nvmtl_surface_upload_trace *tag)
+{
+    nvmtl_p010_fence_context prior = g_p010_fence_trace, trace;
+    if (!nvmtl_p010_fence_context_make(&trace, tag, NVMTL_P010_FENCE_ROUTE_HOST))
+        return nvmtl_vk_image_write_host(q, img, base, row_bytes, bytes, cache);
+    g_p010_fence_trace = trace;
+    const int rc = nvmtl_vk_image_write_host(q, img, base, row_bytes, bytes, cache);
+    if (!g_p010_fence_trace.emitted)
+        nvmtl_p010_fence_emit(&g_p010_fence_trace, NVMTL_P010_FENCE_NOT_SUBMITTED, 0, rc);
+    g_p010_fence_trace = prior;
+    return rc;
+}
 
-int nvmtl_vk_image_write_host_pair(nvk_queue *q, const nvmtl_host_plane planes[2], void *base, size_t bytes,
-                                  nvk_buffer *cache)
+static int nvmtl_vk_image_write_host_pair_impl(nvk_queue *q, const nvmtl_host_plane planes[2], void *base, size_t bytes,
+                                               nvk_buffer *cache, nvmtl_p010_fence_context *trace)
 {
     if (!base || !g_host_align || (g_host_align & (g_host_align - 1)) ||
         ((uintptr_t)base & (g_host_align - 1)) || bytes > UINTPTR_MAX - (uintptr_t)base) return -1;
@@ -9787,9 +9947,26 @@ int nvmtl_vk_image_write_host_pair(nvk_queue *q, const nvmtl_host_plane planes[2
             nvk_image *image = planes[i].image;
             nvmtl_record_host_upload(&cmd, image, host, offsets[i], (uint32_t)(planes[i].row_bytes / image->bpp));
         }
-        rc = nvmtl_vk_submit_wait_at(&cmd, "NV12/P010 upload (imported pages)");
+        rc = trace
+            ? nvmtl_vk_submit_wait_context_at(&cmd, "NV12/P010 upload (imported pages)", trace)
+            : nvmtl_vk_submit_wait_at(&cmd, "NV12/P010 upload (imported pages)");
     }
     nvmtl_host_pages_done(cache, host);
+    return rc;
+}
+int nvmtl_vk_image_write_host_pair(nvk_queue *q, const nvmtl_host_plane planes[2], void *base, size_t bytes,
+                                  nvk_buffer *cache)
+{
+    return nvmtl_vk_image_write_host_pair_impl(q, planes, base, bytes, cache, NULL);
+}
+int nvmtl_vk_image_write_host_pair_traced(nvk_queue *q, const nvmtl_host_plane planes[2], void *base, size_t bytes,
+                                          nvk_buffer *cache, const nvmtl_surface_upload_trace *tag)
+{
+    nvmtl_p010_fence_context trace;
+    if (!nvmtl_p010_fence_context_make(&trace, tag, NVMTL_P010_FENCE_ROUTE_HOST))
+        return nvmtl_vk_image_write_host_pair_impl(q, planes, base, bytes, cache, NULL);
+    const int rc = nvmtl_vk_image_write_host_pair_impl(q, planes, base, bytes, cache, &trace);
+    if (!trace.emitted) nvmtl_p010_fence_emit(&trace, NVMTL_P010_FENCE_NOT_SUBMITTED, 0, rc);
     return rc;
 }
 
@@ -9844,8 +10021,22 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    const int rc = nvmtl_vk_submit_wait_at(c, "surface upload");
+    const int rc = nvmtl_vk_upload_submit_wait_at(c, "surface upload",
+        g_p010_fence_trace.active ? &g_p010_fence_trace : NULL);
     if (sl->buf.size > NVMTL_UPSTAGE_KEEP) { nvmtl_vk_buffer_destroy(&sl->buf); memset(&sl->buf, 0, sizeof sl->buf); }
+    return rc;
+}
+int nvmtl_vk_image_write_traced(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
+                                const nvmtl_surface_upload_trace *tag)
+{
+    nvmtl_p010_fence_context prior = g_p010_fence_trace, trace;
+    if (!nvmtl_p010_fence_context_make(&trace, tag, NVMTL_P010_FENCE_ROUTE_STAGING_SYNC))
+        return nvmtl_vk_image_write(q, img, src, row_bytes);
+    g_p010_fence_trace = trace;
+    const int rc = nvmtl_vk_image_write(q, img, src, row_bytes);
+    if (!g_p010_fence_trace.emitted)
+        nvmtl_p010_fence_emit(&g_p010_fence_trace, NVMTL_P010_FENCE_NOT_SUBMITTED, 0, rc);
+    g_p010_fence_trace = prior;
     return rc;
 }
 
@@ -9864,6 +10055,7 @@ int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffe
 int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes)
 {
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
+    if (g_state != 1 || !img || !img->img) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_read: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
@@ -9893,10 +10085,12 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
 // costs one copy on the GPU instead of a copy into the staging buffer plus a CPU memcpy of every row.
 int nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache)
 {
+    if (g_state != 1 || !img || !img->img) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     size_t at;
     if (img->bw > 1 || img->bh > 1 || nvmtl_host_page_span(&base, &bytes, bpp, row_bytes, img->w, img->h, &at)) return -1;
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
+    if (g_state != 1 || !img || !img->img) return -1;
     nvk_buffer tmp, *hp = nvmtl_host_pages(cache, base, bytes, &tmp);
     if (!hp) return -1;
     nvk_buffer hb = *hp;
@@ -10003,7 +10197,10 @@ static int nvmtl_async_tex_upload(void)
     }
     return on;
 }
-typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; } nvmtl_asyncup;
+typedef struct {
+    nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb;
+    nvmtl_p010_fence_context p010_trace;
+} nvmtl_asyncup;
 static pthread_mutex_t g_asyncup_mutex = PTHREAD_MUTEX_INITIALIZER;
 // Atomically read and clear an image's pending async-upload handle (the consume/finish-first decision).
 static uint64_t nvmtl_asyncup_take(nvk_image *img)
@@ -10030,12 +10227,512 @@ static void nvmtl_asyncup_finish(uint64_t token)
 {
     if (!token) return;
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
-    nvmtl_vk_submit_finish(&au->infl);
+    nvmtl_vk_submit_finish_traced(&au->infl, au->p010_trace.active ? &au->p010_trace : NULL);
     nvmtl_vk_buffer_destroy(&au->stage);
     free(au);
 }
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
-void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
+// WindowServer P010 planes need the same queue-order dependency as asynchronous texture uploads, but the CPU-written
+// IOSurface cannot stay locked until a fence completes. Copy a compact snapshot into owned, coherent staging while the
+// caller's IOSurface read lock is held, submit both planes together, then retire the staging on a background waiter.
+// The small cache retains exact-size VkBuffer objects after their fences complete; larger stages also benefit from the
+// existing exact-size buffer park. Both caches are bounded, as is the total in-flight staging budget.
+#define NVMTL_ASYNC_PLANES_MAX_COUNT 8u
+#define NVMTL_ASYNC_PLANES_MAX_BYTES (128ull << 20)
+#define NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT 2u
+#define NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES (128ull << 20)
+#define NVMTL_ASYNC_PLANES_CACHE_BYTES (64ull << 20)
+#define NVMTL_ASYNC_PLANES_CACHE_COUNT 8u
+typedef struct nvmtl_asyncplanes nvmtl_asyncplanes;
+typedef struct nvmtl_asyncplanes_stage {
+    nvk_buffer buffer;
+    struct nvmtl_asyncplanes_stage *next;
+} nvmtl_asyncplanes_stage;
+struct nvmtl_asyncplanes {
+    nvmtl_inflight infl;
+    nvk_buffer stage;
+    nvk_cmdbuf cb;
+    VkImage dst[2];
+    size_t reserved_bytes;
+    unsigned planes;
+    unsigned direct;
+    VkBuffer source;
+    VkDeviceSize offsets[2];
+    uint32_t row_lengths[2];        // texels per row; 0 means tightly packed
+    size_t spans[2];                // bytes touched in each source range
+    void *lease_context;
+    void (*lease_release)(void *);
+    nvmtl_p010_fence_context p010_trace;
+    nvmtl_asyncplanes *all_next;    // also pins each VkImage until the upload is retired
+};
+static pthread_mutex_t g_asyncplanes_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_asyncplanes_cond = PTHREAD_COND_INITIALIZER;
+static nvmtl_asyncplanes *g_asyncplanes_all;
+static nvmtl_asyncplanes_stage *g_asyncplanes_stage_cache;
+static uint64_t g_asyncplanes_snapshot_bytes, g_asyncplanes_direct_bytes, g_asyncplanes_cache_bytes;
+static unsigned g_asyncplanes_snapshot_count, g_asyncplanes_direct_count, g_asyncplanes_cache_count;
+static _Atomic unsigned g_asyncplanes_global_count;
+static pthread_once_t g_asyncplanes_queue_once = PTHREAD_ONCE_INIT;
+static dispatch_queue_t g_asyncplanes_queue;
+
+static void nvmtl_asyncplanes_wake_waiters(void)
+{
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    pthread_cond_broadcast(&g_asyncplanes_cond);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+}
+
+static int nvmtl_asyncplanes_has_image_locked(VkImage img)
+{
+    for (nvmtl_asyncplanes *au = g_asyncplanes_all; au; au = au->all_next)
+        if (au->dst[0] == img || (au->planes > 1 && au->dst[1] == img)) return 1;
+    return 0;
+}
+
+static int nvmtl_asyncplanes_pending_image(VkImage img)
+{
+    if (!img || !atomic_load_explicit(&g_asyncplanes_global_count, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    const int pending = nvmtl_asyncplanes_has_image_locked(img);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+    return pending;
+}
+
+static void nvmtl_asyncplanes_budget_release_locked(const nvmtl_asyncplanes *au)
+{
+    // Every reservation is released exactly once: either when an unsubmitted token is discarded or when its
+    // completed token leaves the registry.
+    if (au->direct) {
+        g_asyncplanes_direct_count--;
+        g_asyncplanes_direct_bytes -= au->reserved_bytes;
+    } else {
+        g_asyncplanes_snapshot_count--;
+        g_asyncplanes_snapshot_bytes -= au->reserved_bytes;
+    }
+}
+
+static void nvmtl_asyncplanes_remove_locked(nvmtl_asyncplanes *au)
+{
+    nvmtl_asyncplanes **at = &g_asyncplanes_all;
+    while (*at && *at != au) at = &(*at)->all_next;
+    if (*at) {
+        *at = au->all_next;
+        nvmtl_asyncplanes_budget_release_locked(au);
+        atomic_fetch_sub_explicit(&g_asyncplanes_global_count, 1, memory_order_release);
+    }
+    au->all_next = NULL;
+    pthread_cond_broadcast(&g_asyncplanes_cond);
+}
+
+static void nvmtl_asyncplanes_stage_retire(nvk_buffer *stage)
+{
+    if (!stage || !stage->buf) return;
+    nvmtl_asyncplanes_stage *node = malloc(sizeof *node);
+    if (node) {
+        pthread_mutex_lock(&g_asyncplanes_mutex);
+        if (g_asyncplanes_cache_count < NVMTL_ASYNC_PLANES_CACHE_COUNT &&
+            stage->size <= NVMTL_ASYNC_PLANES_CACHE_BYTES - g_asyncplanes_cache_bytes) {
+            node->buffer = *stage;
+            node->next = g_asyncplanes_stage_cache;
+            g_asyncplanes_stage_cache = node;
+            g_asyncplanes_cache_bytes += stage->size;
+            g_asyncplanes_cache_count++;
+            memset(stage, 0, sizeof *stage);
+            pthread_mutex_unlock(&g_asyncplanes_mutex);
+            return;
+        }
+        pthread_mutex_unlock(&g_asyncplanes_mutex);
+        free(node);
+    }
+    nvmtl_vk_buffer_retire(stage);
+}
+
+static void nvmtl_asyncplanes_queue_init(void)
+{
+    g_asyncplanes_queue = dispatch_queue_create("nvmtl.p010-upload-retirement", DISPATCH_QUEUE_SERIAL);
+}
+
+static void nvmtl_asyncplanes_finish(void *context)
+{
+    nvmtl_asyncplanes *au = context;
+    // This fence wait is off the compositor thread. The serial queue follows the VkQueue's own order, so resources
+    // retire FIFO and a completed fence also covers every earlier upload.
+    const int rc = nvmtl_vk_submit_finish_traced(&au->infl,
+        au->p010_trace.active ? &au->p010_trace : NULL);
+    if (rc || g_state != 1) {
+        // Queue/fence ownership is uncertain. Keep this token, staging, and image pins forever; the image-destroy,
+        // readback, and migration guards below re-check backend state before releasing backing memory.
+        pthread_mutex_lock(&g_asyncplanes_mutex);
+        pthread_cond_broadcast(&g_asyncplanes_cond);
+        pthread_mutex_unlock(&g_asyncplanes_mutex);
+        return;
+    }
+
+    // The fence is complete, so this exact-size coherent stage can be reused. Image grace saw the token during
+    // submit_finish and deferred its destination; after dropping the token, run grace once more.
+    nvmtl_asyncplanes_stage_retire(&au->stage);
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    nvmtl_asyncplanes_remove_locked(au);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+    // The lease release can tear down ObjC objects and must run after registry unpinning and outside every backend lock.
+    if (au->lease_release) au->lease_release(au->lease_context);
+    free(au);
+    nvmtl_image_grace_reap();
+}
+
+static int nvmtl_asyncplanes_reserve(nvmtl_asyncplanes *au, size_t bytes, int direct)
+{
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    const unsigned count = direct ? g_asyncplanes_direct_count : g_asyncplanes_snapshot_count;
+    const uint64_t used = direct ? g_asyncplanes_direct_bytes : g_asyncplanes_snapshot_bytes;
+    const unsigned max_count = direct ? NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT : NVMTL_ASYNC_PLANES_MAX_COUNT;
+    const uint64_t max_bytes = direct ? NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES : NVMTL_ASYNC_PLANES_MAX_BYTES;
+    if (count >= max_count || bytes > max_bytes - used) {
+        pthread_mutex_unlock(&g_asyncplanes_mutex);
+        return -1;
+    }
+    if (direct) { g_asyncplanes_direct_count++; g_asyncplanes_direct_bytes += bytes; }
+    else { g_asyncplanes_snapshot_count++; g_asyncplanes_snapshot_bytes += bytes; }
+    au->reserved_bytes = bytes;
+    au->direct = direct != 0;
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+    return 0;
+}
+
+static void nvmtl_asyncplanes_release_reservation(nvmtl_asyncplanes *au)
+{
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    nvmtl_asyncplanes_budget_release_locked(au);
+    pthread_cond_broadcast(&g_asyncplanes_cond);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+}
+
+static void nvmtl_asyncplanes_stage_get(size_t bytes, nvk_buffer *out)
+{
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    nvmtl_asyncplanes_stage **at = &g_asyncplanes_stage_cache;
+    while (*at && (*at)->buffer.size != bytes) at = &(*at)->next;
+    if (*at) {
+        nvmtl_asyncplanes_stage *node = *at;
+        *at = node->next;
+        *out = node->buffer;
+        g_asyncplanes_cache_bytes -= node->buffer.size;
+        if (g_asyncplanes_cache_count) g_asyncplanes_cache_count--;
+        free(node);
+    }
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+    if (!out->buf) (void)nvmtl_vk_buffer_create(bytes, 1, out);
+}
+
+static void nvmtl_asyncplanes_track(nvmtl_asyncplanes *au)
+{
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    au->all_next = g_asyncplanes_all;
+    g_asyncplanes_all = au;
+    atomic_fetch_add_explicit(&g_asyncplanes_global_count, 1, memory_order_release);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+}
+
+static void nvmtl_asyncplanes_untrack(nvmtl_asyncplanes *au)
+{
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    nvmtl_asyncplanes_remove_locked(au);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+}
+
+static void nvmtl_asyncplanes_release_lease(nvmtl_asyncplanes *au)
+{
+    void (*release)(void *) = au->lease_release;
+    void *context = au->lease_context;
+    au->lease_release = NULL;
+    au->lease_context = NULL;
+    if (release) release(context);
+}
+
+static void nvmtl_asyncplanes_discard(nvmtl_asyncplanes *au, int tracked)
+{
+    if (tracked) nvmtl_asyncplanes_untrack(au);
+    else nvmtl_asyncplanes_release_reservation(au);
+    if (g_state == 1) nvmtl_asyncplanes_stage_retire(&au->stage);
+    nvmtl_asyncplanes_release_lease(au);
+    free(au);
+    if (tracked) nvmtl_image_grace_reap();
+}
+
+static int nvmtl_asyncplanes_trace_refusal(nvmtl_p010_fence_context *trace, int status)
+{
+    if (trace && trace->active)
+        nvmtl_p010_fence_emit(trace, NVMTL_P010_FENCE_NOT_SUBMITTED, 0, status);
+    return status;
+}
+
+static int nvmtl_asyncplanes_lease_refusal(nvmtl_p010_fence_context *trace,
+                                           nvmtl_p010_source_lease *lease, int status)
+{
+    if (lease && lease->release) {
+        void (*release)(void *) = lease->release;
+        void *context = lease->context;
+        lease->release = NULL;
+        lease->context = NULL;
+        release(context);
+    }
+    return nvmtl_asyncplanes_trace_refusal(trace, status);
+}
+
+static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_image *const images[2])
+{
+    if (nvmtl_vk_cmd_begin(q, &au->cb)) {
+        const int status = g_state == 1 ? NVMTL_SURFACE_UPLOAD_FALLBACK : NVMTL_SURFACE_UPLOAD_FAILED;
+        nvmtl_asyncplanes_trace_refusal(&au->p010_trace, status);
+        nvmtl_asyncplanes_discard(au, 0);
+        return status;
+    }
+
+    VkBufferMemoryBarrier host_writes[2];
+    memset(host_writes, 0, sizeof host_writes);
+    for (uint32_t p = 0; p < au->planes; p++) {
+        host_writes[p] = (VkBufferMemoryBarrier){ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL,
+            VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, au->source, au->offsets[p], au->spans[p] };
+    }
+    pvkCmdPipelineBarrier((VkCommandBuffer)au->cb.cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, au->planes, host_writes, 0, NULL);
+
+    VkImageMemoryBarrier to_dst[2];
+    memset(to_dst, 0, sizeof to_dst);
+    for (uint32_t p = 0; p < au->planes; p++) {
+        nvk_image *img = images[p];
+        to_dst[p] = (VkImageMemoryBarrier){ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, au->dst[p],
+            { nvmtl_barrier_aspect(img), 0, 1, 0, 1 } };
+    }
+    pvkCmdPipelineBarrier((VkCommandBuffer)au->cb.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, au->planes, to_dst);
+
+    VkBufferImageCopy copies[2];
+    VkImageMemoryBarrier to_read[2];
+    memset(copies, 0, sizeof copies);
+    memset(to_read, 0, sizeof to_read);
+    for (uint32_t p = 0; p < au->planes; p++) {
+        nvk_image *img = images[p];
+        copies[p] = (VkBufferImageCopy){ au->offsets[p], au->row_lengths[p], 0,
+            { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+        to_read[p] = (VkImageMemoryBarrier){ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, au->dst[p],
+            { nvmtl_barrier_aspect(img), 0, 1, 0, 1 } };
+    }
+    for (uint32_t p = 0; p < au->planes; p++)
+        pvkCmdCopyBufferToImage((VkCommandBuffer)au->cb.cb, au->source, au->dst[p],
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copies[p]);
+    pvkCmdPipelineBarrier((VkCommandBuffer)au->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, au->planes, to_read);
+
+    // Register before submit so image-grace cannot drop either destination between QueueSubmit and retirement.
+    nvmtl_asyncplanes_track(au);
+    // Keep queue order and layout publication atomic with other submitters. The submit mutex is recursive and is also
+    // taken by submit_begin_at; the outer hold spans its return through CPU-side layout publication.
+    pthread_mutex_lock(&nvmtl_submit_mutex);
+    const int submit_rc = nvmtl_vk_submit_begin_at(&au->cb, &au->infl, au->direct ? "P010 imported upload async" : "P010 surface upload async");
+    if (submit_rc == 0) {
+        for (uint32_t p = 0; p < au->planes; p++) images[p]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        pthread_mutex_unlock(&nvmtl_submit_mutex);
+        if (au->p010_trace.active) {
+            nvmtl_p010_fence_context deferred = au->p010_trace;
+            nvmtl_p010_fence_emit(&deferred, NVMTL_P010_FENCE_DEFERRED, VK_SUCCESS, 0);
+        }
+        // The process-lifetime serial queue is initialized before recording. dispatch_async_f has no recoverable
+        // enqueue refusal, so after QueueSubmit the completion token always reaches its waiter.
+        dispatch_async_f(g_asyncplanes_queue, au, nvmtl_asyncplanes_finish);
+        return NVMTL_SURFACE_UPLOAD_QUEUED;
+    }
+    pthread_mutex_unlock(&nvmtl_submit_mutex);
+    if (!au->infl.queue_submit_attempted) {
+        // -1/-2/-3 are known pre-QueueSubmit refusals (recording/counter failure, backend precondition, or dead CB).
+        // FAILED is still terminal if the backend fell while preparing, but the borrowed source is no longer needed.
+        const int status = g_state == 1 ? NVMTL_SURFACE_UPLOAD_FALLBACK : NVMTL_SURFACE_UPLOAD_FAILED;
+        nvmtl_asyncplanes_trace_refusal(&au->p010_trace, submit_rc ? submit_rc : status);
+        if (submit_rc == -3 && g_state == 1) nvmtl_vk_cmd_abandon(&au->cb);
+        nvmtl_asyncplanes_discard(au, 1);
+        return status;
+    }
+    if (au->p010_trace.active)
+        nvmtl_p010_fence_emit(&au->p010_trace, NVMTL_P010_FENCE_SUBMIT_ERROR,
+                              (int)au->infl.queue_submit_result, submit_rc);
+    // QueueSubmit/device failure has uncertain ownership. Keep the tracked token, source lease, and staging.
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    pthread_cond_broadcast(&g_asyncplanes_cond);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+    return NVMTL_SURFACE_UPLOAD_FAILED;
+}
+
+// Async host-plane upload return contract is declared in nvmtl_vk.h. A FALLBACK means every refusal happened before
+// QueueSubmit and the caller may use the synchronous uploader. FAILED means device/queue state is no longer safe to
+// retry. The source spans are snapshotted before return, so the IOSurface may be unlocked immediately afterward.
+int nvmtl_vk_image_write_host_planes_async(nvk_queue *q, nvk_image *const images[2],
+                                           const void *const bases[2], const size_t row_bytes[2],
+                                           const size_t available_bytes[2], uint32_t plane_count)
+{
+    return nvmtl_vk_image_write_host_planes_async_traced(q, images, bases, row_bytes,
+                                                          available_bytes, plane_count, NULL);
+}
+
+int nvmtl_vk_image_write_host_planes_async_traced(nvk_queue *q, nvk_image *const images[2],
+                                                  const void *const bases[2], const size_t row_bytes[2],
+                                                  const size_t available_bytes[2], uint32_t plane_count,
+                                                  const nvmtl_surface_upload_trace *tag)
+{
+    nvmtl_p010_fence_context trace = {0};
+    (void)nvmtl_p010_fence_context_make(&trace, tag, NVMTL_P010_FENCE_ROUTE_SNAPSHOT_ASYNC);
+    if (g_state != 1) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FAILED);
+    if (!images || !bases || !row_bytes || !available_bytes || plane_count < 1 || plane_count > 2)
+        return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+
+    VkDeviceSize offsets[2] = {0, 0};
+    size_t tight[2] = {0, 0}, plane_bytes[2] = {0, 0}, stage_bytes = 0;
+    for (uint32_t p = 0; p < plane_count; p++) {
+        nvk_image *img = images[p];
+        if (!img || !img->img || !bases[p] || !img->w || !img->h || !row_bytes[p] || !available_bytes[p] ||
+            (img->bpp != 2 && img->bpp != 4) || img->bw > 1 || img->bh > 1 || img->samples > 1 ||
+            (img->layers && img->layers != 1) || (img->mips && img->mips != 1) ||
+            !(img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        if (p && images[p] == images[0]) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        if ((size_t)img->w > SIZE_MAX / img->bpp) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        tight[p] = (size_t)img->w * img->bpp;
+        if (row_bytes[p] < tight[p] || (size_t)img->h > SIZE_MAX / tight[p]) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        plane_bytes[p] = tight[p] * (size_t)img->h;
+        if ((size_t)(img->h - 1) > (SIZE_MAX - tight[p]) / row_bytes[p] ||
+            (size_t)(img->h - 1) * row_bytes[p] + tight[p] > available_bytes[p]) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        if (p) {
+            if (stage_bytes > SIZE_MAX - 31) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+            stage_bytes = (stage_bytes + 31u) & ~(size_t)31u;  // AVX2 destination alignment; Vulkan's 4-byte rule is weaker.
+        }
+        offsets[p] = (VkDeviceSize)stage_bytes;
+        if (stage_bytes > SIZE_MAX - plane_bytes[p]) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        stage_bytes += plane_bytes[p];
+    }
+    if (!stage_bytes || stage_bytes > NVMTL_ASYNC_PLANES_MAX_BYTES)
+        return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    pthread_once(&g_asyncplanes_queue_once, nvmtl_asyncplanes_queue_init);
+    if (!g_asyncplanes_queue) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+
+    nvmtl_asyncplanes *au = calloc(1, sizeof *au);
+    if (!au) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    if (nvmtl_asyncplanes_reserve(au, stage_bytes, 0)) {
+        free(au);
+        return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    }
+
+    au->planes = plane_count;
+    au->p010_trace = trace;
+    au->source = VK_NULL_HANDLE;
+    for (uint32_t p = 0; p < plane_count; p++) {
+        au->dst[p] = (VkImage)images[p]->img;
+        au->offsets[p] = offsets[p];
+        au->row_lengths[p] = 0;
+        au->spans[p] = plane_bytes[p];
+    }
+    nvmtl_asyncplanes_stage_get(stage_bytes, &au->stage);
+    if (!au->stage.buf || !au->stage.map || au->stage.size < stage_bytes) {
+        if (au->stage.buf) nvmtl_vk_buffer_destroy(&au->stage);
+        nvmtl_asyncplanes_release_reservation(au);
+        free(au);
+        return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    }
+
+    for (uint32_t p = 0; p < plane_count; p++)
+        nvmtl_p010_copy_plane((uint8_t *)au->stage.map + offsets[p], bases[p], row_bytes[p], tight[p], images[p]->h);
+    au->source = (VkBuffer)au->stage.buf;
+    return nvmtl_asyncplanes_submit(q, au, images);
+}
+
+int nvmtl_vk_image_copy_p010_source_planes_async(nvk_queue *q, nvk_image *const images[2],
+                                                  uint32_t plane_count, nvmtl_p010_source_lease lease)
+{
+    return nvmtl_vk_image_copy_p010_source_planes_async_traced(q, images, plane_count, lease, NULL);
+}
+
+int nvmtl_vk_image_copy_p010_source_planes_async_traced(nvk_queue *q, nvk_image *const images[2],
+                                                         uint32_t plane_count, nvmtl_p010_source_lease lease,
+                                                         const nvmtl_surface_upload_trace *tag)
+{
+    nvmtl_p010_fence_context trace = {0};
+    (void)nvmtl_p010_fence_context_make(&trace, tag, NVMTL_P010_FENCE_ROUTE_POOL_ASYNC);
+    // A non-NULL release callback transfers one retained source lease to this API, including on safe refusal.
+    if (!lease.release) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    if (g_state != 1) return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FAILED);
+    if (!images || plane_count < 1 || plane_count > 2 || !lease.buffer || !lease.buffer->buf ||
+        !lease.buffer->map || !lease.buffer->imported || !lease.buffer->size)
+        return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+
+    uint32_t row_lengths[2] = {0, 0};
+    size_t spans[2] = {0, 0};
+    for (uint32_t p = 0; p < plane_count; p++) {
+        nvk_image *img = images[p];
+        if (!img || !img->img || !img->w || !img->h || (img->bpp != 2 && img->bpp != 4) ||
+            img->bw > 1 || img->bh > 1 || img->samples > 1 ||
+            (img->layers && img->layers != 1) || (img->mips && img->mips != 1) ||
+            !(img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || (p && images[p] == images[0]) ||
+            !lease.row_bytes[p] || lease.row_bytes[p] % img->bpp || (lease.offsets[p] & 3u) ||
+            (size_t)img->w > SIZE_MAX / img->bpp)
+            return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        const size_t tight = (size_t)img->w * img->bpp;
+        const size_t row_texels = lease.row_bytes[p] / img->bpp;
+        if (row_texels < img->w || row_texels > UINT32_MAX ||
+            (size_t)(img->h - 1) > (SIZE_MAX - tight) / lease.row_bytes[p])
+            return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        spans[p] = (size_t)(img->h - 1) * lease.row_bytes[p] + tight;
+        if (lease.offsets[p] > lease.buffer->size || spans[p] > lease.buffer->size - lease.offsets[p])
+            return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+        row_lengths[p] = row_texels == img->w ? 0u : (uint32_t)row_texels;
+    }
+    if (lease.buffer->size > NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES)
+        return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    pthread_once(&g_asyncplanes_queue_once, nvmtl_asyncplanes_queue_init);
+    if (!g_asyncplanes_queue)
+        return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+
+    nvmtl_asyncplanes *au = calloc(1, sizeof *au);
+    if (!au) return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    if (nvmtl_asyncplanes_reserve(au, lease.buffer->size, 1)) {
+        free(au);
+        return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
+    }
+    au->planes = plane_count;
+    au->p010_trace = trace;
+    au->source = (VkBuffer)lease.buffer->buf;
+    au->lease_context = lease.context;
+    au->lease_release = lease.release;
+    for (uint32_t p = 0; p < plane_count; p++) {
+        au->dst[p] = (VkImage)images[p]->img;
+        au->offsets[p] = lease.offsets[p];
+        au->row_lengths[p] = row_lengths[p];
+        au->spans[p] = spans[p];
+    }
+    return nvmtl_asyncplanes_submit(q, au, images);
+}
+
+static void nvmtl_asyncplanes_wait_image(VkImage img)
+{
+    if (!img || !atomic_load_explicit(&g_asyncplanes_global_count, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_asyncplanes_mutex);
+    while (g_state == 1 && nvmtl_asyncplanes_has_image_locked(img))
+        pthread_cond_wait(&g_asyncplanes_cond, &g_asyncplanes_mutex);
+    pthread_mutex_unlock(&g_asyncplanes_mutex);
+}
+
+// Public guard for CPU-side access or teardown: finish legacy async uploads, then wait for the background-owned P010
+// token associated with this VkImage. Queue-ordered sampling does not wait here.
+void nvmtl_vk_image_upload_barrier(nvk_image *img)
+{
+    if (!img) return;
+    nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
+    nvmtl_asyncplanes_wait_image((VkImage)img->img);
+}
 
 int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level)
@@ -10065,6 +10762,7 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
         au = (nvmtl_asyncup *)calloc(1, sizeof *au);
         if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
+        if (au && g_p010_fence_trace.active) g_p010_fence_trace.route = NVMTL_P010_FENCE_ROUTE_STAGING_ASYNC;
     }
     if (au) { stageb = &au->stage; c = &au->cb; }
     else {
@@ -10073,7 +10771,12 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     }
     uint8_t *dst = (uint8_t *)stageb->map;
     for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
-    if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
+    if (nvmtl_vk_cmd_begin(q, c)) {
+        if (au && g_p010_fence_trace.active)
+            nvmtl_p010_fence_emit(&g_p010_fence_trace, NVMTL_P010_FENCE_NOT_SUBMITTED, 0, -1);
+        if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); }
+        return -1;
+    }
     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
@@ -10083,11 +10786,32 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        if (g_p010_fence_trace.active) {
+            au->p010_trace = g_p010_fence_trace;
+            au->p010_trace.route = NVMTL_P010_FENCE_ROUTE_STAGING_ASYNC;
+            au->p010_trace.emitted = 0;
+            memset(&au->p010_trace.wait, 0, sizeof au->p010_trace.wait);
+        }
+        const int submit_rc = nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async");
+        if (submit_rc) {
+            if (au->p010_trace.active) {
+                nvmtl_p010_fence_emit(&au->p010_trace,
+                    au->infl.queue_submit_attempted ? NVMTL_P010_FENCE_SUBMIT_ERROR : NVMTL_P010_FENCE_NOT_SUBMITTED,
+                    au->infl.queue_submit_attempted ? (int)au->infl.queue_submit_result : 0, submit_rc);
+                g_p010_fence_trace.emitted = 1;
+            }
+            nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1;
+        }
+        if (au->p010_trace.active) {
+            nvmtl_p010_fence_context deferred = au->p010_trace;
+            nvmtl_p010_fence_emit(&deferred, NVMTL_P010_FENCE_DEFERRED, VK_SUCCESS, 0);
+            g_p010_fence_trace.emitted = 1;
+        }
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
         return 0;
     }
-    return nvmtl_vk_submit_wait(c);
+    return nvmtl_vk_upload_submit_wait_at(c, __func__,
+        g_p010_fence_trace.active ? &g_p010_fence_trace : NULL);
 }
 
 int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
@@ -10097,6 +10821,7 @@ int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *d
                                      uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
 {
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
+    if (g_state != 1 || !img || !img->img) return -1;
     if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_read_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
     { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
       if (!w || !h || x > lw || w > lw - x || y > lh || h > lh - y) { nvlog("image_read_region: %ux%u at (%u,%u) is outside %ux%u (level %u)", w, h, x, y, lw, lh, level); return -1; } }
@@ -10151,8 +10876,8 @@ int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x
     return nvmtl_vk_submit_wait(&c);
 }
 
-void nvmtl_vk_cmd_draw_indirect(nvk_cmdbuf *c, nvk_buffer *b, size_t off)
-{ if (c->nobind) return; NVMTL_SEMU_DRAW(c, pvkCmdDrawIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0)); }
+int nvmtl_vk_cmd_draw_indirect(nvk_cmdbuf *c, nvk_buffer *b, size_t off)
+{ if (c->nobind) return 0; NVMTL_SEMU_DRAW(c, pvkCmdDrawIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0)); return 1; }
 int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac, uint32_t istride, float scale, uint64_t cpx, uint64_t pix,
                               uint32_t start, uint32_t count, uint32_t instances, uint32_t baseInstance, nvk_buffer *ind, size_t indoff)
 {
@@ -10179,14 +10904,15 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
     else pvkCmdDraw(c->cb, count, instances ? instances : 1, start, baseInstance);
     { static int told; if (!told++) nvlog("tess: first patch draw in this process (%s)", ind ? "indirect" : "direct"); }
-    return 0;
+    return 1;
 }
-void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
+int nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
 {
-    if (!nvmtl_index_range_ok(idx, idxOff)) return;
+    if (!nvmtl_index_range_ok(idx, idxOff)) return 0;
     nvmtl_bind_index(c, idx, idxOff, is32);
-    if (c->nobind) return;
+    if (c->nobind) return 0;
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
+    return 1;
 }
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {

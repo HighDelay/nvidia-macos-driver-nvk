@@ -530,6 +530,80 @@ public:
 };
 OSDefineMetaClassAndStructors(NVRMExternalBrightness, IODisplayParameterHandler)
 
+struct NVRMFrameTraceInfo {
+    UInt64 flip;
+    UInt32 sid;
+    UInt32 writer;
+    void *surface;
+};
+static NVRMFrameTraceInfo nvrmFrameTraceRequest(struct NVRMFlipRequest *request, bool allowed)
+{
+    NVRMFrameTraceInfo info = {};
+    if (!allowed || !request || !(request->flags & NVRM_FLIP_FLAG_FRAME_TRACE)) return info;
+    // The extension is an opt-in v2 tail. Volatile member reads remain inside this branch, so legacy v2 callers
+    // with only the original 40-byte prefix are never read past their allocation.
+    volatile struct NVRMFlipRequest *tail = request;
+    info.sid = tail->surfaceID;
+    info.writer = tail->writerToken;
+    info.flip = tail->traceFlip;
+    return info;
+}
+struct NVRMFrameTraceSlot {
+    volatile UInt64 flip;
+    volatile UInt32 sid, writer, pipe;
+};
+// The traced flip path holds NVRMDisplayGate and its primary-head gate from prepare through notifier polling, so a
+// second submit cannot replace this per-instance/per-head payload. Latch snapshots identity before the one-shot cookie CAS.
+static void nvrmFrameTraceEmit(const char *event, UInt64 t, UInt32 sid, UInt32 writer,
+                               unsigned head, unsigned pipe, UInt64 flip)
+{
+    if (!flip) return;
+    const char *identity = sid && writer ? "writer" : "unknown";
+    const char *route = strcmp(event, "copy") == 0 ? " route=buffered" : "";
+    IOLog("NMFRAME event=%s t=%llu sid=%u writer=%u pipe=%u head=%u head_space=kms flip=%llu identity=%s%s\n", event,
+          (unsigned long long)t, (unsigned)sid, (unsigned)writer, pipe, head, (unsigned long long)flip, identity, route);
+    kprintf("NMFRAME event=%s t=%llu sid=%u writer=%u pipe=%u head=%u head_space=kms flip=%llu identity=%s%s\n", event,
+            (unsigned long long)t, (unsigned)sid, (unsigned)writer, pipe, head, (unsigned long long)flip, identity, route);
+}
+static bool nvrmFrameTracePrepare(NVRMFrameTraceSlot *slots, unsigned head, UInt32 sid,
+                                  UInt32 writer, unsigned pipe, UInt64 flip)
+{
+    if (!slots || head >= 8 || !flip) return false;
+    volatile UInt64 *slotFlip = &slots[head].flip;
+    UInt64 empty = 0;
+    const UInt64 preparing = ~0ull;
+    if (!__atomic_compare_exchange_n(slotFlip, &empty, preparing, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
+    __atomic_store_n(&slots[head].sid, sid, __ATOMIC_RELAXED);
+    __atomic_store_n(&slots[head].writer, writer, __ATOMIC_RELAXED);
+    __atomic_store_n(&slots[head].pipe, pipe, __ATOMIC_RELAXED);
+    __atomic_store_n(slotFlip, flip, __ATOMIC_RELEASE);
+    return true;
+}
+static void nvrmFrameTraceCancel(NVRMFrameTraceSlot *slots, unsigned head, UInt64 flip)
+{
+    if (!slots || head >= 8) return;
+    (void)nvrm_frame_trace_claim(&slots[head].flip, flip);
+}
+static void nvrmFrameTraceAccepted(NVRMFrameTraceSlot *slots, unsigned head, UInt64 flip, UInt64 t)
+{
+    if (!slots || head >= 8 || __atomic_load_n(&slots[head].flip, __ATOMIC_ACQUIRE) != flip) return;
+    const UInt32 sid = __atomic_load_n(&slots[head].sid, __ATOMIC_RELAXED);
+    const UInt32 writer = __atomic_load_n(&slots[head].writer, __ATOMIC_RELAXED);
+    const UInt32 pipe = __atomic_load_n(&slots[head].pipe, __ATOMIC_RELAXED);
+    nvrmFrameTraceEmit("swap", t, sid, writer, head, pipe, flip);
+}
+static void nvrmFrameTraceLatch(NVRMFrameTraceSlot *slots, unsigned head, UInt64 t)
+{
+    if (!slots || head >= 8) return;
+    const UInt64 flip = __atomic_load_n(&slots[head].flip, __ATOMIC_ACQUIRE);
+    if (!flip || flip == ~0ull) return;
+    const UInt32 sid = __atomic_load_n(&slots[head].sid, __ATOMIC_RELAXED);
+    const UInt32 writer = __atomic_load_n(&slots[head].writer, __ATOMIC_RELAXED);
+    const UInt32 pipe = __atomic_load_n(&slots[head].pipe, __ATOMIC_RELAXED);
+    if (!nvrm_frame_trace_claim(&slots[head].flip, flip)) return;
+    nvrmFrameTraceEmit("latch", t, sid, writer, head, pipe, flip);
+}
+
 class NVRMNVDAFramebuffer : public IOFramebuffer {
     friend class NVRMExternalBrightness;
     OSDeclareDefaultStructors(NVRMNVDAFramebuffer)
@@ -729,6 +803,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
         NvU32 width, height, pitch;
         NvU64 barBytes;
         struct NvKmsKapiMemory *quarantinedSource;
+        NVRMCopyFrameTrace trace;
     };
     CopyScanout fCopyScanout[3] = {};
     struct NvKmsKapiSurface *fCopyRetiring = nullptr;
@@ -742,12 +817,15 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool copyFlipPending();
     bool copyPresentSupported() const;
     bool copyPresentReady();
-    IOReturn copyVramToScanout(CopyScanout &back, struct NvKmsKapiMemory *source, UInt64 length);
-    void copyPixelsToScanout(CopyScanout &back, const NVRMCopyPresentRequest &request);
-    IOReturn submitCopiedScanout(CopyScanout &back);
+    IOReturn copyVramToScanout(CopyScanout &back, struct NvKmsKapiMemory *source, UInt64 length,
+                               NVRMCopyFrameTrace *trace);
+    void copyPixelsToScanout(CopyScanout &back, const NVRMCopyPresentRequest &request,
+                             NVRMCopyFrameTrace *trace);
+    IOReturn submitCopiedScanout(CopyScanout &back, const NVRMCopyFrameTrace *trace = nullptr);
     static void copyPresentFire(thread_call_param_t, thread_call_param_t);
     IOReturn presentCopiedFrame(const NVRMCopyPresentRequest &request,
-                               struct NvKmsKapiMemory *source = nullptr, UInt64 cookie = 0);
+                               struct NvKmsKapiMemory *source = nullptr, UInt64 cookie = 0,
+                               NVRMCopyFrameTrace *trace = nullptr);
     NVRMHeadGateState fPrimaryGate;
     NVRMHeadGateState &primaryGate();
     static void surroundCheck();
@@ -773,12 +851,15 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned fSurN = 0;
     bool fSurActive = false, fSurBuilding = false, fSurQuarantined = false, fHidden = false;
     NvU32 fSubmissionHeads = 0;
+    // This framebuffer instance owns its per-head cookies; static head-only state would collide across GPUs.
+    NVRMFrameTraceSlot fNmFrameTraceSlots[8] = {};
     bool surroundActive() const { return __atomic_load_n(&fSurActive, __ATOMIC_ACQUIRE); }
     bool inSurroundMode(IODisplayModeID mode) const
         { return surroundActive() && mode == (IODisplayModeID)fSurTiming.detailedTimingModeID; }
     static inline volatile SInt32 sFlipLatched[8] = {};
+    IOReturn presentFlipRequest(NVRMFlipRequest *f, bool pureRequest);
     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut,
-                      bool pure = false, UInt64 cookie = 0, bool waitForLatch = false);
+                      bool pure = false, UInt64 cookie = 0, UInt32 sid = 0, UInt32 writer = 0, UInt64 traceFlip = 0, bool waitForLatch = false);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
@@ -793,7 +874,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fFirstPrimaryLogged = false;   // a login screen that never gets one is the black-screen-with-cursor signature
     NvBool submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg, struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit,
                         bool bootstrap = false, bool cursorOnly = false, bool frame = false, int hdrMode = -1,
-                        bool deferLatch = false, bool waitForLatch = false, IOIndex modeDepth = -1);
+                        bool deferLatch = false, bool waitForLatch = false, IOIndex modeDepth = -1,
+                        const NVRMFrameTraceInfo *frameTrace = nullptr);
     thread_call_t fReflip = nullptr;
     unsigned fReflips = 0; int fReflipRc = -99;
     unsigned fVblReg = 0;
@@ -809,7 +891,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static void reflipFire(thread_call_param_t p0, thread_call_param_t);
     bool reflip();
     bool headOff();
-    bool fHeadSlept = false;
+    _Atomic(bool) fHeadSlept = false;  // RM power notifications and scanout queries can run outside the display gate.
     // System sleep: NVRM puts the GPU in standby (NVKMS turns every head off) and resumes it on wake, telling each
     // framebuffer through callPlatformFunction("NVRMGpuPower"). The head is lit again only once the GPU is back.
     bool fPowerOn = true;                 // this framebuffer's own power state (display sleep / system sleep)
@@ -977,7 +1059,7 @@ public:
     bool fSurHomeWant30 = false;   // fSurHome's share of fScanWant30
     struct NvKmsKapiSurface *fRetiredSurf = nullptr;   // the home scanout in the format it is not shown in
     bool managesScanoutCopy() const { return (fHdrEnabled || fTenBitEnabled) && !fDviModeValidation; }
-    IOReturn copyScanout(const NVRMScanoutCopy &frame);
+    IOReturn copyScanout(const NVRMScanoutCopy &frame, NVRMScanoutCopyTrace *trace = nullptr);
     bool setScanout30(bool on, int *rc);
     bool promoteScanout();
     void demoteScanout();
@@ -988,6 +1070,71 @@ public:
     IOIndex maxDepth() const { return fTenBitEnabled && !fDviModeValidation && !surroundActive() ? 1 : 0; }
 };
 OSDefineMetaClassAndStructors(NVRMNVDAFramebuffer, IOFramebuffer)
+static bool nvrmCopyFrameTraceVersionValid(const NVRMCopyFrameTrace *trace)
+{
+    return trace && (trace->version == NVRM_COPY_FRAME_TRACE_V1_VERSION ||
+                     trace->version == NVRM_COPY_FRAME_TRACE_VERSION);
+}
+static bool nvrmCopyFrameTraceHasV2(const NVRMCopyFrameTrace *trace)
+{
+    return trace && trace->version == NVRM_COPY_FRAME_TRACE_VERSION;
+}
+static void nvrmCopyFrameTraceCopy(NVRMCopyFrameTrace *destination, const NVRMCopyFrameTrace *source)
+{
+    if (!destination) return;
+    *destination = {};
+    if (!nvrmCopyFrameTraceVersionValid(source)) return;
+    destination->version = source->version;
+    destination->surfaceID = source->surfaceID;
+    destination->writerToken = source->writerToken;
+    destination->copied = source->copied;
+    destination->head = source->head;
+    destination->flip = source->flip;
+    destination->copyTick = source->copyTick;
+    if (nvrmCopyFrameTraceHasV2(source)) {
+        destination->copyBegin = source->copyBegin;
+        destination->copyOperation = source->copyOperation;
+        destination->pipe = source->pipe;
+    }
+}
+static const char *nvrmCopyFrameTraceOperationName(unsigned operation)
+{
+    switch (operation) {
+    case NVRM_COPY_FRAME_TRACE_OP_PRIVATE_GPU_VRAM_COPY: return NVRM_COPY_FRAME_TRACE_OP_PRIVATE_GPU_VRAM_COPY_NAME;
+    case NVRM_COPY_FRAME_TRACE_OP_PRIVATE_CPU_MAPPED_COPY: return NVRM_COPY_FRAME_TRACE_OP_PRIVATE_CPU_MAPPED_COPY_NAME;
+    default: return "unknown";
+    }
+}
+static void nvrmCopyFrameTraceBegin(NVRMCopyFrameTrace *trace, unsigned operation)
+{
+    if (!nvrmCopyFrameTraceHasV2(trace)) return;
+    trace->copyBegin = mach_absolute_time();
+    trace->copyOperation = operation;
+}
+static void nvrmFrameTraceEmitBufferedCopyBegin(const NVRMCopyFrameTrace *trace)
+{
+    if (!nvrmCopyFrameTraceHasV2(trace) || !trace->copyBegin || !trace->flip) return;
+    const char *operation = nvrmCopyFrameTraceOperationName(trace->copyOperation);
+    IOLog("NMFRAME event=copy_begin t=%llu sid=%u writer=%u pipe=%u head=%u head_space=kms flip=%llu route=buffered op=%s\n",
+          (unsigned long long)trace->copyBegin, trace->surfaceID, trace->writerToken, trace->pipe,
+          trace->head, (unsigned long long)trace->flip, operation);
+    kprintf("NMFRAME event=copy_begin t=%llu sid=%u writer=%u pipe=%u head=%u head_space=kms flip=%llu route=buffered op=%s\n",
+            (unsigned long long)trace->copyBegin, trace->surfaceID, trace->writerToken, trace->pipe,
+            trace->head, (unsigned long long)trace->flip, operation);
+}
+static void nvrmFrameTraceEmitBufferedCopy(const NVRMCopyFrameTrace *trace)
+{
+    if (!nvrmCopyFrameTraceHasV2(trace) || !trace->copied || !trace->copyBegin || !trace->copyTick || !trace->flip) return;
+    const char *operation = nvrmCopyFrameTraceOperationName(trace->copyOperation);
+    IOLog("NMFRAME event=copy t=%llu sid=%u writer=%u pipe=%u head=%u head_space=kms flip=%llu route=buffered op=%s copy_begin=%llu copy_end=%llu\n",
+          (unsigned long long)trace->copyTick, trace->surfaceID, trace->writerToken, trace->pipe,
+          trace->head, (unsigned long long)trace->flip, operation,
+          (unsigned long long)trace->copyBegin, (unsigned long long)trace->copyTick);
+    kprintf("NMFRAME event=copy t=%llu sid=%u writer=%u pipe=%u head=%u head_space=kms flip=%llu route=buffered op=%s copy_begin=%llu copy_end=%llu\n",
+            (unsigned long long)trace->copyTick, trace->surfaceID, trace->writerToken, trace->pipe,
+            trace->head, (unsigned long long)trace->flip, operation,
+            (unsigned long long)trace->copyBegin, (unsigned long long)trace->copyTick);
+}
 struct nvrm_dpy_rec {
     NvKmsKapiDisplay handle; NvKmsKapiConnector connector; NvU32 headMask; NvBool internal;
     NvU32 hdaConnectorType; NvBool mst, connected, vrr; NvU32 edidSize; NvU8 edid[NVKMS_KAPI_EDID_BUFFER_SIZE];
@@ -1459,6 +1606,9 @@ bool NVRMNVDAFramebuffer::kapiInit()
         }
         fHead = 0; while (fHead < 32 && !(avail & (1u << fHead))) fHead++;
         gHeadsTaken |= (1u << fHead); fOwnsHead = true;
+        if (!setProperty("NVRMKMSHead", (unsigned long long)fHead, 32))
+            FBLOG("index %u -> NVKMS head %u mapping property unavailable; pipe-to-head copy attribution will be unknown",
+                  fIndex, fHead);
         FBLOG("index %u -> display 0x%x connector 0x%x headMask 0x%x -> head %u (taken now 0x%x)",
               fIndex, fDisplay, (unsigned)fConnector, (unsigned)r->headMask, fHead,
               (unsigned)gHeadsTaken);
@@ -2429,6 +2579,11 @@ bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
             NvBool headPending = NV_TRUE;
             if (!fKms->getFlipPendingStatus(fDev, head, NVKMS_KAPI_LAYER_PRIMARY_IDX, &headPending))
                 return false;
+            if (headPending == NV_FALSE) {
+                const UInt64 traceFlip = __atomic_load_n(&fNmFrameTraceSlots[head].flip, __ATOMIC_ACQUIRE);
+                if (traceFlip && traceFlip != ~0ull)
+                    nvrmFrameTraceLatch(fNmFrameTraceSlots, head, mach_absolute_time());
+            }
             pending |= headPending != NV_FALSE;
         }
         if (!pending) return true;
@@ -2541,7 +2696,8 @@ void NVRMNVDAFramebuffer::flipFaultLog(const char *why)
 }
 NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg,
                                             struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit, bool bootstrap,
-                                            bool cursorOnly, bool frame, int hdrMode, bool deferLatch, bool waitForLatch, IOIndex modeDepth)
+                                            bool cursorOnly, bool frame, int hdrMode, bool deferLatch, bool waitForLatch, IOIndex modeDepth,
+                                            const NVRMFrameTraceInfo *frameTrace)
 {
     if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted || fHidden) return NV_FALSE;
     const bool surround = fSurActive || fSurBuilding;
@@ -2622,9 +2778,30 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         submissionHeads = 1u << fHead;
     }
     const bool tracked = submissionHeads != 0;
+    NvU32 traceHeads = 0;
+    if (tracked && frameTrace && frameTrace->flip && frameTrace->surface) {
+        NvU32 heads = submissionHeads;
+        while (heads) {
+            const unsigned h = (unsigned)__builtin_ctz(heads);
+            heads &= heads - 1;
+            const auto *primary = &cfg->headRequestedConfig[h].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+            if (primary->config.surface != frameTrace->surface) continue;
+            if (nvrmFrameTracePrepare(fNmFrameTraceSlots, h, frameTrace->sid, frameTrace->writer,
+                                      fIndex, frameTrace->flip))
+                traceHeads |= 1u << h;
+        }
+    }
     const uint64_t submit0 = mach_absolute_time();
     const NvBool accepted = fKms->applyModeSetConfig(fDev, cfg, rep, NV_TRUE);
     if (!accepted || rep->flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
+        if (traceHeads && frameTrace && frameTrace->flip) {
+            NvU32 heads = traceHeads;
+            while (heads) {
+                const unsigned h = (unsigned)__builtin_ctz(heads);
+                heads &= heads - 1;
+                nvrmFrameTraceCancel(fNmFrameTraceSlots, h, frameTrace->flip);
+            }
+        }
         // A rejected request queued nothing (INVALID_PARAMS fails validation, IN_PROGRESS refuses before queuing), so
         // no surface is in flight and this call alone fails. Latching here turned one refused 8x8 cursor image at
         // login into no zero-copy flips and no mode or refresh changes on every head until reboot.
@@ -2663,6 +2840,15 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     if (cursorOnly) return NV_TRUE;
     fSubmissionHeads = submissionHeads;
     if (!tracked) { fSubmissionSeen = false; return NV_TRUE; }
+    if (traceHeads && frameTrace && frameTrace->flip) {
+        const UInt64 swapAbs = mach_absolute_time();
+        NvU32 heads = traceHeads;
+        while (heads) {
+            const unsigned h = (unsigned)__builtin_ctz(heads);
+            heads &= heads - 1;
+            nvrmFrameTraceAccepted(fNmFrameTraceSlots, h, frameTrace->flip, swapAbs);
+        }
+    }
     if (!fFirstPrimaryLogged) {
         fFirstPrimaryLogged = true;
         uint64_t ns = 0;
@@ -5281,7 +5467,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     if (functionName && functionName->isEqualTo(NVRM_COPY_PRESENT_FN)) {
         const auto *request = static_cast<const NVRMCopyPresentRequest *>(param1);
         if (!request || request->version != NVRM_COPY_PRESENT_ABI_VERSION) return kIOReturnBadArgument;
-        return presentCopiedFrame(*request);
+        return presentCopiedFrame(*request, nullptr, 0,
+                                  static_cast<NVRMCopyFrameTrace *>(param2));
     }
     if (functionName && functionName->isEqualTo(NVRM_COPY_PRESENT_VRAM_FN)) {
         const auto *vram = static_cast<const NVRMCopyVramPresentRequest *>(param1);
@@ -5290,7 +5477,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         const NVRMCopyPresentRequest request = {vram->version, NV_IOP_FMT_BGRA, vram->width,
                                                vram->height, vram->pitch, nullptr};
         return presentCopiedFrame(request, static_cast<struct NvKmsKapiMemory *>(vram->sourceMemory),
-                                  vram->allocationCookie);
+                                  vram->allocationCookie, static_cast<NVRMCopyFrameTrace *>(param2));
     }
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
         invalidateDdc();
@@ -5327,7 +5514,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         r->actualSize = (unsigned long long)fPitch * fH;
         r->width = fW; r->height = fH; r->pitch = fPitch;
         r->handle = fMem;
-        r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;
+        r->flags = (fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0u) |
+                   (fHeadSlept ? NVRM_VRAM_SCANOUT_ASLEEP : 0u);
         if (managed && !fSurActive && !fHidden && !fConsoleAperture) {
             r->flags |= NVRM_VRAM_SCANOUT_MANAGED_COPY;
             if (fScan30 || fScanWant30) r->flags |= NVRM_VRAM_SCANOUT_COPY_ONLY;
@@ -5347,7 +5535,10 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     if (functionName && functionName->isEqualTo(NVRM_VRAM_FN_COPY_SCANOUT)) {
         const auto *frame = static_cast<const NVRMScanoutCopy *>(param1);
         if (!frame || frame->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
-        return copyScanout(*frame);
+        auto *trace = static_cast<NVRMScanoutCopyTrace *>(param2);
+        if (trace && (trace->version != NVRM_VRAM_COPY_TRACE_VERSION || trace->size < sizeof(*trace)))
+            trace = nullptr; // Tracing is optional; an invalid sidecar must not alter copy behavior.
+        return copyScanout(*frame, trace);
     }
     if (functionName && functionName->isEqualTo(NVRM_VRAM_FN_FRAME_READY)) {
         const auto *frame = static_cast<const NVRMVramRequest *>(param1);
@@ -5368,28 +5559,10 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         FBLOG("nvRmHandles -> kapiDevice %s", fDev ? "set" : "null");
         return kIOReturnSuccess;
     }
-    if (functionName && functionName->isEqualTo("nvFlipToSurfacePure")) {
-        struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
-        if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
-        int rc = -1;
-        const bool home = (f->flags & 1u) != 0;
-        const bool pureHome = home && fModeSet;
-        if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
-        bool ok = flipToMemory(home ? nullptr : (struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie);
-        f->flipResult = rc;
-        // Busy: the previous flip is still on its way to the panel; the caller keeps its frame and presents the next.
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : kIOReturnIOError;
-    }
-    if (functionName && functionName->isEqualTo(NVRM_FLIP_FN)) {
-        struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
-        if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
-        int rc = -1;
-        bool ok = flipToMemory((struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie);
-        f->flipResult = rc;
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : kIOReturnIOError;
-    }
+    if (functionName && functionName->isEqualTo("nvFlipToSurfacePure"))
+        return presentFlipRequest(static_cast<NVRMFlipRequest *>(param1), true);
+    if (functionName && functionName->isEqualTo(NVRM_FLIP_FN))
+        return presentFlipRequest(static_cast<NVRMFlipRequest *>(param1), false);
     const char *name = functionName ? functionName->getCStringNoCopy() : "(null)";
     if (!isAlloc && !isFree)
         return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -5484,7 +5657,8 @@ bool NVRMNVDAFramebuffer::copyFlipPending()
     return false;
 }
 
-IOReturn NVRMNVDAFramebuffer::submitCopiedScanout(CopyScanout &back)
+IOReturn NVRMNVDAFramebuffer::submitCopiedScanout(CopyScanout &back,
+                                                 const NVRMCopyFrameTrace *copyTrace)
 {
     auto *cfg = static_cast<struct NvKmsKapiRequestedModeSetConfig *>(IOMalloc(sizeof(NvKmsKapiRequestedModeSetConfig)));
     auto *rep = static_cast<struct NvKmsKapiModeSetReplyConfig *>(IOMalloc(sizeof(NvKmsKapiModeSetReplyConfig)));
@@ -5512,7 +5686,16 @@ IOReturn NVRMNVDAFramebuffer::submitCopiedScanout(CopyScanout &back)
     layer.config.minPresentInterval = 1;
     layer.config.tearing = NV_FALSE;
     layer.flags.surfaceChanged = NV_TRUE;
-    const bool accepted = submitConfig(cfg, rep, NV_TRUE, false, false, true, -1, true);
+    NVRMFrameTraceInfo frameTrace = {};
+    const NVRMFrameTraceInfo *frameTracePtr = nullptr;
+    if (nvrmCopyFrameTraceVersionValid(copyTrace) && copyTrace->copied && copyTrace->flip) {
+        frameTrace.flip = copyTrace->flip;
+        frameTrace.sid = copyTrace->surfaceID;
+        frameTrace.writer = copyTrace->writerToken;
+        frameTrace.surface = back.surface;
+        frameTracePtr = &frameTrace;
+    }
+    const bool accepted = submitConfig(cfg, rep, NV_TRUE, false, false, true, -1, true, false, -1, frameTracePtr);
     const bool busy = rep->flipResult == NV_KMS_FLIP_RESULT_IN_PROGRESS;
     IOFree(cfg, sizeof *cfg);
     IOFree(rep, sizeof *rep);
@@ -5543,6 +5726,7 @@ void NVRMNVDAFramebuffer::copyPresentFire(thread_call_param_t p0, thread_call_pa
     if (!me->copyPresentReady() ||
         back.width != me->fW || back.height != me->fH || back.pitch != me->fPitch) {
         me->fCopyQueued = nullptr;
+        back.trace = {};
         OSAddAtomic64(1, &gCopyPresentBusy);
         return;
     }
@@ -5550,6 +5734,7 @@ void NVRMNVDAFramebuffer::copyPresentFire(thread_call_param_t p0, thread_call_pa
     if (me->copyFlipPending()) {
         if (mach_absolute_time() >= me->fCopyQueuedDeadline) {
             me->fCopyQueued = nullptr;
+            back.trace = {};
             OSAddAtomic64(1, &gCopyPresentBusy);
             return;
         }
@@ -5559,11 +5744,14 @@ void NVRMNVDAFramebuffer::copyPresentFire(thread_call_param_t p0, thread_call_pa
         return;
     }
     me->fCopyQueued = nullptr;
-    if (me->submitCopiedScanout(back) == kIOReturnSuccess)
+    const IOReturn result = me->submitCopiedScanout(back, back.trace.copied ? &back.trace : nullptr);
+    back.trace = {};
+    if (result == kIOReturnSuccess)
         OSAddAtomic64(1, &gCopyPresentDeferred);
 }
 
-IOReturn NVRMNVDAFramebuffer::copyVramToScanout(CopyScanout &back, struct NvKmsKapiMemory *source, UInt64 length)
+IOReturn NVRMNVDAFramebuffer::copyVramToScanout(CopyScanout &back, struct NvKmsKapiMemory *source,
+                                                    UInt64 length, NVRMCopyFrameTrace *copyTrace)
 {
     const uint64_t begin = mach_absolute_time();
     IOService *rm = getProvider();
@@ -5575,6 +5763,7 @@ IOReturn NVRMNVDAFramebuffer::copyVramToScanout(CopyScanout &back, struct NvKmsK
     auto *pin = fKms->dupMemory(fDev, fDev, source);
     if (!pin) { OSSafeReleaseNULL(fn); return kIOReturnUnsupported; }
     NVRMSurfCopyMemory request = {NVRM_SS_RM_VERSION, NVRM_SS_COPY_UNAVAILABLE, fDev, pin, back.memory, length};
+    nvrmCopyFrameTraceBegin(copyTrace, NVRM_COPY_FRAME_TRACE_OP_PRIVATE_GPU_VRAM_COPY);
     const IOReturn status = rm->callPlatformFunction(fn, false, &request, nullptr, nullptr, nullptr);
     OSSafeReleaseNULL(fn);
     if (request.result == NVRM_SS_COPY_UNCERTAIN) {
@@ -5598,8 +5787,21 @@ IOReturn NVRMNVDAFramebuffer::copyVramToScanout(CopyScanout &back, struct NvKmsK
 }
 
 IOReturn NVRMNVDAFramebuffer::presentCopiedFrame(const NVRMCopyPresentRequest &request,
-                                                struct NvKmsKapiMemory *source, UInt64 cookie)
+                                                struct NvKmsKapiMemory *source, UInt64 cookie,
+                                                NVRMCopyFrameTrace *trace)
 {
+    NVRMCopyFrameTrace *frameTrace = nvrmCopyFrameTraceVersionValid(trace) &&
+        trace->flip && trace->surfaceID ? trace : nullptr;
+    if (frameTrace) {
+        frameTrace->copied = 0;
+        frameTrace->copyTick = 0;
+        frameTrace->head = fHead;
+        if (nvrmCopyFrameTraceHasV2(frameTrace)) {
+            frameTrace->copyBegin = 0;
+            frameTrace->copyOperation = NVRM_COPY_FRAME_TRACE_OP_NONE;
+            frameTrace->pipe = fIndex;
+        }
+    }
     if (!fCopyPresent) return kIOReturnUnsupported;
     NVRMDisplayGate gate;
     if (!gate.valid()) return kIOReturnNotReady;
@@ -5643,39 +5845,70 @@ IOReturn NVRMNVDAFramebuffer::presentCopiedFrame(const NVRMCopyPresentRequest &r
         return kIOReturnNoMemory;
     }
     if (source) {
-        const IOReturn copied = copyVramToScanout(*back, source, length);
-        if (copied != kIOReturnSuccess || !copyPresentReady()) {
-            if (back == fCopyQueued && (back->quarantinedSource || copied == kIOReturnSuccess))
+        const IOReturn copied = copyVramToScanout(*back, source, length, frameTrace);
+        if (copied != kIOReturnSuccess) {
+            if (back == fCopyQueued && back->quarantinedSource) {
                 fCopyQueued = nullptr;
-            return copied == kIOReturnSuccess ? kIOReturnNotReady : copied;
+                back->trace = {};
+            }
+            return copied;
         }
     } else {
-        copyPixelsToScanout(*back, request);
+        copyPixelsToScanout(*back, request, frameTrace);
+    }
+    if (frameTrace) {
+        frameTrace->copyTick = mach_absolute_time();
+        frameTrace->copied = 1;
+        frameTrace->head = fHead;
+        if (nvrmCopyFrameTraceHasV2(frameTrace)) {
+            nvrmFrameTraceEmitBufferedCopyBegin(frameTrace);
+            nvrmFrameTraceEmitBufferedCopy(frameTrace);
+        } else {
+            nvrmFrameTraceEmit("copy", frameTrace->copyTick, frameTrace->surfaceID,
+                               frameTrace->writerToken, fHead, fIndex, frameTrace->flip);
+        }
+        nvrmCopyFrameTraceCopy(&back->trace, frameTrace);
+    } else {
+        back->trace = {};
+    }
+    if (source && !copyPresentReady()) {
+        if (back == fCopyQueued) fCopyQueued = nullptr;
+        back->trace = {};
+        return kIOReturnNotReady;
     }
     if (fCopyQueued) OSAddAtomic64(1, &gCopyPresentBusy);
     if (pending && copyFlipPending()) {
         // Only the private scanout is retained after the caller returns.
         fCopyQueued = back;
+        nvrmCopyFrameTraceCopy(&back->trace, frameTrace);
         fCopyQueuedDeadline = mach_absolute_time() + vblPeriodAbs();
         scheduleCall(fCopyPresentCall, 0);
         OSAddAtomic64(1, &gCopyPresentQueued);
         return kIOReturnBusy;
     }
     fCopyQueued = nullptr;
-    return submitCopiedScanout(*back);
+    const IOReturn result = submitCopiedScanout(*back, frameTrace);
+    back->trace = {};
+    return result;
 }
 
-void NVRMNVDAFramebuffer::copyPixelsToScanout(CopyScanout &back, const NVRMCopyPresentRequest &request)
+void NVRMNVDAFramebuffer::copyPixelsToScanout(CopyScanout &back,
+                                               const NVRMCopyPresentRequest &request,
+                                               NVRMCopyFrameTrace *copyTrace)
 {
     auto *destination = static_cast<volatile unsigned *>(back.kva);
     const size_t rowBytes = (size_t)request.width * sizeof(unsigned);
-    if (request.format == NV_IOP_FMT_BGRA && request.pitch == rowBytes && back.pitch == rowBytes) {
+    const bool contiguous = request.format == NV_IOP_FMT_BGRA &&
+        request.pitch == rowBytes && back.pitch == rowBytes;
+    if (contiguous) {
+        nvrmCopyFrameTraceBegin(copyTrace, NVRM_COPY_FRAME_TRACE_OP_PRIVATE_CPU_MAPPED_COPY);
         nvu_copy(const_cast<unsigned *>(destination), const_cast<const unsigned *>(request.pixels),
                  rowBytes * request.height);
     } else {
         for (unsigned y = 0; y < request.height; ++y) {
             auto *dst = destination + (size_t)y * (back.pitch / 4);
             const auto *src = request.pixels + (size_t)y * (request.pitch / 4);
+            if (!y) nvrmCopyFrameTraceBegin(copyTrace, NVRM_COPY_FRAME_TRACE_OP_PRIVATE_CPU_MAPPED_COPY);
             if (request.format == NV_IOP_FMT_BGRA)
                 nvu_copy(const_cast<unsigned *>(dst), const_cast<const unsigned *>(src), rowBytes);
             else
@@ -5704,7 +5937,7 @@ bool NVRMNVDAFramebuffer::setScanout30(bool on, int *rc)
     // has to be gone before the flip latches. The caller's frame or the console's text follows.
     nvu_zero_wide(fKva, (size_t)fPitch * fH);
     __asm__ __volatile__("sfence" ::: "memory");
-    const bool ok = flipToMemory(nullptr, 0, 0, 0, rc, true, 0, true);
+    const bool ok = flipToMemory(nullptr, 0, 0, 0, rc, true, 0, 0, 0, 0, true);
     if (ok) {
         fScan30 = on;
         fRetiredSurf = old;
@@ -5726,8 +5959,9 @@ bool NVRMNVDAFramebuffer::promoteScanout()
     return ok;
 }
 
-IOReturn NVRMNVDAFramebuffer::copyScanout(const NVRMScanoutCopy &frame)
+IOReturn NVRMNVDAFramebuffer::copyScanout(const NVRMScanoutCopy &frame, NVRMScanoutCopyTrace *trace)
 {
+    if (trace) trace->begin = trace->end = 0;
     NVRMDisplayGate display;
     if (!display.valid()) return kIOReturnNoMemory;
     auto *lock = startLock();
@@ -5740,6 +5974,11 @@ IOReturn NVRMNVDAFramebuffer::copyScanout(const NVRMScanoutCopy &frame)
         (frame.pitch & 3u) || frame.pitch < 4ull * fW || (fPitch & 3u) || fPitch < 4ull * fW ||
         (NvU64)fPitch * fH > fMemBytes) return kIOReturnBadArgument;
     if (frame.format != NV_IOP_FMT_BGRA && frame.format != NV_IOP_FMT_L10R) return kIOReturnUnsupported;
+    // The primary-head reservation prevents modesets until this copy finishes.
+    if (trace) {
+        trace->fbIndex = fIndex;
+        trace->kmsHead = (int)fHead;
+    }
 
     if (fScanWant30 && !promoteScanout() && (fScanWant30 || fSubmissionFaulted)) return kIOReturnBusy;
     if (fFrontSurf != fSurf && !flipToMemory(nullptr, 0, 0, 0, nullptr, true)) return kIOReturnBusy;
@@ -5752,10 +5991,12 @@ IOReturn NVRMNVDAFramebuffer::copyScanout(const NVRMScanoutCopy &frame)
         ? (sourceWords < destinationWords ? sourceWords : destinationWords) : fW;
     const bool scan30 = fScan30;
     IORecursiveLockUnlock(lock);
+    if (trace) trace->begin = mach_absolute_time();
     for (unsigned y = 0; y < frame.height; ++y)
         nv_iop_convert_row(destination + (size_t)y * destinationWords,
                            frame.pixels + (size_t)y * sourceWords, words, frame.format, scan30);
     __asm__ __volatile__("sfence" ::: "memory");
+    if (trace) trace->end = mach_absolute_time();
     IORecursiveLockLock(lock);
     noteHdrFrame();
     return kIOReturnSuccess;
@@ -5800,15 +6041,39 @@ void NVRMNVDAFramebuffer::restorePromotion()
     fScanDemoted = false;
 }
 
-bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
-                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie, bool waitForLatch)
+IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRequest)
 {
-    if (fStandby) return false;
-    NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
+    if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
+    f->flipResult = -1;
+    NVRMDisplayGate gate;
+    if (!gate.valid()) return kIOReturnIOError;
+    if (fHeadSlept) return kIOReturnNotReady;
+
+    const bool home = pureRequest && (f->flags & NVRM_FLIP_FLAG_HOME);
+    const bool pureHome = home && fModeSet;
+    if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
+    const NVRMFrameTraceInfo frameTraceRequest = nvrmFrameTraceRequest(f, !home);
+    const bool ok = flipToMemory(home ? nullptr : static_cast<NvKmsKapiMemory *>(f->kapiMemory),
+                                 f->width, f->height, f->pitch, &f->flipResult,
+                                 pureRequest && (!home || pureHome), f->allocationCookie,
+                                 frameTraceRequest.sid, frameTraceRequest.writer, frameTraceRequest.flip);
+    if (ok) return kIOReturnSuccess;
+    if (fHeadSlept) return kIOReturnNotReady;  // power may have changed while waiting for the head
+    if (f->flipResult == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS) return kIOReturnBusy;
+    // Query RM only on failure. An awake display's normal present needs no power-status round trip.
+    return rmGpuReady() ? kIOReturnIOError : kIOReturnNotReady;
+}
+
+bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
+                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie,
+                                   UInt32 sid, UInt32 writer, UInt64 traceFlip, bool waitForLatch)
+{
+    // presentFlipRequest holds the display gate through submission and result classification.
+    if (fStandby || fSubmissionFaulted) return false;
     retain();
     NVRMCallReference callReference(this);
     NVRMHeadGate primary(startLock(), primaryGate(), !pure);
-    if (!primary.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted || fHidden) return false;
+    if (!primary.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted || fHidden || fHeadSlept) return false;
     if (mem) {
         // Shared zero-copy surfaces carry BGRA. A 30-bit mode uses the
         // accelerator's checked conversion into the home scanout.
@@ -5907,7 +6172,16 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     if (!lean)
         lr->flags.srcXYChanged = lr->flags.srcWHChanged = lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
     const uint64_t ft0 = mach_absolute_time();
-    NvBool ok = submitConfig(cfg, rep, NV_TRUE, false, false, !waitForLatch, -1, false, waitForLatch);
+    NVRMFrameTraceInfo frameTrace = {};
+    const NVRMFrameTraceInfo *frameTracePtr = nullptr;
+    if (traceFlip) {
+        frameTrace.flip = traceFlip;
+        frameTrace.sid = sid;
+        frameTrace.writer = writer;
+        frameTrace.surface = surf;
+        frameTracePtr = &frameTrace;
+    }
+    NvBool ok = submitConfig(cfg, rep, NV_TRUE, false, false, !waitForLatch, -1, false, waitForLatch, -1, frameTracePtr);
     if (pure) { const SInt64 us = (SInt64)((mach_absolute_time() - ft0) / 1000);
         OSAddAtomic64(us, &gFlipUsSum); OSAddAtomic64(1, &gFlipN); if (us > gFlipUsMax) gFlipUsMax = us; }
     // IN_PROGRESS on a refusal is the previous flip still on its way (submitConfig's late path, or NVKMS's own answer

@@ -5,6 +5,7 @@
  */
 
 #pragma once
+#include <stddef.h>
 
 #define NVRM_GPUVA_ABI_VERSION 1u
 
@@ -27,6 +28,17 @@ struct NVRMDisplayPointers {
 
 #define NVRM_FLIP_ABI_VERSION 2u
 
+#define NVRM_FLIP_FLAG_HOME         0x00000001u
+#define NVRM_FLIP_FLAG_FRAME_TRACE  0x80000000u
+
+/* Atomically claim one notifier completion for its expected request cookie. */
+static inline int nvrm_frame_trace_claim(volatile unsigned long long *slotFlip, unsigned long long expectedFlip)
+{
+    if (!slotFlip || !expectedFlip) return 0;
+    unsigned long long expected = expectedFlip;
+    return __atomic_compare_exchange_n(slotFlip, &expected, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 #define NVRM_FLIP_FN  "nvFlipToSurface"
 
 struct NVRMFlipRequest {
@@ -37,7 +49,12 @@ struct NVRMFlipRequest {
     unsigned int pitch;
     int          flipResult;
     unsigned long long allocationCookie;
+    /* Optional v2 tail. Read only when FRAME_TRACE is set; legacy callers keep the prefix layout above. */
+    unsigned int surfaceID;
+    unsigned int writerToken;
+    unsigned long long traceFlip;
 };
+static_assert(offsetof(struct NVRMFlipRequest, surfaceID) == 40, "NMFRAME extension must preserve the v2 flip prefix");
 #define NVRM_GPUVA_FN_HANDLES "nvRmHandles"
 
 struct NVRMGpuVaRequest {

@@ -110,7 +110,8 @@ public:
         nvAccelSwapProbe(a1, a2);
         IOAccelResource2 *src = nvAccelResHasContent(a2) ? a2
                               : nvAccelResHasContent(a1) ? a1 : nullptr;
-        if (src && !nvAccelFlipTo(src)) nvAccelCopyToScanout(src);
+        const unsigned long long traceFlip = src ? nvAccelFrameTraceFlip() : 0;
+        if (src && !nvAccelFlipTo(src, traceFlip)) nvAccelCopyToScanout(src, traceFlip);
     }
     void shapeSurface(unsigned int a0, unsigned short a1, unsigned short a2) APPLE_KEXT_OVERRIDE {
         const unsigned w = a1, h = a2;

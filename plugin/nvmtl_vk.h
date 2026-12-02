@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "nvmtl_p010_fence_trace.h"
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 // bind_lost: a sparse rebind AND its restore were both refused, so we do not know which allocation the
 // page tables name. Neither is safe to free, so the destroy path keeps both and counts the bytes.
@@ -266,12 +267,12 @@ int  nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint3
 int  nvmtl_vk_depth_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, nvk_image *out);
 int  nvmtl_vk_pipeline_create_vin_ms(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend, const void *vin, uint32_t samples, void *out);
 void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h, float zn, float zf);
-void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance);
+int nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance);
 int  nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4]);
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h);
 void nvmtl_vk_cmd_set_cull(nvk_cmdbuf *c, int mode);
 int  nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType);
-void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
+int nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance);
 #define NVMTL_NQUERY 128
 #define NVMTL_NQUERY_WORDS ((NVMTL_NQUERY + 63) / 64)
@@ -312,7 +313,7 @@ void nvmtl_vk_parked_samplers_keep(nvk_cmdbuf *c, uint32_t set, uint32_t keep);
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p);
 int  nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out);
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz);
-void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
+int nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
 /* the kernel name the next dispatch on this thread is logged under (NVMTL_DISPATCH_TIME) */
 void nvmtl_vk_dispatch_label(const char *name);
 /* the kernel's SPIR-V hash (FNV-1a, the profile and pipeline-key hash) the next dispatch on this thread is recorded under */
@@ -348,6 +349,9 @@ void nvmtl_hz_blit_end(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c);
 int  nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who);
+int  nvmtl_vk_submit_wait_traced_at(nvk_cmdbuf *c, const char *who,
+                                    const nvmtl_surface_upload_trace *trace, nvmtl_p010_fence_route route);
+int  nvmtl_p010_fence_trace_on(void);
 typedef struct nvmtl_inflight nvmtl_inflight;
 nvmtl_inflight *nvmtl_vk_inflight_new(void);
 void nvmtl_vk_inflight_free(nvmtl_inflight *f);
@@ -377,6 +381,26 @@ extern void (*nvmtl_pre_submit_hook)(void);
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
 int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
 int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
+enum { NVMTL_SURFACE_UPLOAD_QUEUED = 0, NVMTL_SURFACE_UPLOAD_FALLBACK = 1, NVMTL_SURFACE_UPLOAD_FAILED = -1 };
+/* Snapshot one or two readable planes into owned staging and enqueue the transfer on the caller's Vulkan queue. */
+int  nvmtl_vk_image_write_host_planes_async(nvk_queue *q, nvk_image *const images[2],
+                                             const void *const bases[2], const size_t row_bytes[2],
+                                             const size_t available_bytes[2], uint32_t plane_count);
+int  nvmtl_vk_image_write_host_planes_async_traced(nvk_queue *q, nvk_image *const images[2],
+                                                    const void *const bases[2], const size_t row_bytes[2],
+                                                    const size_t available_bytes[2], uint32_t plane_count,
+                                                    const nvmtl_surface_upload_trace *trace);
+typedef struct {
+    nvk_buffer *buffer;
+    size_t offsets[2], row_bytes[2];
+    void *context;
+    void (*release)(void *);
+} nvmtl_p010_source_lease;
+int  nvmtl_vk_image_copy_p010_source_planes_async(nvk_queue *q, nvk_image *const images[2],
+                                                   uint32_t plane_count, nvmtl_p010_source_lease lease);
+int  nvmtl_vk_image_copy_p010_source_planes_async_traced(nvk_queue *q, nvk_image *const images[2],
+                                                          uint32_t plane_count, nvmtl_p010_source_lease lease,
+                                                          const nvmtl_surface_upload_trace *trace);
 typedef struct {
     nvk_image *image;
     void *plane;
@@ -384,6 +408,12 @@ typedef struct {
 } nvmtl_host_plane;
 int  nvmtl_vk_image_write_host_pair(nvk_queue *q, const nvmtl_host_plane planes[2], void *base, size_t bytes,
                                      nvk_buffer *cache);
+int  nvmtl_vk_image_write_host_pair_traced(nvk_queue *q, const nvmtl_host_plane planes[2], void *base, size_t bytes,
+                                           nvk_buffer *cache, const nvmtl_surface_upload_trace *trace);
+int  nvmtl_vk_image_write_traced(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
+                                 const nvmtl_surface_upload_trace *trace);
+int  nvmtl_vk_image_write_host_traced(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes,
+                                      nvk_buffer *cache, const nvmtl_surface_upload_trace *trace);
 int  nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
 void nvmtl_vk_host_pages_drop(nvk_buffer *cache);
 /* The surface and cookie the next host-page copy on this thread belongs to (cookie 0 = none): lets wrappers of one surface share an import (NVMTL_HOST_PAGES_SHARE=1). */
@@ -478,7 +508,7 @@ int  nvmtl_vk_copy_buffer_to_image(nvk_queue *q, nvk_buffer *b, size_t off, uint
                                    nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int  nvmtl_vk_copy_image_to_buffer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                    nvk_buffer *b, size_t off, uint32_t row_bytes);
-void nvmtl_vk_cmd_draw_indirect(nvk_cmdbuf *c, nvk_buffer *b, size_t off);
+int nvmtl_vk_cmd_draw_indirect(nvk_cmdbuf *c, nvk_buffer *b, size_t off);
 /* empties the indirect-argument records (5 words each) outside the {location, length} range the GPU wrote at range+range_off */
 int nvmtl_vk_cmd_y422_convert(nvk_cmdbuf *c, nvk_buffer *src, size_t src_off, size_t pitch, nvk_buffer *dst, uint32_t w, uint32_t h, uint32_t mtl_format);
 int nvmtl_vk_cmd_icb_gather(nvk_cmdbuf *c, nvk_buffer *records, nvk_buffer *out, size_t out_off, uint32_t slots, uint32_t compute, uint64_t pso, uint32_t ptype,
@@ -490,7 +520,7 @@ int  nvmtl_vk_cmd_icb_tables(nvk_cmdbuf *c, nvk_buffer *records, nvk_buffer *dst
 void nvmtl_vk_cmd_icb_use(nvk_cmdbuf *c, uint32_t slot);
 void nvmtl_vk_cmd_icb_tables_free(nvk_cmdbuf *c);
 int nvmtl_vk_cmd_icb_mask(nvk_cmdbuf *c, nvk_buffer *args, nvk_buffer *range, size_t range_off, uint32_t slots, uint32_t zero);
-void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off);
+int nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off);
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off);
 void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
@@ -545,10 +575,11 @@ int nvmtl_vk_cmd_dlss_fg(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_fg_a
 int nvmtl_vk_cmd_blit_convert(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy,
                               nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
+/* Destroy an imported host-pointer buffer immediately after its GPU lease fence has completed. */
+int nvmtl_vk_buffer_destroy_host_import_now(nvk_buffer *b);
 int nvmtl_vk_buffer_readback(nvk_buffer *b, size_t off, size_t len, void *dst);
 void nvmtl_vk_image_destroy(nvk_image *i);
-// Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
-// is read back, migrated or freed. A no-op when none is pending, which is always the case with the flag off.
+// Finish in-flight uploads before CPU readback, image migration or backing destruction.
 void nvmtl_vk_image_upload_barrier(nvk_image *img);
 void nvmtl_vk_queue_destroy(nvk_queue *q);
 size_t nvmtl_vk_allocated_bytes(void);
@@ -619,4 +650,7 @@ int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_b
 int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane);
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane);
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending);
+uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t surfaceID, int pending);
+int nvmtl_vk_surface_gpu_group_supported(void);
+uint32_t nvmtl_vk_surface_gpu_group(uint32_t surfaceID, uint32_t operation, uint32_t cookie, int pending);
 int nvmtl_vk_accel_surface_wait(void);

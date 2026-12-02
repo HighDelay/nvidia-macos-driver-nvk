@@ -43,6 +43,7 @@ fixture = r'''
 
 #define FBLOG(...) ((void)0)
 using UInt32 = uint32_t;
+static unsigned long long mach_absolute_time() { static unsigned long long tick; return ++tick; }
 using UInt64 = uint64_t;
 using NvU64 = uint64_t;
 using IODisplayModeID = int;
@@ -129,7 +130,7 @@ struct FB {
     bool hdrAllowed() { return fHdrEnabled && !fDviModeValidation; }
     unsigned &primaryGate() { return headDepth; }
     void noteHdrFrame() { assert(management.depth && headDepth && !fScanConsole); fHdrFrameReady = true; }
-    bool flipToMemory(void *memory, unsigned, unsigned, unsigned, int *rc, bool pure, UInt64 = 0, bool latch = false) {
+    bool flipToMemory(void *memory, unsigned, unsigned, unsigned, int *rc, bool pure, UInt64 = 0, unsigned = 0, unsigned = 0, UInt64 = 0, bool latch = false) {
         assert(!memory && pure && management.depth && headDepth);
         assert(latch && "a format flip must wait for the hardware latch");
         ++flips;
@@ -167,7 +168,7 @@ struct FB {
     }
     bool setScanout30(bool, int *), promoteScanout();
     void demoteScanout(), close(), restorePromotion();
-    IOReturn copyScanout(const NVRMScanoutCopy &);
+    IOReturn copyScanout(const NVRMScanoutCopy &, NVRMScanoutCopyTrace * = nullptr);
     unsigned addHdrRefreshModes(unsigned, unsigned);
 };
 METHODS
