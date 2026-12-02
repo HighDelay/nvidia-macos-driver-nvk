@@ -144,6 +144,33 @@ static void IOLockFree(IOLock *) {}
 static void IOLockLock(IOLock *lock) { lock->mutex.lock(); }
 static void IOLockUnlock(IOLock *lock) { lock->mutex.unlock(); }
 static IOLock *gSurfTransitionLock;
+static char gSurfWriterPublicationEvent;
+static constexpr unsigned kMicrosecondScale = 1000, THREAD_UNINT = 0;
+static uint64_t writerClock = 10;
+static unsigned writerSleeps, writerWakeups;
+static void (*duringWriterSleep)();
+static uint64_t mach_absolute_time() { return writerClock; }
+static void clock_interval_to_deadline(unsigned amount, unsigned scale, uint64_t *deadline) {
+    assert(scale == kMicrosecondScale && amount == 250);
+    *deadline = writerClock + amount * scale;
+}
+static void IOLockWakeup(IOLock *lock, void *event, bool one) {
+    assert(lock == gSurfTransitionLock && event == &gSurfWriterPublicationEvent && !one);
+    ++writerWakeups;
+}
+static void IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, unsigned mode) {
+    assert(lock == gSurfTransitionLock && event == &gSurfWriterPublicationEvent && mode == THREAD_UNINT);
+    assert(deadline > writerClock);
+    ++writerSleeps;
+    IOLockUnlock(lock);
+    if (duringWriterSleep) {
+        ++writerClock;
+        duringWriterSleep();
+    } else {
+        writerClock = deadline;
+    }
+    IOLockLock(lock);
+}
 static bool nvSurfTraceIdentitySafe(unsigned) { return true; }  // the real predicate is exercised in test_surface_mark_dispatch.py
 static unsigned fakeSurfacePending[128] = {};
 static unsigned fakePendingMarks, fakeReadyMarks;
@@ -186,8 +213,49 @@ static unsigned writer_mark(unsigned id, bool pending, bool traced) {
     bool markPending = false, markReady = false;
     return nvSurfWriterMark(id, pending, traced, &markPending, &markReady);
 }
+static unsigned copy_group_step(unsigned id, unsigned op, unsigned cookie = 0) {
+    NVRMSurfShareEsc request{id, NVRM_SS_PLANE_GPU_GROUP | (op << NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) |
+        (cookie << NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT) | (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN ? 1u : 0u)};
+    return nvSurfGpuEscape(&request);
+}
+static unsigned awaitedCopyWriter;
+static void checkCopyPublication() {
+    const unsigned id = 57;
+    const unsigned writer = copy_group_step(id, NVRM_SS_PLANE_GPU_GROUP_BEGIN);
+    assert(writer && fakeSurfacePending[id]);
+    assert(nvSurfWriterForCopy(id, 0) == 0 && writerSleeps == 0);
+    assert(copy_group_step(id, NVRM_SS_PLANE_GPU_GROUP_READY, writer) == writer);
+    assert(!fakeSurfacePending[id] && nvSurfWriterCurrent(id) == 0);
+    assert(nvSurfWriterForCopy(id, 0) == 0 && writerSleeps == 1);  // deadline, no inferred writer
+
+    awaitedCopyWriter = writer;
+    duringWriterSleep = [] {
+        assert(copy_group_step(57, NVRM_SS_PLANE_GPU_GROUP_PUBLISH, awaitedCopyWriter) == awaitedCopyWriter);
+    };
+    assert(nvSurfWriterForCopy(id, 0) == writer && writerSleeps == 2 && writerWakeups > 0);
+    assert(nvSurfWriterForCopy(id, writer) == writer && writerSleeps == 2);
+
+    const unsigned successor = copy_group_step(id, NVRM_SS_PLANE_GPU_GROUP_BEGIN);
+    assert(successor && successor != writer);
+    assert(copy_group_step(id, NVRM_SS_PLANE_GPU_GROUP_READY, successor) == successor);
+    awaitedCopyWriter = successor;
+    duringWriterSleep = [] {
+        assert(copy_group_step(57, NVRM_SS_PLANE_GPU_GROUP_ABORT, awaitedCopyWriter) == awaitedCopyWriter);
+        const unsigned newest = copy_group_step(57, NVRM_SS_PLANE_GPU_GROUP_BEGIN);
+        assert(newest && newest != awaitedCopyWriter);
+        assert(copy_group_step(57, NVRM_SS_PLANE_GPU_GROUP_READY, newest) == newest);
+        assert(copy_group_step(57, NVRM_SS_PLANE_GPU_GROUP_PUBLISH, newest) == newest);
+    };
+    assert(nvSurfWriterForCopy(id, 0) == 0 && writerSleeps == 3);  // keep the observed cookie
+    duringWriterSleep = nullptr;
+    gNmFrameTrace = 0;
+    assert(nvSurfWriterForCopy(id, 0) == 0 && writerSleeps == 3);
+    gNmFrameTrace = 1;
+    std::puts("PASS display copy waits for the same writer publication with a bounded deadline");
+}
 int main() {
     nvSurfWriterReset();
+    checkCopyPublication();
     const unsigned first = writer_mark(41, true, true);
     assert(first >= 0x04000000u && first < 0x80000000u && fakeSurfacePending[41]);
     assert(nvSurfWriterCurrent(41) == first);

@@ -24,6 +24,11 @@ xcrun --sdk macosx clang -fobjc-arc -fmodules -arch x86_64 -mmacosx-version-min=
 NVMTL_PROCESS_ENV=1 NVMTL_FRAME_TRACE=1 /tmp/metal-frame-probe /path/to/movie.mov --frames 120
 ```
 
+With tracing enabled, a display copy can wait up to 250 µs for an already-ready
+writer group to publish. The copy keeps the same group cookie across the wait.
+Timeout, abort and supersession leave its writer unattributed. GPU readiness
+and other IOSurface waiters keep their existing synchronization.
+
 Stop the capture after a short playback segment, disable the kernel trace with `sudo sysctl -w debug.nvaccel_nmframe_trace=0`, and remove the plugin setting before the next launch. An incomplete capture can still identify which stage supplied evidence.
 
 ```sh

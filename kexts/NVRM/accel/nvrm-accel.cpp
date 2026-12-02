@@ -1984,6 +1984,7 @@ static bool gSurfPendOverflowUnknown;
 // Serializes the writer state transition with the matching real pending/ready mark. The waiter never holds this lock
 // while sleeping; READY and a new BEGIN therefore cannot reorder the two halves of the surface wait update.
 static IOLock *gSurfTransitionLock;
+static char gSurfWriterPublicationEvent;
 static IOLock *nvSurfTransitionLock()
 {
     if (!gSurfTransitionLock) {
@@ -2279,8 +2280,10 @@ static void nvSurfWriterInvalidateIfGeneration(unsigned int id, unsigned long lo
     }
     IOSimpleLockUnlock(l);
 }
-static unsigned int nvSurfWriterForCopy(unsigned int id, unsigned int queuedWriter)
+static unsigned int nvSurfCopyWriterSnapshot(unsigned int id, unsigned int queuedWriter,
+                                             unsigned int &awaitedPublication)
 {
+    awaitedPublication = 0;
     IOSimpleLock *l = gSurfWriterLock;
     if (!l || !id || !__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) || !gSurfGpuOn ||
         !nvSurfTraceIdentitySafe(id)) return 0;
@@ -2289,9 +2292,10 @@ static unsigned int nvSurfWriterForCopy(unsigned int id, unsigned int queuedWrit
     const int slot = nvSurfWriterSlotLocked(id, false);
     if (slot >= 0) {
         const NVSurfWriter &r = gSurfWriter[slot];
-        if (!r.ambiguous && !r.pending && r.groupState == kNmFrameGroupPublished &&
-            r.groupCookie && r.groupMembers == 0 && (!queuedWriter || queuedWriter == r.groupCookie)) {
-            token = r.groupCookie;
+        if (!r.ambiguous && !r.pending && !r.legacyPending && r.groupMembers == 0 &&
+            r.groupCookie && (!queuedWriter || queuedWriter == r.groupCookie)) {
+            if (r.groupState == kNmFrameGroupPublished) token = r.groupCookie;
+            else if (r.groupState == kNmFrameGroupReady) awaitedPublication = r.groupCookie;
         } else if (!r.ambiguous && !r.pending && !r.legacyPending && r.groupState == kNmFrameGroupNone && queuedWriter &&
                    r.token == queuedWriter) {
             // Preserve the old, explicitly queued single-writer path; never infer a legacy token from zero.
@@ -2299,6 +2303,29 @@ static unsigned int nvSurfWriterForCopy(unsigned int id, unsigned int queuedWrit
         }
     }
     IOSimpleLockUnlock(l);
+    return token;
+}
+static unsigned int nvSurfWriterForCopy(unsigned int id, unsigned int queuedWriter)
+{
+    unsigned int awaitedPublication = 0;
+    unsigned int token = nvSurfCopyWriterSnapshot(id, queuedWriter, awaitedPublication);
+    if (!awaitedPublication) return token;
+
+    // READY releases pixel waiters before SurfaceOut publishes the writer. Only
+    // traced display copies may wait briefly here, before selecting a backing.
+    // Keep the observed cookie across the sleep so a successor cannot be used.
+    IOLock *transition = nvSurfTransitionLock();
+    if (!transition) return 0;
+    uint64_t deadline;
+    clock_interval_to_deadline(250, kMicrosecondScale, &deadline);
+    IOLockLock(transition);
+    for (;;) {
+        unsigned int stillAwaited = 0;
+        token = nvSurfCopyWriterSnapshot(id, awaitedPublication, stillAwaited);
+        if (!stillAwaited || mach_absolute_time() >= deadline) break;
+        IOLockSleepDeadline(transition, &gSurfWriterPublicationEvent, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(transition);
     return token;
 }
 static unsigned int nvSurfWriterGroupOp(unsigned int id, unsigned int op, unsigned int cookie,
@@ -2908,6 +2935,8 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
             if ((op != NVRM_SS_PLANE_GPU_GROUP_BEGIN && op != NVRM_SS_PLANE_GPU_GROUP_JOIN) ||
                 nvSurfTraceIdentitySafe(p->surfaceID))
                 result = nvSurfWriterGroupEscape(p->surfaceID, op, cookie, pending);
+            if (op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH || op == NVRM_SS_PLANE_GPU_GROUP_ABORT)
+                IOLockWakeup(transition, &gSurfWriterPublicationEvent, false);
         }
         IOLockUnlock(transition);
         return result;
