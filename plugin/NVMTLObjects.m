@@ -34,24 +34,9 @@ static int nvmtl_frame_trace_mode(void) {
     });
     return mode;
 }
-static int nvmtl_frame_trace_kernel_enabled(void) {
-    if (nvmtl_frame_trace_mode() != 2) return 0;
-    static _Atomic uint64_t nextPoll;
-    static _Atomic int enabled;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
-    uint64_t next = atomic_load_explicit(&nextPoll, memory_order_relaxed);
-    if (now >= next && atomic_compare_exchange_strong_explicit(&nextPoll, &next, now + 200000000ull,
-                                                               memory_order_relaxed, memory_order_relaxed)) {
-        int value = 0; size_t size = sizeof value;
-        const int active = sysctlbyname("debug.nvaccel_nmframe_trace", &value, &size, NULL, 0) == 0 &&
-                           size == sizeof value && value != 0;
-        atomic_store_explicit(&enabled, active, memory_order_release);
-    }
-    return atomic_load_explicit(&enabled, memory_order_acquire);
-}
 static int nvmtl_frame_trace_on(void) {
     const int mode = nvmtl_frame_trace_mode();
-    return mode == 1 || (mode == 2 && nvmtl_frame_trace_kernel_enabled());
+    return mode == 1 || (mode == 2 && nvmtl_shared_kernel_trace_enabled());
 }
 static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index);
 BOOL nvmtl_frame_trace_enabled(void) { return nvmtl_frame_trace_on(); }
@@ -2110,37 +2095,19 @@ static _Atomic uint64_t g_p010_mapping_peak_entries;
 static _Atomic uint64_t g_p010_mapping_stats_uploads;
 static _Atomic int g_p010_mapping_pool_ring = -1;
 static _Atomic int g_p010_mapping_stats_mode = -1;
-static _Atomic uint64_t g_p010_mapping_stats_next_poll;
-static _Atomic int g_p010_mapping_stats_kernel_enabled;
 static void nvmtl_p010_mapping_record_max(_Atomic uint64_t *target, uint64_t value);
 static BOOL nvmtl_p010_mapping_stats_on(void) {
     int mode = atomic_load_explicit(&g_p010_mapping_stats_mode, memory_order_acquire);
     if (mode < 0) {
         const char *setting = getenv("NVMTL_P010_MAPPING_STATS");
-        const int requested = setting && setting[0] == '1' ? 1 :
-            setting && !strcmp(setting, "kernel") ? 2 : 0;
+        const int requested = nvmtl_trace_gate_parse(setting);
         int unset = -1;
         atomic_compare_exchange_strong_explicit(&g_p010_mapping_stats_mode, &unset, requested,
                                                   memory_order_acq_rel, memory_order_relaxed);
         mode = atomic_load_explicit(&g_p010_mapping_stats_mode, memory_order_acquire);
     }
-    if (mode == 1) return YES;
-    if (mode != 2) return NO;
-
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
-    uint64_t next = atomic_load_explicit(&g_p010_mapping_stats_next_poll, memory_order_relaxed);
-    if (now >= next && atomic_compare_exchange_strong_explicit(&g_p010_mapping_stats_next_poll, &next,
-            now + 250000000ull, memory_order_relaxed, memory_order_relaxed)) {
-        int value = 0;
-        size_t size = sizeof value;
-        const int enabled = sysctlbyname("debug.nvaccel_nmframe_trace", &value, &size, NULL, 0) == 0 &&
-            size == sizeof value && value != 0;
-        atomic_store_explicit(&g_p010_mapping_stats_kernel_enabled, enabled, memory_order_release);
-        if (enabled)
-            nvmtl_p010_mapping_record_max(&g_p010_mapping_peak_bytes,
-                atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed));
-    }
-    return atomic_load_explicit(&g_p010_mapping_stats_kernel_enabled, memory_order_acquire) != 0;
+    return mode == NVMTL_TRACE_GATE_ALWAYS ||
+           (mode == NVMTL_TRACE_GATE_KERNEL && nvmtl_shared_kernel_trace_enabled());
 }
 static void nvmtl_p010_mapping_record_max(_Atomic uint64_t *target, uint64_t value) {
     uint64_t previous = atomic_load_explicit(target, memory_order_relaxed);

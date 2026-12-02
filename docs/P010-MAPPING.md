@@ -32,9 +32,9 @@ NVMTL_P010_MAPPING_STATS=kernel
 ```
 
 `NVMTL_P010_MAPPING_STATS=kernel` samples the read-only
-`debug.nvaccel_nmframe_trace` sysctl at most every 250 ms. Mapping counters and
+`debug.nvaccel_nmframe_trace` sysctl through the same 200 ms cache as the Metal frame and fence probes. Mapping counters and
 import timers update only while that gate is on, and the plugin emits a summary
-on the first and each sixteenth pooled upload in a capture window. Turn off the
+on the first and each sixteenth observed pooled upload in that process. Counts accumulate across enabled windows. Turn off the
 kernel trace to stop collection while leaving playback in the same process.
 Use `NVMTL_P010_MAPPING_STATS=1` only for a deliberately continuous diagnostic.
 With statistics unset or disabled, timing calls and counter updates are skipped.
