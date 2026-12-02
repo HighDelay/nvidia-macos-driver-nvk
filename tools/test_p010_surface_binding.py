@@ -44,6 +44,10 @@ OBJECTS = (ROOT / "plugin/NVMTLObjects.m").read_text()
 DEVICE = (ROOT / "plugin/NVMTLDevice.m").read_text()
 TRACE_HEADER = (ROOT / "plugin/nvmtl_p010_fence_trace.h").read_text()
 
+stats_start = OBJECTS.index("static _Atomic uint64_t g_p010_host_import_bytes")
+stats_end = OBJECTS.index("static int nvmtl_p010_host_budget_reserve", stats_start)
+P010_MAPPING_STATS = OBJECTS[stats_start:stats_end].replace("sysctlbyname(", "p010_test_sysctlbyname(")
+
 binding = extract_function(OBJECTS, "static void nvmtl_surface_in_for_cb(")
 P010_HELPERS = [
     extract_function(OBJECTS, "BOOL nvmtl_p010_windowserver_texture("),
@@ -81,6 +85,7 @@ fixture = r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include <sys/sysctl.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -109,6 +114,11 @@ enum { MTLPixelFormatR8Unorm = 10, MTLPixelFormatRG8Unorm = 30, MTLPixelFormatR1
 enum { MTLTextureType2D = 2 };
 enum { NVMTL_SURFACE_UPLOAD_QUEUED = 0, NVMTL_SURFACE_UPLOAD_FALLBACK = 1, NVMTL_SURFACE_UPLOAD_FAILED = -1 };
 #define NVMTL_P010_HOST_IMPORT_CAP (128ull << 20)
+#define NVMTL_P010_MAPPING_CACHE_COUNT 8u
+#define NVMTL_P010_MAPPING_IDLE_NS (500ull * 1000 * 1000)
+#define NVMTL_P010_POOL_RING_IMPORT_CAP (384ull << 20)
+#define NVMTL_P010_POOL_RING_CACHE_COUNT 16u
+#define NVMTL_P010_POOL_RING_IDLE_NS (1000ull * 1000 * 1000)
 typedef enum { NVMTL_P010_UPLOAD_FATAL = -1, NVMTL_P010_UPLOAD_FALLBACK = 0, NVMTL_P010_UPLOAD_HANDLED = 1 } nvmtl_p010_upload_result;
 typedef NSUInteger MTLPixelFormat;
 
@@ -685,8 +695,83 @@ int main(int argc, char **argv) { @autoreleasepool {
 } }
 '''
 
-source = TRACE_HEADER + "\n" + fixture + "\n" + surfin_import + "\n" + frame_lease + "\n" + frame_lease_release + "\n" + \
-    "\n".join(P010_HELPERS) + "\n" + pair_registration + "\n" + binding + "\n" + checks
+P010_SYSCTL_STUB = r'''
+static int p010_test_gate_value;
+static unsigned p010_test_gate_calls;
+static int p010_test_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                  void *newp, size_t newlen) {
+    assert(strcmp(name, "debug.nvaccel_nmframe_trace") == 0);
+    assert(oldp && oldlenp && *oldlenp == sizeof(int));
+    assert(newp == NULL && newlen == 0);
+    p010_test_gate_calls++;
+    *(int *)oldp = p010_test_gate_value;
+    *oldlenp = sizeof(int);
+    return 0;
+}
+'''
+P010_STATS_GATE_TEST = r'''
+static void reset_mapping_profile(void) {
+    atomic_store(&g_p010_mapping_pool_ring, -1);
+}
+static void test_mapping_profile(void) {
+    unsetenv("NVMTL_P010_MAPPING_PROFILE");
+    reset_mapping_profile();
+    assert(!nvmtl_p010_mapping_pool_ring_on());
+    assert(nvmtl_p010_mapping_import_cap() == NVMTL_P010_HOST_IMPORT_CAP);
+    assert(nvmtl_p010_mapping_cache_limit() == NVMTL_P010_MAPPING_CACHE_COUNT);
+    assert(nvmtl_p010_mapping_idle_ns() == NVMTL_P010_MAPPING_IDLE_NS);
+
+    setenv("NVMTL_P010_MAPPING_PROFILE", "pool-ring", 1);
+    reset_mapping_profile();
+    assert(nvmtl_p010_mapping_pool_ring_on());
+    assert(nvmtl_p010_mapping_import_cap() == NVMTL_P010_POOL_RING_IMPORT_CAP);
+    assert(nvmtl_p010_mapping_cache_limit() == NVMTL_P010_POOL_RING_CACHE_COUNT);
+    assert(nvmtl_p010_mapping_idle_ns() == NVMTL_P010_POOL_RING_IDLE_NS);
+
+    setenv("NVMTL_P010_MAPPING_PROFILE", "unknown", 1);
+    reset_mapping_profile();
+    assert(!nvmtl_p010_mapping_pool_ring_on());
+    unsetenv("NVMTL_P010_MAPPING_PROFILE");
+    reset_mapping_profile();
+}
+static void reset_mapping_stats_gate(void) {
+    atomic_store(&g_p010_mapping_stats_mode, -1);
+    atomic_store(&g_p010_mapping_stats_next_poll, 0);
+    atomic_store(&g_p010_mapping_stats_kernel_enabled, 0);
+}
+static void test_mapping_stats_gate(void) {
+    unsetenv("NVMTL_P010_MAPPING_STATS");
+    reset_mapping_stats_gate();
+    p010_test_gate_calls = 0;
+    assert(!nvmtl_p010_mapping_stats_on() && p010_test_gate_calls == 0);
+
+    setenv("NVMTL_P010_MAPPING_STATS", "kernel", 1);
+    reset_mapping_stats_gate();
+    p010_test_gate_value = 0;
+    assert(!nvmtl_p010_mapping_stats_on() && p010_test_gate_calls == 1);
+    p010_test_gate_value = 1;
+    atomic_store(&g_p010_mapping_stats_next_poll, 0);
+    assert(nvmtl_p010_mapping_stats_on() && p010_test_gate_calls == 2);
+    p010_test_gate_value = 0;
+    atomic_store(&g_p010_mapping_stats_next_poll, 0);
+    assert(!nvmtl_p010_mapping_stats_on() && p010_test_gate_calls == 3);
+
+    setenv("NVMTL_P010_MAPPING_STATS", "1", 1);
+    reset_mapping_stats_gate();
+    assert(nvmtl_p010_mapping_stats_on() && p010_test_gate_calls == 3);
+    unsetenv("NVMTL_P010_MAPPING_STATS");
+    reset_mapping_stats_gate();
+}
+'''
+
+checks = checks.replace(
+    'int main(int argc, char **argv) { @autoreleasepool {',
+    'int main(int argc, char **argv) { @autoreleasepool {\n    test_mapping_profile();\n    test_mapping_stats_gate();',
+    1,
+)
+source = TRACE_HEADER + "\n" + fixture + "\n" + P010_SYSCTL_STUB + "\n" + P010_MAPPING_STATS + "\n" + \
+    P010_STATS_GATE_TEST + "\n" + surfin_import + "\n" + frame_lease + "\n" + \
+    frame_lease_release + "\n" + "\n".join(P010_HELPERS) + "\n" + pair_registration + "\n" + binding + "\n" + checks
 source = source.replace("#define NVMTL_P010_HOST_IMPORT_CAP (128ull << 20)", P010_HOST_IMPORT_CAP, 1)
 with tempfile.TemporaryDirectory() as temporary:
     test_source = Path(temporary) / "test.m"

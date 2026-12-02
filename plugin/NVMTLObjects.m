@@ -2083,20 +2083,107 @@ unsigned long long nvmtl_tex_objs_live(void) {
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 // Pooled NVEncVT output can be imported directly only while its surface carries
-// the verified frame marker and use-count lease. Cache raw mappings briefly so
-// WindowServer's short-lived texture wrappers can reuse them across frames.
+// the verified frame marker and use-count lease. The default policy keeps the
+// established memory bound. Set NVMTL_P010_MAPPING_PROFILE=pool-ring on the
+// target process to retain a full 4K output ring during a controlled test.
 #define NVMTL_P010_HOST_IMPORT_CAP (128ull << 20)
 #define NVMTL_P010_MAPPING_CACHE_COUNT 8u
 #define NVMTL_P010_MAPPING_IDLE_NS (500ull * 1000 * 1000)
+#define NVMTL_P010_POOL_RING_IMPORT_CAP (384ull << 20)
+#define NVMTL_P010_POOL_RING_CACHE_COUNT 16u
+#define NVMTL_P010_POOL_RING_IDLE_NS (1000ull * 1000 * 1000)
 static _Atomic uint64_t g_p010_host_import_bytes;
 static NSMutableArray *g_p010_mapping_cache;
 static _Atomic int g_p010_mapping_sweep_queued;
+static _Atomic uint64_t g_p010_mapping_hits;
+static _Atomic uint64_t g_p010_mapping_misses;
+static _Atomic uint64_t g_p010_mapping_imports;
+static _Atomic uint64_t g_p010_mapping_import_failures;
+static _Atomic uint64_t g_p010_mapping_import_ns;
+static _Atomic uint64_t g_p010_mapping_import_max_ns;
+static _Atomic uint64_t g_p010_mapping_idle_evictions;
+static _Atomic uint64_t g_p010_mapping_budget_evictions;
+static _Atomic uint64_t g_p010_mapping_count_evictions;
+static _Atomic uint64_t g_p010_mapping_budget_rejections;
+static _Atomic uint64_t g_p010_mapping_peak_bytes;
+static _Atomic uint64_t g_p010_mapping_peak_entries;
+static _Atomic uint64_t g_p010_mapping_stats_uploads;
+static _Atomic int g_p010_mapping_pool_ring = -1;
+static _Atomic int g_p010_mapping_stats_mode = -1;
+static _Atomic uint64_t g_p010_mapping_stats_next_poll;
+static _Atomic int g_p010_mapping_stats_kernel_enabled;
+static void nvmtl_p010_mapping_record_max(_Atomic uint64_t *target, uint64_t value);
+static BOOL nvmtl_p010_mapping_stats_on(void) {
+    int mode = atomic_load_explicit(&g_p010_mapping_stats_mode, memory_order_acquire);
+    if (mode < 0) {
+        const char *setting = getenv("NVMTL_P010_MAPPING_STATS");
+        const int requested = setting && setting[0] == '1' ? 1 :
+            setting && !strcmp(setting, "kernel") ? 2 : 0;
+        int unset = -1;
+        atomic_compare_exchange_strong_explicit(&g_p010_mapping_stats_mode, &unset, requested,
+                                                  memory_order_acq_rel, memory_order_relaxed);
+        mode = atomic_load_explicit(&g_p010_mapping_stats_mode, memory_order_acquire);
+    }
+    if (mode == 1) return YES;
+    if (mode != 2) return NO;
+
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
+    uint64_t next = atomic_load_explicit(&g_p010_mapping_stats_next_poll, memory_order_relaxed);
+    if (now >= next && atomic_compare_exchange_strong_explicit(&g_p010_mapping_stats_next_poll, &next,
+            now + 250000000ull, memory_order_relaxed, memory_order_relaxed)) {
+        int value = 0;
+        size_t size = sizeof value;
+        const int enabled = sysctlbyname("debug.nvaccel_nmframe_trace", &value, &size, NULL, 0) == 0 &&
+            size == sizeof value && value != 0;
+        atomic_store_explicit(&g_p010_mapping_stats_kernel_enabled, enabled, memory_order_release);
+        if (enabled)
+            nvmtl_p010_mapping_record_max(&g_p010_mapping_peak_bytes,
+                atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed));
+    }
+    return atomic_load_explicit(&g_p010_mapping_stats_kernel_enabled, memory_order_acquire) != 0;
+}
+static void nvmtl_p010_mapping_record_max(_Atomic uint64_t *target, uint64_t value) {
+    uint64_t previous = atomic_load_explicit(target, memory_order_relaxed);
+    while (value > previous &&
+           !atomic_compare_exchange_weak_explicit(target, &previous, value,
+                                                   memory_order_relaxed, memory_order_relaxed)) { }
+}
+static BOOL nvmtl_p010_mapping_pool_ring_on(void) {
+    int enabled = atomic_load_explicit(&g_p010_mapping_pool_ring, memory_order_acquire);
+    if (enabled < 0) {
+        const char *setting = getenv("NVMTL_P010_MAPPING_PROFILE");
+        const int requested = setting && !strcmp(setting, "pool-ring");
+        int unset = -1;
+        atomic_compare_exchange_strong_explicit(&g_p010_mapping_pool_ring, &unset, requested,
+                                                  memory_order_acq_rel, memory_order_relaxed);
+        enabled = atomic_load_explicit(&g_p010_mapping_pool_ring, memory_order_acquire);
+    }
+    return enabled != 0;
+}
+static uint64_t nvmtl_p010_mapping_import_cap(void) {
+    return nvmtl_p010_mapping_pool_ring_on() ? NVMTL_P010_POOL_RING_IMPORT_CAP : NVMTL_P010_HOST_IMPORT_CAP;
+}
+static NSUInteger nvmtl_p010_mapping_cache_limit(void) {
+    return nvmtl_p010_mapping_pool_ring_on() ? NVMTL_P010_POOL_RING_CACHE_COUNT : NVMTL_P010_MAPPING_CACHE_COUNT;
+}
+static uint64_t nvmtl_p010_mapping_idle_ns(void) {
+    return nvmtl_p010_mapping_pool_ring_on() ? NVMTL_P010_POOL_RING_IDLE_NS : NVMTL_P010_MAPPING_IDLE_NS;
+}
 static int nvmtl_p010_host_budget_reserve(size_t bytes) {
+    const uint64_t limit = nvmtl_p010_mapping_import_cap();
     uint64_t used = atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed);
     for (;;) {
-        if (bytes > NVMTL_P010_HOST_IMPORT_CAP || used > NVMTL_P010_HOST_IMPORT_CAP - bytes) return 0;
+        if (bytes > limit || used > limit - bytes) {
+            if (nvmtl_p010_mapping_stats_on())
+                atomic_fetch_add_explicit(&g_p010_mapping_budget_rejections, 1, memory_order_relaxed);
+            return 0;
+        }
         if (atomic_compare_exchange_weak_explicit(&g_p010_host_import_bytes, &used, used + bytes,
-                                                  memory_order_acq_rel, memory_order_relaxed)) return 1;
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+            if (nvmtl_p010_mapping_stats_on())
+                nvmtl_p010_mapping_record_max(&g_p010_mapping_peak_bytes, used + bytes);
+            return 1;
+        }
     }
 }
 static void nvmtl_p010_host_budget_release(size_t bytes) {
@@ -2116,7 +2203,17 @@ static void nvmtl_p010_host_budget_release(size_t bytes) {
     if (!self) { nvmtl_p010_host_budget_release(size); return nil; }
     _budgeted = YES; _surface = (IOSurfaceRef)CFRetain(surface); _surfaceID = (uint32_t)IOSurfaceGetID(surface);
     _base = (uintptr_t)base; _size = size;
-    if (nvmtl_vk_buffer_import_host(base, size, &_buffer)) return nil;
+    const BOOL collectStats = nvmtl_p010_mapping_stats_on();
+    const uint64_t importStart = collectStats ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+    const int importStatus = nvmtl_vk_buffer_import_host(base, size, &_buffer);
+    if (collectStats) {
+        const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - importStart;
+        atomic_fetch_add_explicit(&g_p010_mapping_imports, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_p010_mapping_import_ns, elapsed, memory_order_relaxed);
+        nvmtl_p010_mapping_record_max(&g_p010_mapping_import_max_ns, elapsed);
+        if (importStatus) atomic_fetch_add_explicit(&g_p010_mapping_import_failures, 1, memory_order_relaxed);
+    }
+    if (importStatus) return nil;
     return self;
 }
 - (BOOL)matchesSurface:(IOSurfaceRef)surface base:(void *)base size:(size_t)size {
@@ -2168,25 +2265,45 @@ static void nvmtl_p010_source_lease_release(void *context) {
 }
 static void nvmtl_p010_mapping_prune_locked(uint64_t now) {
     if (!g_p010_mapping_cache) return;
+    const uint64_t idleLimit = nvmtl_p010_mapping_idle_ns();
+    uint64_t removed = 0;
     for (NSUInteger i = 0; i < g_p010_mapping_cache.count; ) {
         NVMTLP010HostMapping *m = g_p010_mapping_cache[i];
-        if (now >= m->_lastUse && now - m->_lastUse >= NVMTL_P010_MAPPING_IDLE_NS)
+        if (now >= m->_lastUse && now - m->_lastUse >= idleLimit) {
+            if (nvmtl_p010_mapping_stats_on())
+                atomic_fetch_add_explicit(&g_p010_mapping_idle_evictions, 1, memory_order_relaxed);
             [g_p010_mapping_cache removeObjectAtIndex:i];
-        else i++;
+            removed++;
+        } else i++;
     }
+    if (removed && nvmtl_p010_mapping_stats_on())
+        nvlog("P010 mapping cache idle expiry: evicted=%llu entries=%lu live_bytes=%llu",
+              (unsigned long long)removed, (unsigned long)g_p010_mapping_cache.count,
+              (unsigned long long)atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed));
 }
 static BOOL nvmtl_p010_mapping_make_room_locked(size_t bytes, uint64_t now) {
+    const uint64_t importLimit = nvmtl_p010_mapping_import_cap();
     nvmtl_p010_mapping_prune_locked(now);
-    if (bytes > NVMTL_P010_HOST_IMPORT_CAP) return NO;
+    if (bytes > importLimit) {
+        if (nvmtl_p010_mapping_stats_on())
+            atomic_fetch_add_explicit(&g_p010_mapping_budget_rejections, 1, memory_order_relaxed);
+        return NO;
+    }
     while (atomic_load_explicit(&g_p010_host_import_bytes, memory_order_acquire) >
-           NVMTL_P010_HOST_IMPORT_CAP - bytes) {
-        if (!g_p010_mapping_cache.count) return NO;
+           importLimit - bytes) {
+        if (!g_p010_mapping_cache.count) {
+            if (nvmtl_p010_mapping_stats_on())
+                atomic_fetch_add_explicit(&g_p010_mapping_budget_rejections, 1, memory_order_relaxed);
+            return NO;
+        }
         NSUInteger oldest = 0;
         for (NSUInteger i = 1; i < g_p010_mapping_cache.count; ++i)
             if (((NVMTLP010HostMapping *)g_p010_mapping_cache[i])->_lastUse <
                 ((NVMTLP010HostMapping *)g_p010_mapping_cache[oldest])->_lastUse) oldest = i;
         // Root wrappers keep only weak pointers. Dropping this LRU cache entry
         // destroys its import unless an upload-fence lease still owns it.
+        if (nvmtl_p010_mapping_stats_on())
+            atomic_fetch_add_explicit(&g_p010_mapping_budget_evictions, 1, memory_order_relaxed);
         [g_p010_mapping_cache removeObjectAtIndex:oldest];
     }
     return YES;
@@ -2195,7 +2312,7 @@ static void nvmtl_p010_mapping_schedule_sweep(void) {
     int expected = 0;
     if (!atomic_compare_exchange_strong_explicit(&g_p010_mapping_sweep_queued, &expected, 1,
                                                   memory_order_acq_rel, memory_order_relaxed)) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_P010_MAPPING_IDLE_NS),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)nvmtl_p010_mapping_idle_ns()),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         BOOL more = NO;
         @synchronized ([NVMTLP010HostMapping class]) {
@@ -2226,6 +2343,11 @@ static NVMTLP010HostMapping *nvmtl_p010_mapping_get(NVMTLTexture *root, NVMTLTex
             }
         }
         if (owned) {
+            const BOOL collectStats = nvmtl_p010_mapping_stats_on();
+            if (collectStats) {
+                atomic_fetch_add_explicit(&g_p010_mapping_hits, 1, memory_order_relaxed);
+                nvmtl_p010_mapping_record_max(&g_p010_mapping_peak_entries, g_p010_mapping_cache.count);
+            }
             owned->_lastUse = now;
             root->_p010HostMapping = owned;
             if (companion) companion->_p010HostMapping = owned;
@@ -2235,18 +2357,27 @@ static NVMTLP010HostMapping *nvmtl_p010_mapping_get(NVMTLTexture *root, NVMTLTex
         if (!g_p010_mapping_cache) g_p010_mapping_cache = [NSMutableArray new];
         for (NVMTLP010HostMapping *m in g_p010_mapping_cache) {
             if ([m matchesSurface:surface base:base size:size]) {
+                const BOOL collectStats = nvmtl_p010_mapping_stats_on();
+                if (collectStats) {
+                    atomic_fetch_add_explicit(&g_p010_mapping_hits, 1, memory_order_relaxed);
+                    nvmtl_p010_mapping_record_max(&g_p010_mapping_peak_entries, g_p010_mapping_cache.count);
+                }
                 m->_lastUse = now; root->_p010HostMapping = m;
                 if (companion) companion->_p010HostMapping = m;
                 if (warm) *warm = YES;
                 return m;
             }
         }
+        if (nvmtl_p010_mapping_stats_on())
+            atomic_fetch_add_explicit(&g_p010_mapping_misses, 1, memory_order_relaxed);
         if (!nvmtl_p010_mapping_make_room_locked(size, now)) return nil;
-        while (g_p010_mapping_cache.count >= NVMTL_P010_MAPPING_CACHE_COUNT) {
+        while (g_p010_mapping_cache.count >= nvmtl_p010_mapping_cache_limit()) {
             NSUInteger oldest = 0;
             for (NSUInteger i = 1; i < g_p010_mapping_cache.count; ++i)
                 if (((NVMTLP010HostMapping *)g_p010_mapping_cache[i])->_lastUse <
                     ((NVMTLP010HostMapping *)g_p010_mapping_cache[oldest])->_lastUse) oldest = i;
+            if (nvmtl_p010_mapping_stats_on())
+                atomic_fetch_add_explicit(&g_p010_mapping_count_evictions, 1, memory_order_relaxed);
             [g_p010_mapping_cache removeObjectAtIndex:oldest];
         }
         NVMTLP010HostMapping *created = [[NVMTLP010HostMapping alloc] initWithSurface:surface base:base size:size];
@@ -2255,6 +2386,8 @@ static NVMTLP010HostMapping *nvmtl_p010_mapping_get(NVMTLTexture *root, NVMTLTex
         [g_p010_mapping_cache addObject:created];
         root->_p010HostMapping = created;
         if (companion) companion->_p010HostMapping = created;
+        if (nvmtl_p010_mapping_stats_on())
+            nvmtl_p010_mapping_record_max(&g_p010_mapping_peak_entries, g_p010_mapping_cache.count);
         nvmtl_p010_mapping_schedule_sweep();
         if (warm) *warm = NO;
         return created;
@@ -3042,6 +3175,32 @@ static void nvmtl_p010_note_queued(BOOL pair, BOOL pool, BOOL warm, NVMTLTexture
         (t->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV);
     nvmtl_frame_p010_upload(t, seed, plane, pool ? (warm ? "pool_warm" : "pool_cold") : "snapshot",
                             nvmtl_vram_gen(t->_surf, 0), nvmtl_vram_gen(t->_surf, 1));
+    const uint64_t statsUploads = pool && nvmtl_p010_mapping_stats_on() ?
+        atomic_fetch_add_explicit(&g_p010_mapping_stats_uploads, 1, memory_order_relaxed) + 1 : 0;
+    if (statsUploads && (statsUploads == 1 || !(statsUploads & 15u))) {
+        const uint64_t imports = atomic_load_explicit(&g_p010_mapping_imports, memory_order_relaxed);
+        const uint64_t importNs = atomic_load_explicit(&g_p010_mapping_import_ns, memory_order_relaxed);
+        const BOOL poolRing = nvmtl_p010_mapping_pool_ring_on();
+        nvlog("P010 mapping stats: profile=%s stats_uploads=%llu pool_uploads=%llu cap_mib=%llu cache_limit=%llu idle_ms=%llu hits=%llu misses=%llu imports=%llu import_failures=%llu import_avg_us=%llu import_max_us=%llu evict_idle=%llu evict_budget=%llu evict_count=%llu budget_reject=%llu live_bytes=%llu peak_bytes=%llu peak_entries=%llu",
+              poolRing ? "pool-ring" : "default",
+              (unsigned long long)statsUploads, (unsigned long long)n,
+              (unsigned long long)(nvmtl_p010_mapping_import_cap() >> 20),
+              (unsigned long long)nvmtl_p010_mapping_cache_limit(),
+              (unsigned long long)(nvmtl_p010_mapping_idle_ns() / 1000000ull),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_hits, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_misses, memory_order_relaxed),
+              (unsigned long long)imports,
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_import_failures, memory_order_relaxed),
+              (unsigned long long)(imports ? importNs / imports / 1000u : 0),
+              (unsigned long long)(atomic_load_explicit(&g_p010_mapping_import_max_ns, memory_order_relaxed) / 1000u),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_idle_evictions, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_budget_evictions, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_count_evictions, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_budget_rejections, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_p010_host_import_bytes, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_peak_bytes, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_p010_mapping_peak_entries, memory_order_relaxed));
+    }
 }
 static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb, NVMTLTexture *t,
                                                           NVMTLTexture *companion, uint32_t seed) {
@@ -3089,7 +3248,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
     const size_t allocationBytes = IOSurfaceGetAllocSize(t->_surf);
     const size_t importAlign = nvmtl_vk_host_import_align();
     if (nvmtl_p010_pool_marker_matches(t->_surf, seed) && allocation &&
-        allocationBytes <= NVMTL_P010_HOST_IMPORT_CAP && importAlign && !(importAlign & (importAlign - 1)) &&
+        allocationBytes <= nvmtl_p010_mapping_import_cap() && importAlign && !(importAlign & (importAlign - 1)) &&
         !(allocation & (importAlign - 1))) {
         // IOSurface allocation sizes can end in a partial import page. Import
         // only the aligned prefix; every requested source span must fit in it.
