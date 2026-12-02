@@ -6,7 +6,8 @@ import sys
 import tempfile
 import unittest
 
-from metal_frame_deadline import analyze_capture, read_witnesses, _writer_gpu_completion
+from metal_frame_deadline import (analyze_capture, read_records, read_witnesses,
+                                  _p010_fence_summary, _writer_gpu_completion)
 
 
 class DeadlineReportTests(unittest.TestCase):
@@ -66,7 +67,8 @@ class DeadlineReportTests(unittest.TestCase):
                 record(base + 0.004 + latch_delay, "latch", head=0, head_space="kms", flip=flip,
                        sid=sid, writer=writer, pipe=0)
             record(1.005, "p010_upload", pid=205, proc="WindowServer", sid=70, seed=12, route="pool_cold")
-            record(1.006, "p010_fence", pid=205, proc="WindowServer", sid=70, seed=12, wait_ns=5000)
+            record(1.006, "p010_fence", pid=205, proc="WindowServer", sid=70, seed=12,
+                   wait_ns=5000, calls=1, result="success")
             # A duplicate log-stream copy has the same event identity and must not inflate counts.
             lines.append(lines[0].replace("14:12:00.000000", "14:12:00.000100"))
             (raw / "frames.log").write_text("".join(lines))
@@ -79,9 +81,29 @@ class DeadlineReportTests(unittest.TestCase):
             self.assertEqual(head["writer_gpu_done_status_counts"], {"matched": 2})
             self.assertEqual(head["phase_pts_aggregate"]["verified_source_pts_flips"], 2)
             self.assertEqual(report["p010_fence_event_count"], 1)
+            self.assertEqual(report["p010_fence_result_counts"], {"success": 1})
             self.assertEqual(report["p010_fence_wait_timed_event_count"], 1)
             self.assertEqual(report["p010_fence_wait_ms"]["median_ms"], 0.005)
             self.assertIn("no per-flip attribution", head["phase_pts_aggregate"]["scope"])
+
+    def test_deferred_p010_fence_is_not_counted_as_a_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            frames = Path(directory) / "frames.log"
+            frames.write_text(
+                "2026-12-02 18:00:00.001000 NMFRAME event=p010_fence t=1000000 "
+                "pid=205 sid=70 seed=12 plane=pair wait_ns=0 calls=0 result=deferred "
+                "route=pool_async vk_result=0 rc=0\n"
+                "2026-12-02 18:00:00.003000 NMFRAME event=p010_fence t=3000000 "
+                "pid=205 sid=70 seed=12 plane=pair wait_ns=2089679 calls=1 result=success "
+                "route=pool_async vk_result=0 rc=0\n")
+
+            events = read_records(frames)["p010_fence"]
+            self.assertEqual([event["result"] for event in events], ["deferred", "success"])
+            summary = _p010_fence_summary(events)
+            self.assertEqual(summary["p010_fence_event_count"], 2)
+            self.assertEqual(summary["p010_fence_result_counts"], {"deferred": 1, "success": 1})
+            self.assertEqual(summary["p010_fence_wait_timed_event_count"], 1)
+            self.assertEqual(summary["p010_fence_wait_ms"]["median_ms"], 2.089679)
 
     def test_writer_zero_and_unpaired_flip_are_reported(self):
         with tempfile.TemporaryDirectory() as directory:

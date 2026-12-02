@@ -15,8 +15,8 @@ EVENTS = {"copy_begin", "copy_check", "swap", "latch", "writer_handoff",
           "gpu_done", "p010_upload", "p010_fence", "physical_vblank"}
 WALL_TIME = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)")
 FIELDS = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)")
-INTEGER_FIELDS = {"t", "head", "flip", "sid", "writer", "pipe", "valid", "ok", "result",
-                  "session", "cb", "part", "seed", "count", "epoch", "gpu", "wait_ns", "submit_seq",
+INTEGER_FIELDS = {"t", "head", "flip", "sid", "writer", "pipe", "valid", "ok",
+                  "session", "cb", "part", "seed", "count", "epoch", "gpu", "wait_ns", "calls", "submit_seq",
                   "pub", "closed", "successor", "queue", "vkq"}
 SOURCE_FIELDS = ("pid", "session", "frame", "pts", "scale", "epoch")
 ENDPOINT_FIELDS = ("head", "flip", "sid", "writer", "pipe")
@@ -43,6 +43,8 @@ def read_records(path):
                 for name in INTEGER_FIELDS.intersection(fields):
                     if name != "t":
                         fields[name] = int(fields[name], 0)
+                if "result" in fields and kind != "p010_fence":
+                    fields["result"] = int(fields["result"], 0)
             except (KeyError, ValueError) as error:
                 raise ValueError(f"invalid {kind} record on line {line_number}: {error}") from error
             fields["wall"] = wall_match.group(1)
@@ -66,6 +68,20 @@ def _quantiles(values, ns_per_tick=1.0):
     return {"count": len(ordered), "median_ms": percentile(0.5),
             "p95_ms": percentile(0.95),
             "max_ms": ordered[-1] * ns_per_tick / 1_000_000}
+
+
+def _p010_fence_summary(events):
+    """Report actual successful fence calls separately from deferred work."""
+    result_counts = Counter(str(event.get("result", "missing")) for event in events)
+    waits = [event["wait_ns"] for event in events
+             if event.get("result") == "success" and event.get("calls", 0) > 0 and
+             "wait_ns" in event]
+    return {
+        "p010_fence_event_count": len(events),
+        "p010_fence_result_counts": dict(sorted(result_counts.items())),
+        "p010_fence_wait_timed_event_count": len(waits),
+        "p010_fence_wait_ms": _quantiles(waits) if waits else None,
+    }
 
 
 def _load_handoff_indexes(events):
@@ -570,8 +586,6 @@ def analyze_capture(input_path, refresh_rates, timebase_override=None,
             if "gpu" not in event and event.get("head") in unique_gpu_by_head:
                 event["gpu"] = unique_gpu_by_head[event["head"]]
     _assign_vblank_epochs(events)
-    p010_wait_values = [event["wait_ns"] for event in events["p010_fence"]
-                        if "wait_ns" in event]
 
     swap_phase_index = {}
     for phase in phases:
@@ -589,13 +603,10 @@ def analyze_capture(input_path, refresh_rates, timebase_override=None,
         "latch_semantics": "latch.t is an observed KMS latch record. It does not carry the requested target-vblank timestamp.",
         "refresh_estimate_semantics": "A supplied panel rate compares swap.t with observed latch.t and estimates over-period intervals. It is not a recorded target-vblank deadline.",
         "hardware_callback_semantics": "physical_vblank source=hw records an interrupt-callback observation. Callback counts are scoped to traced framebuffer epochs and do not encode a requested target-vblank deadline.",
-        "hardware_callback_semantics": "physical_vblank source=hw records an interrupt-callback observation. Callback counts are scoped to traced framebuffer epochs and do not encode a requested target-vblank deadline.",
-        "p010_fence_event_count": len(events["p010_fence"]),
-        "p010_fence_wait_timed_event_count": len(p010_wait_values),
-        "p010_fence_wait_ms": _quantiles(p010_wait_values) if p010_wait_values else None,
         "p010_upload_event_count": len(events["p010_upload"]),
         "phases": [],
     }
+    output.update(_p010_fence_summary(events["p010_fence"]))
     for phase in phases:
         phase_name = str(phase["phase"])
         selected = _select_phase_events(events, phase)
@@ -862,12 +873,7 @@ def analyze_capture(input_path, refresh_rates, timebase_override=None,
             })
         phase_result["p010_upload_routes"] = dict(Counter(
             event.get("route", "missing") for event in selected["p010_upload"]))
-        phase_result["p010_fence_event_count"] = len(selected["p010_fence"])
-        phase_wait_values = [event["wait_ns"] for event in selected["p010_fence"]
-                             if "wait_ns" in event]
-        phase_result["p010_fence_wait_timed_event_count"] = len(phase_wait_values)
-        phase_result["p010_fence_wait_ms"] = (
-            _quantiles(phase_wait_values) if phase_wait_values else None)
+        phase_result.update(_p010_fence_summary(selected["p010_fence"]))
         output["phases"].append(phase_result)
     return output
 
