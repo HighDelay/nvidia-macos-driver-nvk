@@ -168,9 +168,13 @@ static BOOL nvmtl_ws_kernel_waits(void) {
         // explicitly enabled. Both probes share this one-second gate; unsupported/missing sysctls fail closed.
         const int trace = policy != NVMTL_WS_WAIT_TRACE_MARKS || nvmtl_ws_nmframe_trace_enabled();
         const int on = trace && nvmtl_vk_surface_gpu_mark(0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
-        if (on != atomic_exchange(&nvmtl_ws_marks_on, on))
-            nvlog("WindowServer frame completion: %s%s", on ? "the swap waits in NVAccel (no composite wait here)" : "waiting for each composite here",
-                  policy == NVMTL_WS_WAIT_TRACE_MARKS ? (trace ? " (trace-marks opt-in)" : " (trace-marks gate off)") : "");
+        if (on != atomic_exchange(&nvmtl_ws_marks_on, on)) {
+            if (policy == NVMTL_WS_WAIT_TRACE_MARKS)
+                nvlog("WindowServer waits for GPU completion; trace writer marks %s",
+                      on ? "active" : trace ? "unsupported" : "off");
+            else
+                nvlog("WindowServer frame completion: %s", on ? "the swap waits in NVAccel (no composite wait here)" : "waiting for each composite here");
+        }
         atomic_store(&nvmtl_ws_marks_checked, now);
     }
     return atomic_load(&nvmtl_ws_marks_on) == 1;

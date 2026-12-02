@@ -81,13 +81,12 @@ frame-trace gate state with the run. Keep per-frame tracing enabled for the
 lineage capture, and compare decoder drops, display-queue drops, flips/latches,
 and CPU as separate measures.
 
-With a plugin build that includes `trace-marks`, the WindowServer log reports
-whether the gate is on and the kernel accepted the mark probe. For example,
-`the swap waits in NVAccel (no composite wait here) (trace-marks opt-in)` means
-both checks passed; `waiting for each composite here (trace-marks gate off)`
-means the trace gate was absent or off. The first message does not prove a
-physical flip/latch. The `1` policy bypasses this probe, so it does not emit
-these trace-mark status messages.
+When diagnostic logging is enabled, the `trace-marks` policy reports
+`WindowServer waits for GPU completion` and the writer-mark state. The
+`active` state indicates that both the trace gate and kernel mark probe
+succeeded. The `off` state indicates an absent or disabled gate, and
+`unsupported` indicates that the kernel declined the probe. Recorded
+swap/latch events establish whether a particular frame reached a display.
 
 The source policy establishes which wait path is requested; it does not prove
 that the forced wait improves frame delivery or CPU use. Treat those as
