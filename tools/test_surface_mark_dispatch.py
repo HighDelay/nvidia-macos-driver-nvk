@@ -27,7 +27,20 @@ locked_escape = locked_escape.replace('NVRMUserClient::esc(', 'LockedClient::esc
 locked_escape = locked_escape.replace('\n{\n', '\n{\n    Gate g(fGate);\n', 1)
 mark_dispatch = method(accel, 'static IOReturn nvAccelSurfVram(')
 mark_dispatch = mark_dispatch[mark_dispatch.index('    if (p->version'):mark_dispatch.index('    // The plugin re-marks')]
-pending = accel[accel.index('static int gSurfGpuOn ='):accel.index('SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu,')]
+pending_start = accel.index('static int gSurfGpuOn =')
+pending_end = accel.index('// Writer tokens are independent', pending_start)
+pending = (accel[pending_start:pending_end] +
+           method(accel[pending_start:], 'static void nvSurfMark(') + '\n' +
+           method(accel[pending_start:], 'static bool nvSurfWaitReady('))
+writer_current_start = accel.index('// Writer tokens are independent')
+writer_current = method(accel[writer_current_start:], 'static unsigned int nvSurfWriterCurrent(')
+trace_sysctl_start = accel.index('static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS\n{')
+trace_sysctl = method(accel[trace_sysctl_start:], 'static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS')
+assert 'nvSurfTraceIdentitySafe(id)' in writer_current, 'evicted or timed-out marks must suppress writer attribution'
+for guard in ('gSurfPendOverflowUnknown', 'gSurfPendOverflow[i]', 'nvSurfWriterReset()'):
+    assert guard in trace_sysctl, f'trace enable must preserve the outstanding-mark guard: {guard}'
+assert trace_sysctl.index('gSurfPendOverflowUnknown') < trace_sysctl.index('__atomic_exchange_n(&gNmFrameTrace'), \
+    'trace enable must reject an unknown outstanding mark before opening a capture interval'
 
 fixture = r'''
 #include <atomic>
@@ -103,12 +116,41 @@ static bool OSCompareAndSwap(SInt32 old, SInt32 value, SInt32 *address) {
 static void OSAddAtomic64(SInt64 value, SInt64 *address) { __atomic_fetch_add(address, value, __ATOMIC_RELAXED); }
 static void proc_selfname(char *name, int length) { std::snprintf(name, length, "%s", caller); }
 static task_t current_task() { return reinterpret_cast<void *>(1); }
+static int gNmFrameTrace;
+static void nvSurfWriterInvalidate(unsigned) {}
+static void nvSurfWriterReset() {}
+static unsigned nvSurfWriterMark(unsigned, bool, bool) { return 0; }
 @@PENDING@@
 @@GPU_ESCAPE@@
 static bool isPending(unsigned id) {
     IOLockLock(gSurfPendLock);
     bool found=false; for (auto p:gSurfPend) if (p.id==id) found=true;
     IOLockUnlock(gSurfPendLock); return found;
+}
+static void overflowChecks() {
+    for (unsigned id=1; id<=32; ++id) nvSurfMark(id,true);
+    assert(isPending(1) && isPending(32) && nvSurfTraceIdentitySafe(2));
+    nvSurfMark(33,true);  // evicts 1 from the primary wait table, but it is not quiescent yet
+    assert(!isPending(1) && isPending(33) && !nvSurfTraceIdentitySafe(1));
+    assert(nvSurfTraceIdentitySafe(2));
+    nvSurfMark(1,false);  // the late READY proves the evicted hold drained
+    assert(nvSurfTraceIdentitySafe(1));
+    puts("PASS: evicted pending IDs remain identity-unsafe until their READY mark");
+}
+static void timeoutOverflowChecks() {
+    nvSurfMark(500,true);
+    assert(!nvSurfWaitReady(500));
+    assert(!isPending(500) && !nvSurfTraceIdentitySafe(500));
+    nvSurfMark(500,false);
+    assert(nvSurfTraceIdentitySafe(500));
+    puts("PASS: timed-out pending IDs remain identity-unsafe until their READY mark");
+}
+static void overflowPoisonChecks() {
+    for (unsigned id=1; id<=32+65; ++id) nvSurfMark(id,true);
+    assert(gSurfPendOverflowUnknown);
+    nvSurfMark(1,false);  // draining known IDs cannot clear an unknown overflow hold
+    assert(!nvSurfTraceIdentitySafe(200) && !nvSurfTraceIdentitySafe(1));
+    puts("PASS: overflow beyond the SID guard capacity stays fail-closed");
 }
 static std::atomic<unsigned> dictionaries, dictionaryDrops, symbolDrops, serviceCalls;
 static bool noMatch, noService, noSymbol;
@@ -180,6 +222,7 @@ static bool nv_xnu_chat() { return false; }
 static void nv_pm_close(uint64_t) {}
 struct Owner { unsigned fPassDone=2; nv_state_t fNv; };
 struct Mapping { struct { bool valid=true; } context; };
+struct NvrmRuntimeDemand { void release() {} };
 struct NVRMUserClient {
     Owner owner;
     Owner *fOwner=&owner;
@@ -189,6 +232,7 @@ struct NVRMUserClient {
     bool fIsCtl=true;
     int fNvfp=0, fFd=-1;
     uint64_t fPm=0;
+    NvrmRuntimeDemand fRuntimeDemand;
     Mapping *fMapList=nullptr;
     std::atomic<unsigned> terminations{0};
     struct Gate {
@@ -283,11 +327,15 @@ static void dispatchChecks() {
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status);
     assert(pmEntries==beforePm && stateAccesses==beforeStates); client.owner.fPassDone=2;
     // Production NVAccel authorization refuses other processes and disabled marks.
-    caller="OBS"; p=request(9);
+    caller="WindowServer"; p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && isPending(9));
+    caller="OBS"; p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
     caller="WindowServer"; gSurfGpuOn=0;
+    p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
-    gSurfGpuOn=1; assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
+    gSurfGpuOn=1; p=request(9);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
     // An already-running stateless mark can finish while real clientClose
     // tears down RM/mappings. New marks after close never enter the service.
     Latch entered, released; markEntered=&entered; releaseMark=&released; blockMark=true;
@@ -317,6 +365,9 @@ int main(int argc,char **argv) {
         assert(dictionaries==count && service.references==2);
         puts("PASS: concurrent accelerator discovery retains one reference and releases every losing reference");
     } else if (!std::strcmp(mode,"dispatch")) dispatchChecks();
+    else if (!std::strcmp(mode,"overflow")) overflowChecks();
+    else if (!std::strcmp(mode,"timeout-overflow")) timeoutOverflowChecks();
+    else if (!std::strcmp(mode,"overflow-poison")) overflowPoisonChecks();
     else if (!std::strcmp(mode,"cycle")) {
         for (unsigned i=0;i<8;i++) cycle<NVRMUserClient>(false);
         puts("PASS: capture readiness completes through marks while commit holds the client gate");
@@ -349,5 +400,6 @@ with tempfile.TemporaryDirectory(prefix='nv-surface-mark-') as directory:
                     '-Wno-unused-parameter', '-Wno-unused-variable', '-Wno-unused-function',
                     '-fsanitize=' + args.sanitizer, '-fno-sanitize-recover=all',
                     '-I' + str(ROOT / 'kexts/NVRM'), str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
-    for mode in ('cache', 'dispatch', 'cycle', 'locked-control', 'no-match', 'no-service', 'no-symbol'):
+    for mode in ('cache', 'dispatch', 'overflow', 'timeout-overflow', 'overflow-poison',
+                 'cycle', 'locked-control', 'no-match', 'no-service', 'no-symbol'):
         subprocess.run([str(path / 'test'), mode], check=True, timeout=20)

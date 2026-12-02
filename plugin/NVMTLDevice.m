@@ -1875,6 +1875,20 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
 }
 
 static char nvmtl_surface_cache_key;
+static void nvmtl_pair_p010_textures(NVMTLTexture *t, NSMapTable *cache) {
+    if (!t || !t->_surf || t->_plane > 1 || !nvmtl_p010_windowserver_texture(t)) return;
+    const NSUInteger plane = t->_plane == 0 ? 1 : 0;
+    const MTLPixelFormat siblingFormat = plane == 0 ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm;
+    const uint64_t key[] = {
+        IOSurfaceGetID(t->_surf), plane, IOSurfaceGetWidthOfPlane(t->_surf, (uint32_t)plane),
+        IOSurfaceGetHeightOfPlane(t->_surf, (uint32_t)plane), siblingFormat, t->_ropt, 0
+    };
+    NVMTLTexture *sibling = [cache objectForKey:[NSData dataWithBytes:key length:sizeof key]];
+    if (!nvmtl_p010_windowserver_texture(sibling) || sibling->_plane != plane || sibling->_surf != t->_surf ||
+        sibling->_ropt != t->_ropt) return;
+    t->_biplanarCompanion = sibling;
+    sibling->_biplanarCompanion = t;
+}
 static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
     if (!t->_surf || t->_fbo || t->_usage != MTLTextureUsageShaderRead ||
         IOSurfaceGetPlaneCount(t->_surf) != 2 || t->_plane > 1) return;
@@ -1955,6 +1969,8 @@ static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
         if (alias) {
             alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
             nvmtl_texture_desc_swizzle(alias, d);
+            // Cache hits must pair the retained P010 roots too; the wrapper alias itself is short-lived.
+            if (nvmtl_p010_windowserver_texture(backing)) nvmtl_pair_p010_textures(backing, cache);
             return alias;
         }
     }
@@ -1969,8 +1985,9 @@ static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
     nvmtl_texture_desc_swizzle(t, d);
     if (key && (!t->_vramOn || t->_surfaceLinear.img)) {
         [cache setObject:t forKey:key];
-        // WindowServer keeps the original ShaderRead descriptor for video planes.
-        if (!nvmtl_surface_widen_usage(NO)) nvmtl_pair_biplanar_textures(t, cache);
+        // Preserve the broader NV12 pairing while using the strict P010 predicate for Main10.
+        if (nvmtl_p010_windowserver_texture(t)) nvmtl_pair_p010_textures(t, cache);
+        else if (!nvmtl_surface_widen_usage(NO)) nvmtl_pair_biplanar_textures(t, cache);
     }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);

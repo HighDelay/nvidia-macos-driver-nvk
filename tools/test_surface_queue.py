@@ -3,9 +3,22 @@
 import pathlib, subprocess, tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
 source=(root/'plugin/NVMTLEventSync.m').read_text()
+objects=(root/'plugin/NVMTLObjects.m').read_text()
 start=source.index('@interface NVMTLPendingSurfaceWrite')
 end=source.index('@implementation NVMTLSubmissionPart',start)
 helpers=source[start:end]
+def function(text, signature):
+ start=text.index(signature);brace=text.index('{',start);depth=1;end=brace+1
+ while depth:
+  depth+=(text[end]=='{')-(text[end]=='}');end+=1
+ return text[start:end]
+trace_submit=function(objects,'void nvmtl_frame_trace_submit(')
+ahead=source[source.index('- (BOOL)nvmtlSubmitAhead'):source.index('- (BOOL)nvmtlAdvancePart')]
+idx=ahead.index('const NSUInteger submitPartIndex = _nextSubmit;')
+submit=ahead.index('const int r = nvmtl_vk_submit_begin',idx)
+advance=ahead.index('_nextSubmit++;',submit)
+trace=ahead.index('nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq)',advance)
+assert idx < submit < advance < trace, 'ahead trace registry must retain the selected part index across _nextSubmit++'
 fixture=r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
@@ -15,6 +28,7 @@ fixture=r'''
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <pthread.h>
 // the process is WindowServer; the kernel's answer to the marks is markAnswer (-1 = an accelerator without them, the
 // default for the first arms; 0 = taken), and every mark is logged as "id:pending"
 static const char *test_progname(void){return "WindowServer";}
@@ -36,14 +50,33 @@ static int busyWrites;
 static void nvmtl_busy_write(IOSurfaceRef s,NSUInteger p,uint64_t seq,int done){(void)s;(void)p;(void)seq;(void)done;busyWrites++;}
 static unsigned IOSurfaceGetID(IOSurfaceRef s){return s->id;}
 static unsigned IOSurfaceGetSeed(IOSurfaceRef s){return s->seed;}
+static int frameTracing, tracedMarks;
+static pthread_mutex_t g_nvmtl_frame_trace_lock=PTHREAD_MUTEX_INITIALIZER;
+static int nvmtl_frame_trace_on(void){return frameTracing;}
 @class NVMTLCommandBuffer;
+@class NVMTLTexture;
+typedef struct { uint64_t cb; uint32_t part, seed, matches, seedChanged; } nvmtl_frame_source_writer;
+uint64_t nvmtl_frame_trace_command_buffer_id(NVMTLCommandBuffer *cb);
+BOOL nvmtl_frame_trace_source_writer_lookup(NVMTLCommandBuffer *consumer, NVMTLTexture *source, uint32_t sourceSeed, nvmtl_frame_source_writer *out);
+void nvmtl_frame_trace_publish(NVMTLCommandBuffer *cb, NSUInteger completedPart, NSArray *textures);
+static BOOL nvmtl_frame_trace_enabled(void) { return frameTracing; }
+static uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t sid, int pending) {
+    nvmtl_vk_surface_gpu_mark(sid, pending);
+    return 17;
+}
+static void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t sid, uint32_t writer) {
+    assert(cb && sid == 4 && writer == 17);
+    tracedMarks++;
+}
 @interface NVMTLTexture:NSObject{@public IOSurfaceRef _surf; BOOL _vramOn;NSUInteger _plane;struct {void *img;} _surfaceLinear;}@end
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceOut{return YES;}
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied{(void)dirtied;return YES;}
 @end
-@interface NVMTLCommandBuffer:NSObject{@public id _queue;NSArray *_parts;NSDictionary *_busyMarks;}@end
+@interface NVMTLCommandBuffer:NSObject{@public id _queue;NSArray *_parts;NSDictionary *_busyMarks;NSMutableDictionary *_frameTraceSubmits;}@end
 @implementation NVMTLCommandBuffer @end
+uint64_t nvmtl_frame_trace_command_buffer_id(NVMTLCommandBuffer *cb){return cb?1:0;}
+void nvmtl_frame_trace_publish(NVMTLCommandBuffer *cb, NSUInteger part, NSArray *textures){(void)cb;(void)part;(void)textures;}
 @interface NVMTLSubmissionPart:NSObject{@public NSSet *surfaces;}@end
 @implementation NVMTLSubmissionPart @end
 '''
@@ -51,6 +84,13 @@ checks=r'''
 static NVMTLTexture *texture(IOSurfaceRef surface){NVMTLTexture*t=[NVMTLTexture new];t->_surf=surface;t->_vramOn=YES;return t;}
 static NVMTLCommandBuffer *writer(id queue,NVMTLTexture*t){NVMTLCommandBuffer*b=[NVMTLCommandBuffer new];b->_queue=queue;NVMTLSubmissionPart*p=[NVMTLSubmissionPart new];p->surfaces=[NSSet setWithObject:t];b->_parts=@[p];return b;}
 int main(void){@autoreleasepool{
+ frameTracing=1;
+ NVMTLCommandBuffer *aheadCB=[NVMTLCommandBuffer new];NSUInteger nextSubmit=0;
+ NSArray *aheadSeqs=@[@101,@102];
+ for(NSNumber *seq in aheadSeqs){const NSUInteger submitPartIndex=nextSubmit;nextSubmit++;nvmtl_frame_trace_submit(aheadCB,submitPartIndex,seq.unsignedLongLongValue);}
+ assert([aheadCB->_frameTraceSubmits[@0] unsignedLongLongValue]==101);
+ assert([aheadCB->_frameTraceSubmits[@1] unsignedLongLongValue]==102);
+ frameTracing=0;
  struct {unsigned id,seed;} surface={4,7};
  NVMTLTexture*t=texture((IOSurfaceRef)&surface),*alias=texture((IOSurfaceRef)&surface);
  NSObject*q=[NSObject new],*other=[NSObject new];
@@ -58,6 +98,19 @@ int main(void){@autoreleasepool{
  assert(!nvmtl_surface_pending_write(b,t));
  nvmtl_surface_register_writes(a);
  assert(nvmtl_surface_pending_write(b,t));
+ nvmtl_frame_source_writer sourceWriter={0};frameTracing=1;
+ assert(nvmtl_frame_trace_source_writer_lookup(b,t,surface.seed,&sourceWriter));
+ assert(sourceWriter.matches==1&&sourceWriter.cb==1&&sourceWriter.part==0&&sourceWriter.seed==surface.seed&&!sourceWriter.seedChanged);
+ surface.seed++;
+ sourceWriter=(nvmtl_frame_source_writer){0};
+ assert(!nvmtl_frame_trace_source_writer_lookup(b,t,surface.seed-1,&sourceWriter));
+ assert(sourceWriter.matches==0&&sourceWriter.seedChanged);
+ surface.seed--;
+ nvmtl_surface_register_writes(c);
+ sourceWriter=(nvmtl_frame_source_writer){0};
+ assert(nvmtl_frame_trace_source_writer_lookup(b,t,surface.seed,&sourceWriter));
+ assert(sourceWriter.matches==2&&sourceWriter.cb==0&&sourceWriter.part==0&&sourceWriter.seed==0);
+ nvmtl_surface_finish_writes(c);frameTracing=0;
  assert(nvmtl_surface_pending_write(b,alias));
  assert(!nvmtl_surface_pending_write(a,t));
  assert(nvmtl_surface_pending_write(c,t));
@@ -118,7 +171,9 @@ int main(void){@autoreleasepool{
  // two command buffers in flight write the same surface: the kernel has one pending bit, so the older one finishing
  // first must not release it while the newer one still writes
  [markLog removeAllObjects];
+ frameTracing=1;
  COMMIT(w1);COMMIT(w2);
+ assert(tracedMarks==2 && markLog.count==2);
  assert([nvmtl_ws_pending_holds countForObject:@4]==2);
  nvmtl_surface_finish_writes(w1);
  assert(![markLog containsObject:@"4:0"]&&[nvmtl_ws_pending_holds countForObject:@4]==1);
@@ -151,7 +206,7 @@ pend=pend[:pend.index('\n}\n')]
 assert pend.index('nvmtl_vk_surface_dirty(')<pend.index('nvmtl_ws_mark(n.unsignedIntValue, YES)'), 'VRAM marks before pending marks'
 print('PASS: production commit order: kernel marks outside the class lock, VRAM marks before pending marks, records after both')
 with tempfile.TemporaryDirectory() as d:
- p=pathlib.Path(d);(p/'test.m').write_text(fixture+helpers+checks)
+ p=pathlib.Path(d);(p/'test.m').write_text(fixture+helpers+trace_submit+checks)
  subprocess.run(['clang','-fobjc-arc','-framework','Foundation',str(p/'test.m'),'-o',str(p/'test')],check=True)
  import os
  for half in ('1','0'): subprocess.run([str(p/'test')],check=True,env=dict(os.environ,KERNEL_HALF=half))

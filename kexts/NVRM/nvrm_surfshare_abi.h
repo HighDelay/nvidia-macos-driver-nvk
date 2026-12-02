@@ -10,6 +10,8 @@
 #define NVRM_SURFSHARE_VERSION 2u
 /* NVRM_ESC_SURF_DIRTY with this plane bit is a WindowServer completion mark (bit 0: 1 pending, 0 ready), not a dirty plane */
 #define NVRM_SS_PLANE_GPU_MARK 0x80000000u
+/* Opt-in NMFRAME mark: returns a bounded writer token in status; all ordinary GPU_MARK calls keep status=0. */
+#define NVRM_SS_PLANE_GPU_MARK_TRACE 0x20000000u
 /* NVRM_ESC_SURF_DIRTY with this plane bit gives up with NVRM_SS_BUSY instead of waiting for the accelerator lock
  * (accelerators that publish NVAccelSurfaceWait) */
 #define NVRM_SS_PLANE_TRYLOCK  0x40000000u
