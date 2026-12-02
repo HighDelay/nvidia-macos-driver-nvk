@@ -5329,7 +5329,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     _passWritten = YES;
     return YES;
 }
-- (BOOL)nvmtlSamplePositionError:(NSString *)message {
+- (BOOL)nvmtlPassRefusal:(NSString *)message {
     _refused = YES;
     nvlog("%s", message.UTF8String);
     [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
@@ -5348,22 +5348,22 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     MTLSamplePosition sample[8];
     NSUInteger sampleCount = [d getSamplePositions:NULL count:0];
     if (sampleCount && sampleCount <= 8) [d getSamplePositions:sample count:sampleCount];
-    if (sampleCount == 1) return [self nvmtlSamplePositionError:@"sample positions: custom single-sample pattern is not a Metal descriptor contract"];
-    if (sampleCount > 8) return [self nvmtlSamplePositionError:@"sample positions: more than eight positions; pass refused"];
+    if (sampleCount == 1) return [self nvmtlPassRefusal:@"sample positions: custom single-sample pattern is not a Metal descriptor contract"];
+    if (sampleCount > 8) return [self nvmtlPassRefusal:@"sample positions: more than eight positions; pass refused"];
     if (sampleCount) {
         _pass.sample_pattern.count = (uint32_t)sampleCount;
         for (NSUInteger i = 0; i < sampleCount; ++i)
             _pass.sample_pattern.position[i] = (nvmtl_sample_position){ sample[i].x, sample[i].y };
-        if (!nvmtl_sample_pattern_valid(&_pass.sample_pattern)) return [self nvmtlSamplePositionError:@"sample positions: invalid positions; pass refused"];
+        if (!nvmtl_sample_pattern_valid(&_pass.sample_pattern)) return [self nvmtlPassRefusal:@"sample positions: invalid positions; pass refused"];
     }
     _pass.depth_store_options = (uint32_t)d.depthAttachment.storeActionOptions;
     if (d.depthAttachment.storeAction == MTLStoreActionCustomSampleDepthStore)
         _pass.depth_store_options |= MTLStoreActionOptionCustomSamplePositions;
     _pass.stencil_store_options = (uint32_t)d.stencilAttachment.storeActionOptions;
     if (d.stencilAttachment.texture && _pass.stencil_store_options)
-        return [self nvmtlSamplePositionError:@"sample positions: stencil store options are illegal"];
+        return [self nvmtlPassRefusal:@"sample positions: stencil store options are illegal"];
     if ((_pass.depth_store_options | _pass.stencil_store_options) & ~MTLStoreActionOptionCustomSamplePositions)
-        return [self nvmtlSamplePositionError:@"sample positions: unknown depth/stencil store options"];
+        return [self nvmtlPassRefusal:@"sample positions: unknown depth/stencil store options"];
 
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
@@ -5418,9 +5418,42 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     }
     MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment; MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
     id<MTLTexture> dtx = da.texture ? da.texture : sa.texture;
+    // Separate backing depth/stencil attachments are a Metal 4 feature for Apple GPU family 2, not Mac GPU families.
+    // A stencil aspect view of the same combined image remains valid and maps to the single Vulkan depth/stencil view.
+    if (da.texture && sa.texture && da.texture != sa.texture) {
+        if (![(id)da.texture isKindOfClass:[NVMTLTexture class]] ||
+            ![(id)sa.texture isKindOfClass:[NVMTLTexture class]])
+            return [self nvmtlPassRefusal:@"depth/stencil attachments: different textures require views of the same combined depth/stencil image; pass refused"];
+
+        NVMTLTexture *depthTexture = (NVMTLTexture *)da.texture;
+        NVMTLTexture *stencilTexture = (NVMTLTexture *)sa.texture;
+        nvk_image *depthImage = [depthTexture nvi];
+        nvk_image *stencilImage = [stencilTexture nvi];
+        uint32_t depthViewFormat = 0, depthAspect = 0, stencilViewFormat = 0, stencilAspect = 0;
+        const BOOL depthFormatValid = nvmtl_depthfmt_public(depthTexture.pixelFormat, &depthViewFormat, &depthAspect) == 0;
+        const BOOL stencilFormatValid = nvmtl_depthfmt_public(stencilTexture.pixelFormat, &stencilViewFormat, &stencilAspect) == 0;
+        const BOOL combinedBacking = depthImage == stencilImage &&
+            (depthImage->fmt == VK_FORMAT_D24_UNORM_S8_UINT || depthImage->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT);
+        const BOOL viewsMatchBackingFormat = depthFormatValid && stencilFormatValid &&
+            depthViewFormat == depthImage->fmt && stencilViewFormat == stencilImage->fmt;
+        const BOOL viewsContainSelectedRange =
+            da.level < depthTexture.mipmapLevelCount && sa.level < stencilTexture.mipmapLevelCount &&
+            (NSUInteger)da.slice + NL <= depthTexture.arrayLength &&
+            (NSUInteger)sa.slice + NL <= stencilTexture.arrayLength;
+        const BOOL matchingSubresources = viewsContainSelectedRange &&
+            depthTexture->_baseLevel + (uint32_t)da.level == stencilTexture->_baseLevel + (uint32_t)sa.level &&
+            depthTexture->_baseSlice + (uint32_t)da.slice == stencilTexture->_baseSlice + (uint32_t)sa.slice &&
+            depthTexture.sampleCount == stencilTexture.sampleCount &&
+            da.depthPlane == sa.depthPlane;
+        const BOOL matchingAspects = (depthAspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            (stencilAspect & VK_IMAGE_ASPECT_STENCIL_BIT);
+        if (!combinedBacking || !viewsMatchBackingFormat || !matchingSubresources || !matchingAspects)
+            return [self nvmtlPassRefusal:@"depth/stencil attachments: separate backing images or nonmatching views are unsupported on this GPU; pass refused"];
+        static int said;
+        if (!said++) nvlog("encoder: depth/stencil texture views share one combined backing and subresource; using one Vulkan depth/stencil view");
+    }
     if (dtx) {
         if (![(id)dtx isKindOfClass:[NVMTLTexture class]]) { nvlog("encoder: apps2 depth/stencil is a %s, not our texture — pass REFUSED", object_getClassName(dtx)); return NO; }
-        if (da.texture && sa.texture && da.texture != sa.texture) { static int said; if (!said++) nvlog("encoder: apps2 separate depth and stencil textures — the stencil texture is NOT attached (one depth/stencil attachment)"); }
         MTLRenderPassAttachmentDescriptor *which = da.texture ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
         NVMTLTexture *dt = (NVMTLTexture *)dtx; uint32_t dw = 0, dh = 0;
         if (nvmtl_frame_trace_on()) _frameDepth = dt;
@@ -5621,7 +5654,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
         _cb->_c.hz_force_full = _hzFull; _cb->_c.hz_att_skip = _hzAttSkip;
         if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
             nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
-            if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
+            if (_pass.sample_pattern.count) [self nvmtlPassRefusal:@"sample positions: cannot begin requested render pass"];
             return; }
         _passWritten = NO;
         for (uint32_t i = 0; i < NVMTL_NCOL; i++)
@@ -6445,16 +6478,16 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
         if (said++ < 4) nvlog("encoder: apps1 setStencilStoreAction:%lu — stencil resolve is not built: stencil is stored, NOT resolved (apps3)", (unsigned long)a); }
 }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)x atIndex:(NSUInteger)i {
-    if (x & ~MTLStoreActionOptionCustomSamplePositions) [self nvmtlSamplePositionError:@"unknown color store options"];
+    if (x & ~MTLStoreActionOptionCustomSamplePositions) [self nvmtlPassRefusal:@"unknown color store options"];
     (void)i;
 }
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)x {
     _pass.depth_store_options = (uint32_t)x;
-    if (x & ~MTLStoreActionOptionCustomSamplePositions) [self nvmtlSamplePositionError:@"unknown depth store options"];
+    if (x & ~MTLStoreActionOptionCustomSamplePositions) [self nvmtlPassRefusal:@"unknown depth store options"];
 }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)x {
     _pass.stencil_store_options = (uint32_t)x;
-    if (x) [self nvmtlSamplePositionError:@"stencil store options are illegal"];
+    if (x) [self nvmtlPassRefusal:@"stencil store options are illegal"];
 }
 // render-stage function pointers and visible function tables (formerly the B41FunctionPointers category in NVMTLLibraryLoad.m)
 - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {
