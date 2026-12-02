@@ -60,13 +60,35 @@ static const char *nvmtl_frame_process(void) {
 }
 static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
                                     nvmtl_surface_upload_plane plane, const char *route,
-                                    uint32_t yGeneration, uint32_t uvGeneration) {
-    if (!nvmtl_frame_trace_on() || !nvmtl_p010_windowserver_texture(texture)) return;
-    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
-        "NMFRAME event=p010_upload t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu sid=%{public}u seed=%{public}u plane=%{public}s route=%{public}s ygen=%{public}u uvgen=%{public}u",
+                                    const uint32_t generations[2],
+                                    const char *stage) {
+    const char *process = getprogname();
+    if (!process || strcmp(process, "WindowServer")) return;
+    const BOOL frameTraceOn = nvmtl_frame_trace_on();
+    static os_log_t uploadLog;
+    static dispatch_once_t uploadLogOnce;
+    dispatch_once(&uploadLogOnce, ^{
+        uploadLog = os_log_create("org.nullmoth.nvmtl", "p010-upload");
+    });
+    const BOOL debugLogOn = os_log_type_enabled(uploadLog, OS_LOG_TYPE_DEBUG);
+    if (!frameTraceOn && !debugLogOn) return;
+    if (!nvmtl_p010_windowserver_texture(texture)) return;
+    const uint32_t yGeneration = generations ? generations[0] : nvmtl_vram_gen(texture->_surf, 0);
+    const uint32_t uvGeneration = generations ? generations[1] : nvmtl_vram_gen(texture->_surf, 1);
+    if (frameTraceOn) {
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+            "NMFRAME event=p010_upload t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu sid=%{public}u seed=%{public}u plane=%{public}s route=%{public}s ygen=%{public}u uvgen=%{public}u",
+            (unsigned long long)mach_absolute_time(), getpid(), nvmtl_frame_process(),
+            (unsigned long long)nvmtl_frame_session(), (unsigned)IOSurfaceGetID(texture->_surf), seed,
+            nvmtl_surface_upload_plane_name(plane), route ?: "unknown", yGeneration, uvGeneration);
+    }
+    if (!debugLogOn) return;
+    os_log_with_type(uploadLog, OS_LOG_TYPE_DEBUG,
+        "NMFRAME event=p010_upload t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu sid=%{public}u seed=%{public}u plane=%{public}s route=%{public}s ygen=%{public}u uvgen=%{public}u stage=%{public}s",
         (unsigned long long)mach_absolute_time(), getpid(), nvmtl_frame_process(),
         (unsigned long long)nvmtl_frame_session(), (unsigned)IOSurfaceGetID(texture->_surf), seed,
-        nvmtl_surface_upload_plane_name(plane), route ?: "unknown", yGeneration, uvGeneration);
+        nvmtl_surface_upload_plane_name(plane), route ?: "unknown", yGeneration, uvGeneration,
+        stage ?: "unknown");
 }
 static uint64_t nvmtl_frame_cb_id(NVMTLCommandBuffer *cb) {
     if (!nvmtl_frame_trace_on() || !cb) return 0;
@@ -1940,8 +1962,14 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // Shared VRAM already current at the surface's seed: nvmtlSurfaceIn would return at its first check, and a pending
     // write would also return, so skip both global locks. _surfSynced never goes back to NO and _vramOn is fixed for the
     // texture's life; seeds only grow, so a stale _surfSeed equal to the current seed is the value the lock would show.
-    if (r->_vramOn && !r->_surfaceLinear.img && __atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE)
-        && __atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE) == IOSurfaceGetSeed(r->_surf)) return;
+    if (r->_vramOn && !r->_surfaceLinear.img && __atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE)) {
+        const uint32_t syncedSeed = __atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE);
+        if (syncedSeed == IOSurfaceGetSeed(r->_surf)) {
+            const nvmtl_surface_upload_plane plane = r->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV;
+            nvmtl_frame_p010_upload(r, syncedSeed, plane, "surface_in_cache", NULL, "reused");
+            return;
+        }
+    }
     if (cb && [cb->_surfOverwrites containsObject:r]) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
@@ -2583,11 +2611,8 @@ static bool nvmtl_surfout_import(void) {
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
     r->_surfGen = vgen; __atomic_store_n(&r->_surfSeed, seed, __ATOMIC_RELEASE); __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
     g_surfin_copy++; if (r->_vramOn && !r->_surfaceLinear.img) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
-    if (nvmtl_frame_trace_on() && nvmtl_p010_windowserver_texture(r)) {
-        const nvmtl_surface_upload_plane plane = r->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV;
-        nvmtl_frame_p010_upload(r, seed, plane, usedHostImport ? "legacy_host" : "legacy_staging_sync",
-                                nvmtl_vram_gen(r->_surf, 0), nvmtl_vram_gen(r->_surf, 1));
-    }
+    const nvmtl_surface_upload_plane plane = r->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV;
+    nvmtl_frame_p010_upload(r, seed, plane, usedHostImport ? "legacy_host" : "legacy_staging_sync", NULL, "uploaded");
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
     }
 }
@@ -3156,7 +3181,7 @@ static void nvmtl_p010_note_queued(BOOL pair, BOOL pool, BOOL warm, NVMTLTexture
     const nvmtl_surface_upload_plane plane = pair ? NVMTL_SURFACE_UPLOAD_PAIR :
         (t->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV);
     nvmtl_frame_p010_upload(t, seed, plane, pool ? (warm ? "pool_warm" : "pool_cold") : "snapshot",
-                            nvmtl_vram_gen(t->_surf, 0), nvmtl_vram_gen(t->_surf, 1));
+                            NULL, "queued");
     const uint64_t statsUploads = pool && nvmtl_p010_mapping_stats_on() ?
         atomic_fetch_add_explicit(&g_p010_mapping_stats_uploads, 1, memory_order_relaxed) + 1 : 0;
     if (statsUploads && (statsUploads == 1 || !(statsUploads & 15u))) {
@@ -3358,6 +3383,7 @@ static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t) 
             IOSurfaceRef surface = y->_surf;
             const uint32_t yGeneration = nvmtl_vram_gen(surface, 0);
             const uint32_t uvGeneration = nvmtl_vram_gen(surface, 1);
+            const uint32_t generations[2] = { yGeneration, uvGeneration };
             const uint32_t current = IOSurfaceGetSeed(surface);
             if ((__atomic_load_n(&y->_surfSynced, __ATOMIC_ACQUIRE) &&
                  __atomic_load_n(&y->_surfSeed, __ATOMIC_ACQUIRE) == current && y->_surfGen == yGeneration) ||
@@ -3399,7 +3425,7 @@ static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t) 
             __atomic_store_n(&y->_surfSynced, YES, __ATOMIC_RELEASE);
             __atomic_store_n(&uv->_surfSynced, YES, __ATOMIC_RELEASE);
             g_surfin_copy += 2;
-            nvmtl_frame_p010_upload(y, seed, NVMTL_SURFACE_UPLOAD_PAIR, "legacy_pair", yGeneration, uvGeneration);
+            nvmtl_frame_p010_upload(y, seed, NVMTL_SURFACE_UPLOAD_PAIR, "legacy_pair", generations, "uploaded");
             static dispatch_once_t reported[2];
             dispatch_once(&reported[y->_i.bpp == 2], ^{
                 nvlog("surface-in: paired video upload %ux%u, %u bytes per component", y->_i.w, y->_i.h, y->_i.bpp);

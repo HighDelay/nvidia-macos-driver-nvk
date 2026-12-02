@@ -224,8 +224,8 @@ typedef struct {
 
 static int nvmtl_p010_fence_trace_on(void) { return 1; }
 static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
-        nvmtl_surface_upload_plane plane, const char *route, uint32_t yGeneration, uint32_t uvGeneration) {
-    (void)texture; (void)plane; (void)yGeneration; (void)uvGeneration;
+        nvmtl_surface_upload_plane plane, const char *route, const uint32_t generations[2], const char *stage) {
+    (void)texture; (void)plane; (void)generations; (void)stage;
     frame_upload_events++; last_frame_seed=seed;
     strlcpy(last_frame_route,route ? route : "",sizeof last_frame_route);
 }
