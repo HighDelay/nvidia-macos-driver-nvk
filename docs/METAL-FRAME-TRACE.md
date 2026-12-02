@@ -38,16 +38,23 @@ python3 tools/metal_frame_trace.py --source probe frames.log > probe-frames.json
 
 ## Summarize refresh timing per head
 
-For an existing `postboot` capture directory, run the offline deadline summary with each head's verified panel rate:
+Run the offline report on either a raw `frames.log` or a `postboot` capture directory. Supply each display head's verified panel rate when the trace does not contain physical vblank events:
 
 ```sh
-python3 tools/metal_frame_deadline.py /path/to/postboot-capture \
+python3 tools/metal_frame_deadline.py /path/to/postboot-capture/frames.log \
+    --timebase 1/1 \
     --head-refresh 0=60 --head-refresh 1=60 > head-timing.json
 ```
 
-The report groups physical swaps and latches by capture phase and display head. It summarizes copy-to-latch and swap-to-latch time, and joins the compositor output's IOSurface writer to its GPU completion when the capture contains one unambiguous match. The `estimated_late_over_one_refresh_count` field counts swap-to-latch intervals longer than one supplied panel period. This estimates extra refresh opportunities from recorded times and the panel rate. The kernel trace does not record a requested-vblank deadline.
+On macOS, the tool reads the current host's mach timebase when `--timebase` is omitted. For a log captured on another host, pass that capture host's `NUM/DEN` timebase explicitly. A postboot capture directory or `--reachability` file supplies the capture's timebase and phase gates. Neighboring exact-witness JSON files are joined automatically. `--witness` and `--trace-jsonl` accept additional single-frame evidence.
 
-PTS counts come from the existing source-graph validator and stay as phase totals. They are not assigned to individual timing rows. P010 fence events and uploads are reported separately. A capture without the fence-trace setting cannot supply P010 wait duration.
+Use `--head-refresh HEAD=HZ` for one GPU or `--head-refresh GPU:HEAD=HZ` when GPU IDs are available. Do not copy the example `1/1` timebase literally unless it matches the capture host's `mach_timebase_info` result.
+
+The report requires matching head, flip, IOSurface, writer and pipe values across copy, swap and latch events. It joins WindowServer's writer handoff to a successful GPU completion by session, command buffer, part and submit sequence. Exact witness rows receive their verified PTS. Full `metal_frame_trace.py` JSONL may add per-endpoint source sets, including multi-source rows. Phase totals remain aggregate counts.
+
+Each head's `late_rows` contains the full extracted set, sorted by observed swap-to-latch delay. Rows preserve unknown PTS attribution when there is no unique source join. The report also gives the paired-flip denominator, valid-copy count, and missing or conflicting evidence counts.
+
+`latch.t` is the observed latch record. A supplied panel rate only estimates whether swap-to-latch exceeded one panel period. `physical_vblank source=hw observation=interrupt_callback` records an interrupt-callback timestamp, not the requested target-vblank timestamp. Matching its count to a swap and latch provides a callback-count proxy; each late row marks the hard deadline as unrecorded. It only joins events within one framebuffer `epoch` (or a locally detected count-reset segment for older logs). Count gaps and timer callbacks never establish elapsed or missed physical refreshes. `source=timer` ticks are summarized separately. P010 fence durations are summarized only when fence events include `wait_ns`; absent events remain unmeasured.
 
 For a single window spanning two displays, capture one fixed layout at a time. To find where the secondary head loses the video input, select the decoder process and the KMS head from that capture:
 
