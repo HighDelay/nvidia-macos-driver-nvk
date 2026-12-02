@@ -19,6 +19,8 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <sys/sysctl.h>
+#include <time.h>
 #include <math.h>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
@@ -2777,7 +2779,6 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
 
     return 0;
 }
-#include <sys/sysctl.h>
 /* A GPU with no display of its own (laptops whose screen is on the Intel or AMD GPU; the kernel sets
    debug.nvaccel_headless) hands frames to that GPU's WindowServer, which reads an IOSurface from system memory and
    cannot page our VRAM copy off. Apple's two-GPU Macs copy the discrete GPU's frames the same way. So on such a GPU,
@@ -8943,18 +8944,39 @@ typedef struct {
     nvmtl_fence_wait_measure wait;
 } nvmtl_p010_fence_context;
 static __thread nvmtl_p010_fence_context g_p010_fence_trace;
+static nvmtl_trace_gate_state g_nvmtl_kernel_trace_gate;
+static int nvmtl_kernel_trace_sysctl_query(void *context, int *enabled)
+{
+    (void)context;
+    int value = 0;
+    size_t size = sizeof value;
+    if (sysctlbyname("debug.nvaccel_nmframe_trace", &value, &size, NULL, 0) ||
+        size != sizeof value) return 0;
+    *enabled = value != 0;
+    return 1;
+}
+
+int nvmtl_shared_kernel_trace_enabled(void)
+{
+    return nvmtl_trace_gate_poll(&g_nvmtl_kernel_trace_gate,
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX), nvmtl_kernel_trace_sysctl_query, NULL);
+}
+
 int nvmtl_p010_fence_trace_on(void)
 {
-    static _Atomic int state = -1;
-    int value = atomic_load_explicit(&state, memory_order_relaxed);
+    static _Atomic int mode = -1;
+    int value = atomic_load_explicit(&mode, memory_order_relaxed);
     if (value < 0) {
-        const char *e = getenv("NVMTL_P010_FENCE_TRACE");
-        const int wanted = e && !strcmp(e, "1");
+        const int parsed = nvmtl_trace_gate_parse(getenv("NVMTL_P010_FENCE_TRACE"));
         int expected = -1;
-        atomic_compare_exchange_strong_explicit(&state, &expected, wanted, memory_order_relaxed, memory_order_relaxed);
-        value = atomic_load_explicit(&state, memory_order_relaxed);
+        atomic_compare_exchange_strong_explicit(&mode, &expected, parsed,
+                                                memory_order_relaxed, memory_order_relaxed);
+        value = atomic_load_explicit(&mode, memory_order_relaxed);
     }
-    return value;
+    if (value == NVMTL_TRACE_GATE_KERNEL)
+        return nvmtl_trace_gate_mode_enabled((nvmtl_trace_gate_mode)value,
+                                             nvmtl_shared_kernel_trace_enabled());
+    return nvmtl_trace_gate_mode_enabled((nvmtl_trace_gate_mode)value, 0);
 }
 static int nvmtl_p010_fence_context_make(nvmtl_p010_fence_context *out,
                                         const nvmtl_surface_upload_trace *tag,

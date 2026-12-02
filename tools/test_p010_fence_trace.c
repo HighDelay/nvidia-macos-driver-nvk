@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #include "../plugin/nvmtl_p010_fence_trace.h"
+#include "../plugin/nvmtl_trace_gate.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -9,9 +10,53 @@ static int check(int condition, const char *name)
     return 1;
 }
 
+typedef struct {
+    int calls;
+    int available;
+    int enabled;
+} mock_kernel_gate;
+
+static int query_kernel_gate(void *context, int *enabled)
+{
+    mock_kernel_gate *mock = context;
+    mock->calls++;
+    if (!mock->available) return 0;
+    *enabled = mock->enabled;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     int ok = 1;
+    ok &= check(nvmtl_trace_gate_parse(NULL) == NVMTL_TRACE_GATE_OFF &&
+                nvmtl_trace_gate_parse("0") == NVMTL_TRACE_GATE_OFF &&
+                nvmtl_trace_gate_parse("1") == NVMTL_TRACE_GATE_ALWAYS &&
+                nvmtl_trace_gate_parse("kernel") == NVMTL_TRACE_GATE_KERNEL &&
+                nvmtl_trace_gate_parse("Kernel") == NVMTL_TRACE_GATE_OFF,
+                "trace gate preserves 0/1 and accepts only the kernel selector");
+    ok &= check(nvmtl_trace_gate_mode_enabled(NVMTL_TRACE_GATE_OFF, 1) == 0 &&
+                nvmtl_trace_gate_mode_enabled(NVMTL_TRACE_GATE_ALWAYS, 0) == 1 &&
+                nvmtl_trace_gate_mode_enabled(NVMTL_TRACE_GATE_KERNEL, 1) == 1 &&
+                nvmtl_trace_gate_mode_enabled(NVMTL_TRACE_GATE_KERNEL, 0) == 0,
+                "static and kernel-gated modes have independent semantics");
+
+    nvmtl_trace_gate_state gate = {0};
+    mock_kernel_gate mock = { .calls = 0, .available = 1, .enabled = 1 };
+    const uint64_t first_sample_ns = 1000;
+    ok &= check(nvmtl_trace_gate_poll(&gate, first_sample_ns, query_kernel_gate, &mock) == 1 &&
+                mock.calls == 1, "first kernel-gated call samples the live sysctl value");
+    mock.enabled = 0;
+    ok &= check(nvmtl_trace_gate_poll(&gate, first_sample_ns + UINT64_C(199999999),
+                                      query_kernel_gate, &mock) == 1 && mock.calls == 1,
+                "kernel gate reuses one shared sample within its polling interval");
+    ok &= check(nvmtl_trace_gate_poll(&gate, first_sample_ns + UINT64_C(200000000),
+                                      query_kernel_gate, &mock) == 0 && mock.calls == 2,
+                "kernel gate observes a later sysctl disable at the next sample");
+    mock.available = 0;
+    ok &= check(nvmtl_trace_gate_poll(&gate, first_sample_ns + UINT64_C(400000000),
+                                      query_kernel_gate, &mock) == 0 && mock.calls == 3,
+                "a failed sysctl query closes the trace gate");
+
     ok &= check(NVMTL_SURFACE_UPLOAD_NV12 == 1 && NVMTL_SURFACE_UPLOAD_P010 == 2,
                 "format tags stay distinct and stable");
     ok &= check(NVMTL_SURFACE_UPLOAD_Y == 0 && NVMTL_SURFACE_UPLOAD_UV == 1 &&

@@ -11,6 +11,7 @@ root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / "plugin/nvmtl_vk.c").read_text()
 header = (root / "plugin/nvmtl_p010_fence_trace.h").read_text()
 vk_header = (root / "plugin/nvmtl_vk.h").read_text()
+gate_header = (root / "plugin/nvmtl_trace_gate.h").read_text()
 failed = 0
 
 
@@ -20,8 +21,14 @@ def check(name, ok):
     failed += not ok
 
 
-check("the diagnostic is opt-in and off unless exactly enabled",
-      'getenv("NVMTL_P010_FENCE_TRACE")' in source and 'strcmp(e, "1")' in source)
+check("P010 tracing preserves 0/1 and can follow the kernel trace selector",
+      'nvmtl_trace_gate_parse(getenv("NVMTL_P010_FENCE_TRACE"))' in source and
+      "value == NVMTL_TRACE_GATE_KERNEL" in source and
+      "nvmtl_shared_kernel_trace_enabled()" in source)
+check("all kernel trace consumers share the throttled P010 sysctl sampler",
+      "int nvmtl_shared_kernel_trace_enabled(void)" in source and
+      "nvmtl_trace_gate_poll(&g_nvmtl_kernel_trace_gate" in source and
+      'sysctlbyname("debug.nvaccel_nmframe_trace"' in source)
 check("only explicit P010 tags enter the P010 event path",
       "tag->format != NVMTL_SURFACE_UPLOAD_P010" in source)
 check("the public submit helper accepts the shared tag and route contract",
@@ -110,6 +117,9 @@ check("stable result, route and plane labels are part of the tested header",
       all(name in header for name in ("success", "deferred", "not_submitted", "submit_error",
                                       "wait_error", "timeout_giveup", "staging_async", "pool_async",
                                       "snapshot_async", 'return "pair";')))
+check("the C-tested gate helper owns its polling interval and shared state",
+      "NVMTL_TRACE_GATE_KERNEL" in gate_header and
+      "nvmtl_trace_gate_poll" in gate_header and "UINT64_C(200000000)" in gate_header)
 
 compiler = shutil.which("clang") or shutil.which("cc")
 check("a C compiler is available for the pure helper regression", bool(compiler))
@@ -119,13 +129,13 @@ if compiler:
         build = subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
                                str(root / "tools/test_p010_fence_trace.c"), "-o", str(binary)],
                               text=True, capture_output=True)
-        check("the timer and event-label regression builds", build.returncode == 0)
+        check("the timer, event-label, and kernel-gate C regression builds", build.returncode == 0)
         if build.returncode:
             print(build.stderr.rstrip())
         else:
             run = subprocess.run([str(binary)], text=True, capture_output=True)
             print(run.stdout.rstrip())
-            check("the timer and event-label regression passes", run.returncode == 0)
+            check("the timer, event-label, and kernel-gate C regression passes", run.returncode == 0)
             if run.returncode:
                 print(run.stderr.rstrip())
             sample = subprocess.run([str(binary), "--emit-event"], text=True, capture_output=True)

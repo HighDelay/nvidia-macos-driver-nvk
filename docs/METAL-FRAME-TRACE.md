@@ -76,7 +76,7 @@ During a traced WindowServer upload, join `p010_upload` to the decoder’s `sour
 
 ## Time the P010 upload fence
 
-Set `NVMTL_P010_FENCE_TRACE=1` in the plugin's user settings to collect P010 upload waits. The option defaults to off and works independently of `NVMTL_FRAME_TRACE` and the kernel trace. For a process launched from a shell, use `NVMTL_PROCESS_ENV=1 NVMTL_P010_FENCE_TRACE=1`. Capture the same `NMFRAME` log while feeding actual 10-bit bi-planar input to the plugin.
+Set `NVMTL_P010_FENCE_TRACE=1` in the plugin's user settings to collect P010 upload waits continuously. Set it to `kernel` to follow `debug.nvaccel_nmframe_trace`, or to `0` to disable it. The option defaults to off and the `kernel` setting is sampled at most once every 200 ms through a shared gate. For a process launched from a shell, use `NVMTL_PROCESS_ENV=1 NVMTL_P010_FENCE_TRACE=1` or `NVMTL_PROCESS_ENV=1 NVMTL_P010_FENCE_TRACE=kernel`. Capture the same `NMFRAME` log while feeding actual 10-bit bi-planar input to the plugin.
 
 `p010_fence` records carry the process, IOSurface ID, seed, and plane observed at upload. The plugin recognizes the two-plane 10-bit video-range (`x420`) and full-range (`xf20`) formats. `t` is in Mach ticks. `wait_ns` counts elapsed nanoseconds inside the Vulkan fence wait calls for that upload. `calls` includes retries. Allocation, CPU copies, queue submission and waits for other work have their own costs outside this interval. The paired host upload reports one `pair` record for its single shared fence. A fallback to individual uploads reports `y` and `uv` separately. A deferred staging submit has zero calls at submission and reports the measured wait when the transfer is retired.
 
