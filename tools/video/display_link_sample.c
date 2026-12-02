@@ -2,6 +2,8 @@
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreVideo/CVDisplayLink.h>
+#include <errno.h>
+#include <math.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -13,7 +15,7 @@
 #include <unistd.h>
 
 #define MAX_DISPLAYS 16
-#define RING_CAPACITY 131072
+#define RING_CAPACITY 8192
 #define RING_MASK (RING_CAPACITY - 1)
 
 typedef struct {
@@ -131,7 +133,7 @@ static CVReturn display_link_callback(CVDisplayLinkRef link,
     sample->output_rate_scalar = output ? output->rateScalar : 0.0;
     sample->output_refresh_period = output ? output->videoRefreshPeriod : 0;
     sample->callback_flags_in = flags_in;
-    sample->callback_flags_out = flags_out ? *flags_out : 0;
+    sample->callback_flags_out = 0;
     atomic_store_explicit(&capture->published, published + 1, memory_order_release);
     atomic_flag_clear_explicit(&capture->callback_active, memory_order_release);
     return kCVReturnSuccess;
@@ -252,7 +254,8 @@ int main(int argc, char **argv)
         if (strcmp(argv[index], "--duration") == 0 && index + 1 < argc) {
             char *end = NULL;
             duration_seconds = strtod(argv[++index], &end);
-            if (!end || *end != '\0' || duration_seconds <= 0.0 || duration_seconds > 1800.0) {
+            if (!end || *end != '\0' || !isfinite(duration_seconds) ||
+                duration_seconds <= 0.0 || duration_seconds > 1800.0) {
                 fprintf(stderr, "Invalid duration. Use a value greater than 0 and at most 1800 seconds.\n");
                 return 2;
             }
@@ -263,9 +266,12 @@ int main(int argc, char **argv)
                 fprintf(stderr, "Too many display IDs.\n");
                 return 2;
             }
+            const char *identifier = argv[++index];
             char *end = NULL;
-            const unsigned long value = strtoul(argv[++index], &end, 0);
-            if (!end || *end != '\0' || value > UINT32_MAX) {
+            errno = 0;
+            const unsigned long long value = strtoull(identifier, &end, 0);
+            if (identifier[0] == '-' || errno == ERANGE || !end || end == identifier ||
+                *end != '\0' || value > UINT32_MAX) {
                 fprintf(stderr, "Invalid CG display ID.\n");
                 return 2;
             }
@@ -329,15 +335,22 @@ int main(int argc, char **argv)
 
     for (size_t index = 0; index < capture_count; ++index) {
         DisplayCapture *capture = &captures[index];
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(capture->display_id);
+        const size_t mode_width_points = mode ? CGDisplayModeGetWidth(mode) : 0;
+        const size_t mode_height_points = mode ? CGDisplayModeGetHeight(mode) : 0;
+        const size_t mode_width_pixels = mode ? CGDisplayModeGetPixelWidth(mode) : 0;
+        const size_t mode_height_pixels = mode ? CGDisplayModeGetPixelHeight(mode) : 0;
         fprintf(output,
                 "{\"event\":\"display_metadata\",\"display_id\":%u,"
                 "\"is_main\":%s,\"width_pixels\":%zu,\"height_pixels\":%zu,"
+                "\"width_points\":%zu,\"height_points\":%zu,"
                 "\"mode_refresh_hz\":%.9g}\n",
                 capture->display_id,
                 CGDisplayIsMain(capture->display_id) ? "true" : "false",
-                CGDisplayPixelsWide(capture->display_id),
-                CGDisplayPixelsHigh(capture->display_id),
+                mode_width_pixels, mode_height_pixels,
+                mode_width_points, mode_height_points,
                 capture->mode_refresh_hz);
+        if (mode) CFRelease(mode);
         write_anchor(output, "clock_anchor_start", capture->display_id);
     }
     if (fflush(output) != 0) {
@@ -373,6 +386,8 @@ int main(int argc, char **argv)
     const double ticks_per_second = (double)timebase.denom / (double)timebase.numer * 1.0e9;
     const uint64_t duration_ticks = (uint64_t)(duration_seconds * ticks_per_second);
     const uint64_t end_ticks = start_ticks + duration_ticks;
+    uint64_t last_flush_ticks = start_ticks;
+    const uint64_t flush_interval_ticks = (uint64_t)(0.100 * ticks_per_second);
     while (mach_absolute_time() < end_ticks) {
         for (size_t index = 0; index < capture_count; ++index) {
             DisplayCapture *capture = &captures[index];
@@ -384,7 +399,11 @@ int main(int argc, char **argv)
             }
             atomic_store_explicit(&capture->consumed, consumed, memory_order_release);
         }
-        (void)fflush(output);
+        const uint64_t flush_now = mach_absolute_time();
+        if (flush_now - last_flush_ticks >= flush_interval_ticks) {
+            (void)fflush(output);
+            last_flush_ticks = flush_now;
+        }
         struct timespec pause = {.tv_sec = 0, .tv_nsec = 5000000};
         (void)nanosleep(&pause, NULL);
     }
