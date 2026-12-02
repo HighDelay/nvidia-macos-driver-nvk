@@ -19,6 +19,7 @@ void nvlog(const char *fmt, ...);
 void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropped by the repeat limiter
 
 #import "NVMTLObjects.h"
+#include "nvmtl_ds_range.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 static pthread_mutex_t g_nvmtl_frame_trace_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5462,6 +5463,106 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:message}]];
     return NO;
 }
+
+typedef struct {
+    nvk_image *image;
+    uint32_t level, slice, layers, width, height, samples;
+} nvmtl_ds_selection;
+
+// Return the actual image subresource selected by a Metal depth/stencil attachment.
+// Metal cube slices count faces, while arrayLength counts cubes; NVK image layers count faces.
+// Keep all additions behind subtraction-based bounds checks so malformed NSUInteger values cannot wrap.
+static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger slice, NSUInteger depthPlane,
+                            uint32_t layerCount, nvmtl_ds_selection *selected, const char **why)
+{
+    if (why) *why = "invalid depth/stencil texture";
+    if (!texture || !selected || !layerCount) return NO;
+    nvk_image *image = [texture nvi];
+    if (!image || !image->img) { if (why) *why = "depth/stencil texture has no backing image"; return NO; }
+    if (image->mtl_type == 7 || texture.textureType == MTLTextureType3D) {
+        (void)depthPlane;
+        if (why) *why = "3D depth/stencil attachment planes are unsupported by this Vulkan view path";
+        return NO;
+    }
+    if (level > UINT32_MAX || slice > UINT32_MAX || texture->_baseLevel > UINT32_MAX - (uint32_t)level ||
+        texture->_baseSlice > UINT32_MAX - (uint32_t)slice) {
+        if (why) *why = "depth/stencil attachment subresource index overflows";
+        return NO;
+    }
+
+    const uint32_t imageMips = image->mips ? image->mips : 1u;
+    const uint32_t imageLayers = image->layers ? image->layers : 1u;
+    const NSUInteger visibleMips = texture.mipmapLevelCount;
+    if (level >= visibleMips || (uint32_t)level >= imageMips - MIN(texture->_baseLevel, imageMips)) {
+        if (why) *why = "depth/stencil attachment mip level is out of range";
+        return NO;
+    }
+
+    NSUInteger visibleSlices = 0;
+    if (texture->_parent) {
+        visibleSlices = texture->_viewSlices;
+    } else {
+        switch (texture.textureType) {
+        case MTLTextureTypeCube:
+            visibleSlices = 6;
+            break;
+        case MTLTextureTypeCubeArray: {
+            const NSUInteger cubeCount = texture.arrayLength;
+            size_t cubeFaces = 0;
+            if (!nvmtl_ds_cube_face_count((size_t)cubeCount, &cubeFaces)) {
+                if (why) *why = "cube-array depth/stencil slice count overflows";
+                return NO;
+            }
+            visibleSlices = cubeFaces;
+            if (imageLayers % 6u || visibleSlices != imageLayers) {
+                if (why) *why = "cube-array depth/stencil layer count is inconsistent";
+                return NO;
+            }
+            break;
+        }
+        case MTLTextureType1DArray:
+        case MTLTextureType2DArray:
+        case MTLTextureType2DMultisampleArray:
+            visibleSlices = imageLayers;
+            break;
+        case MTLTextureType1D:
+        case MTLTextureType2D:
+        case MTLTextureType2DMultisample:
+            visibleSlices = 1;
+            break;
+        default:
+            if (why) *why = "depth/stencil texture type is unsupported by this attachment path";
+            return NO;
+        }
+    }
+    if (!nvmtl_ds_range_within((size_t)slice, (size_t)layerCount, (size_t)visibleSlices)) {
+        if (why) *why = "depth/stencil attachment slices exceed the selected texture view";
+        return NO;
+    }
+    if (texture->_baseLevel > imageMips || (uint32_t)level >= imageMips - texture->_baseLevel) {
+        if (why) *why = "depth/stencil attachment mip level exceeds the backing image";
+        return NO;
+    }
+    const uint32_t absoluteSlice = texture->_baseSlice + (uint32_t)slice;
+    if (!nvmtl_ds_range_within((size_t)absoluteSlice, (size_t)layerCount, (size_t)imageLayers)) {
+        if (why) *why = "depth/stencil attachment slices exceed the backing image";
+        return NO;
+    }
+    if (!image->fmt || !image->w || !image->h) {
+        if (why) *why = "depth/stencil backing image has invalid format or dimensions";
+        return NO;
+    }
+    selected->image = image;
+    selected->level = texture->_baseLevel + (uint32_t)level;
+    selected->slice = absoluteSlice;
+    selected->layers = layerCount;
+    selected->width = selected->level >= 32 ? 1u : MAX(1u, image->w >> selected->level);
+    selected->height = selected->level >= 32 ? 1u : MAX(1u, image->h >> selected->level);
+    selected->samples = image->samples > 1 ? image->samples : 1u;
+    if (why) *why = NULL;
+    return YES;
+}
+
 - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
     NVMTLCommandBuffer *cb = _cb;
     memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL; _hzAttSkip = 0;
@@ -5493,6 +5594,8 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
 
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
+    if (d.renderTargetArrayLength > UINT32_MAX)
+        return [self nvmtlPassRefusal:@"depth/stencil attachments: renderTargetArrayLength exceeds the supported range; pass refused"];
     const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
@@ -5544,70 +5647,124 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     }
     MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment; MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
     id<MTLTexture> dtx = da.texture ? da.texture : sa.texture;
-    // Separate backing depth/stencil attachments are a Metal 4 feature for Apple GPU family 2, not Mac GPU families.
-    // A stencil aspect view of the same combined image remains valid and maps to the single Vulkan depth/stencil view.
-    if (da.texture && sa.texture && da.texture != sa.texture) {
-        if (![(id)da.texture isKindOfClass:[NVMTLTexture class]] ||
-            ![(id)sa.texture isKindOfClass:[NVMTLTexture class]])
-            return [self nvmtlPassRefusal:@"depth/stencil attachments: different textures require views of the same combined depth/stencil image; pass refused"];
-
-        NVMTLTexture *depthTexture = (NVMTLTexture *)da.texture;
-        NVMTLTexture *stencilTexture = (NVMTLTexture *)sa.texture;
-        nvk_image *depthImage = [depthTexture nvi];
-        nvk_image *stencilImage = [stencilTexture nvi];
-        uint32_t depthViewFormat = 0, depthAspect = 0, stencilViewFormat = 0, stencilAspect = 0;
-        const BOOL depthFormatValid = nvmtl_depthfmt_public(depthTexture.pixelFormat, &depthViewFormat, &depthAspect) == 0;
-        const BOOL stencilFormatValid = nvmtl_depthfmt_public(stencilTexture.pixelFormat, &stencilViewFormat, &stencilAspect) == 0;
-        const BOOL combinedBacking = depthImage == stencilImage &&
-            (depthImage->fmt == VK_FORMAT_D24_UNORM_S8_UINT || depthImage->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT);
-        const BOOL viewsMatchBackingFormat = depthFormatValid && stencilFormatValid &&
-            depthViewFormat == depthImage->fmt && stencilViewFormat == stencilImage->fmt;
-        const BOOL viewsContainSelectedRange =
-            da.level < depthTexture.mipmapLevelCount && sa.level < stencilTexture.mipmapLevelCount &&
-            (NSUInteger)da.slice + NL <= depthTexture.arrayLength &&
-            (NSUInteger)sa.slice + NL <= stencilTexture.arrayLength;
-        const BOOL matchingSubresources = viewsContainSelectedRange &&
-            depthTexture->_baseLevel + (uint32_t)da.level == stencilTexture->_baseLevel + (uint32_t)sa.level &&
-            depthTexture->_baseSlice + (uint32_t)da.slice == stencilTexture->_baseSlice + (uint32_t)sa.slice &&
-            depthTexture.sampleCount == stencilTexture.sampleCount &&
-            da.depthPlane == sa.depthPlane;
-        const BOOL matchingAspects = (depthAspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
-            (stencilAspect & VK_IMAGE_ASPECT_STENCIL_BIT);
-        if (!combinedBacking || !viewsMatchBackingFormat || !matchingSubresources || !matchingAspects)
-            return [self nvmtlPassRefusal:@"depth/stencil attachments: separate backing images or nonmatching views are unsupported on this GPU; pass refused"];
-        static int said;
-        if (!said++) nvlog("encoder: depth/stencil texture views share one combined backing and subresource; using one Vulkan depth/stencil view");
+    NVMTLTexture *depthTexture = nil, *stencilTexture = nil;
+    nvmtl_ds_selection depthSelection = {0}, stencilSelection = {0};
+    uint32_t depthViewFormat = 0, depthAspect = 0, stencilViewFormat = 0, stencilAspect = 0;
+    if (da.texture && ![(id)da.texture isKindOfClass:[NVMTLTexture class]])
+        return [self nvmtlPassRefusal:@"depth attachment: texture is not owned by this Metal backend; pass refused"];
+    if (sa.texture && ![(id)sa.texture isKindOfClass:[NVMTLTexture class]])
+        return [self nvmtlPassRefusal:@"stencil attachment: texture is not owned by this Metal backend; pass refused"];
+    if (da.texture) {
+        depthTexture = (NVMTLTexture *)da.texture;
+        const char *why = NULL;
+        if (!nvmtl_ds_select(depthTexture, da.level, da.slice, da.depthPlane, NL, &depthSelection, &why))
+            return [self nvmtlPassRefusal:[NSString stringWithFormat:@"depth attachment: %s; pass refused", why ?: "invalid subresource"]];
+        if (nvmtl_depthfmt_public(depthTexture.pixelFormat, &depthViewFormat, &depthAspect) ||
+            !(depthAspect & VK_IMAGE_ASPECT_DEPTH_BIT) || depthViewFormat != depthSelection.image->fmt)
+            return [self nvmtlPassRefusal:@"depth attachment: pixel format or aspect does not match its backing image; pass refused"];
+    }
+    if (sa.texture) {
+        stencilTexture = (NVMTLTexture *)sa.texture;
+        const char *why = NULL;
+        if (!nvmtl_ds_select(stencilTexture, sa.level, sa.slice, sa.depthPlane, NL, &stencilSelection, &why))
+            return [self nvmtlPassRefusal:[NSString stringWithFormat:@"stencil attachment: %s; pass refused", why ?: "invalid subresource"]];
+        if (nvmtl_depthfmt_public(stencilTexture.pixelFormat, &stencilViewFormat, &stencilAspect) ||
+            !(stencilAspect & VK_IMAGE_ASPECT_STENCIL_BIT) || stencilViewFormat != stencilSelection.image->fmt)
+            return [self nvmtlPassRefusal:@"stencil attachment: pixel format or aspect does not match its backing image; pass refused"];
+    }
+    // Metal 4 can expose independent depth/stencil attachments, and this device may advertise Metal 4.
+    // NVK's render-pass model has one depth/stencil reference; paired Metal attachments therefore must select
+    // the same combined image subresource so both aspects can use one Vulkan image view.
+    if (da.texture && sa.texture) {
+        const BOOL combinedBacking = depthSelection.image && stencilSelection.image &&
+            depthSelection.image == stencilSelection.image && depthSelection.image->img &&
+            depthSelection.image->img == stencilSelection.image->img &&
+            (depthSelection.image->fmt == VK_FORMAT_D24_UNORM_S8_UINT ||
+             depthSelection.image->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT);
+        const BOOL sameSubresource = depthSelection.level == stencilSelection.level &&
+            depthSelection.slice == stencilSelection.slice && depthSelection.layers == stencilSelection.layers &&
+            depthSelection.samples == stencilSelection.samples;
+        if (!combinedBacking || !sameSubresource)
+            return [self nvmtlPassRefusal:@"depth/stencil attachments: independent backing images or subresources are not representable by NVK's shared depth/stencil view; pass refused"];
     }
     if (dtx) {
-        if (![(id)dtx isKindOfClass:[NVMTLTexture class]]) { nvlog("encoder: apps2 depth/stencil is a %s, not our texture — pass REFUSED", object_getClassName(dtx)); return NO; }
-        MTLRenderPassAttachmentDescriptor *which = da.texture ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
-        NVMTLTexture *dt = (NVMTLTexture *)dtx; uint32_t dw = 0, dh = 0;
+        NVMTLTexture *dt = da.texture ? depthTexture : stencilTexture;
         if (nvmtl_frame_trace_on()) _frameDepth = dt;
-        if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [dt nvi], 1, dt->_baseLevel + (uint32_t)which.level, dt->_baseSlice + (uint32_t)which.slice, NL, 0, 0, &_pass.dsview, &dw, &dh)) return NO;
-        {
-            MTLStoreAction dsa = da.storeAction, ssa = sa.storeAction;
-            BOOL dr = da.texture && da.resolveTexture && (dsa == MTLStoreActionMultisampleResolve || dsa == MTLStoreActionStoreAndMultisampleResolve || dsa == MTLStoreActionUnknown);
-            BOOL sr = sa.texture && sa.resolveTexture && (ssa == MTLStoreActionMultisampleResolve || ssa == MTLStoreActionStoreAndMultisampleResolve || ssa == MTLStoreActionUnknown);
-            id<MTLTexture> drx = dr ? da.resolveTexture : sr ? sa.resolveTexture : nil;
-            if (drx && [(id)drx isKindOfClass:[NVMTLTexture class]]) {
-                NVMTLTexture *r = (NVMTLTexture *)drx; uint32_t rw = 0, rh = 0;
-                if (nvmtl_frame_trace_on()) {
-                    _frameDepthResolve = r;
-                    if (!r->_surf) nvmtl_frame_private_invalidate(cb, _framePart, 0, r, "private_depth_resolve_untracked");
-                }
-                MTLRenderPassAttachmentDescriptor *rw_ = dr ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
-                if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 1, r->_baseLevel + (uint32_t)rw_.resolveLevel, r->_baseSlice + (uint32_t)rw_.resolveSlice, NL, 0, 0, &_pass.dresview, &rw, &rh)) return NO;
-                _pass.dres = [r nvi];
-                _pass.dresmode = dr ? 1u + (uint32_t)da.depthResolveFilter : 0u;
-                _pass.sresmode = sr ? 1u + (uint32_t)sa.stencilResolveFilter : 0u;
-                [cb->_resources addObject:r];
-            } else if (drx) { nvlog("encoder: par1 depth/stencil resolve texture is a %s, not our texture — pass REFUSED", object_getClassName(drx)); return NO; }
+        nvmtl_ds_selection source = da.texture ? depthSelection : stencilSelection;
+        uint32_t dw = 0, dh = 0;
+        if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, source.image, 1, source.level, source.slice, source.layers, 0, 0, &_pass.dsview, &dw, &dh)) return NO;
+
+        const MTLStoreAction depthAction = da.storeAction, stencilAction = sa.storeAction;
+        const BOOL depthResolveAction = depthAction == MTLStoreActionMultisampleResolve ||
+            depthAction == MTLStoreActionStoreAndMultisampleResolve;
+        const BOOL stencilResolveAction = stencilAction == MTLStoreActionMultisampleResolve ||
+            stencilAction == MTLStoreActionStoreAndMultisampleResolve;
+        if (da.texture && depthResolveAction && !da.resolveTexture)
+            return [self nvmtlPassRefusal:@"depth resolve: multisample resolve store action has no resolve texture; pass refused"];
+        if (sa.texture && stencilResolveAction && !sa.resolveTexture)
+            return [self nvmtlPassRefusal:@"stencil resolve: multisample resolve store action has no resolve texture; pass refused"];
+        const BOOL dr = da.texture && da.resolveTexture &&
+            (depthResolveAction || depthAction == MTLStoreActionUnknown);
+        const BOOL sr = sa.texture && sa.resolveTexture &&
+            (stencilResolveAction || stencilAction == MTLStoreActionUnknown);
+        if ((dr || sr) && source.samples <= 1)
+            return [self nvmtlPassRefusal:@"depth/stencil resolve: source attachment is not multisampled; pass refused"];
+
+        nvmtl_ds_selection depthResolve = {0}, stencilResolve = {0};
+        uint32_t depthResolveFormat = 0, depthResolveAspect = 0, stencilResolveFormat = 0, stencilResolveAspect = 0;
+        if (dr) {
+            if (![(id)da.resolveTexture isKindOfClass:[NVMTLTexture class]])
+                return [self nvmtlPassRefusal:@"depth resolve: texture is not owned by this Metal backend; pass refused"];
+            NVMTLTexture *rt = (NVMTLTexture *)da.resolveTexture; const char *why = NULL;
+            if (!nvmtl_ds_select(rt, da.resolveLevel, da.resolveSlice, da.resolveDepthPlane, NL, &depthResolve, &why))
+                return [self nvmtlPassRefusal:[NSString stringWithFormat:@"depth resolve: %s; pass refused", why ?: "invalid subresource"]];
+            if (nvmtl_depthfmt_public(rt.pixelFormat, &depthResolveFormat, &depthResolveAspect) ||
+                !(depthResolveAspect & VK_IMAGE_ASPECT_DEPTH_BIT) || depthResolveFormat != source.image->fmt ||
+                depthResolve.image->fmt != source.image->fmt || depthResolve.samples != 1 ||
+                depthResolve.width != source.width || depthResolve.height != source.height)
+                return [self nvmtlPassRefusal:@"depth resolve: target format, aspect, sample count, or dimensions are incompatible with the source; pass refused"];
         }
-        _pass.ds = [dt nvi];
+        if (sr) {
+            if (![(id)sa.resolveTexture isKindOfClass:[NVMTLTexture class]])
+                return [self nvmtlPassRefusal:@"stencil resolve: texture is not owned by this Metal backend; pass refused"];
+            NVMTLTexture *rt = (NVMTLTexture *)sa.resolveTexture; const char *why = NULL;
+            if (!nvmtl_ds_select(rt, sa.resolveLevel, sa.resolveSlice, sa.resolveDepthPlane, NL, &stencilResolve, &why))
+                return [self nvmtlPassRefusal:[NSString stringWithFormat:@"stencil resolve: %s; pass refused", why ?: "invalid subresource"]];
+            if (nvmtl_depthfmt_public(rt.pixelFormat, &stencilResolveFormat, &stencilResolveAspect) ||
+                !(stencilResolveAspect & VK_IMAGE_ASPECT_STENCIL_BIT) || stencilResolveFormat != source.image->fmt ||
+                stencilResolve.image->fmt != source.image->fmt || stencilResolve.samples != 1 ||
+                stencilResolve.width != source.width || stencilResolve.height != source.height)
+                return [self nvmtlPassRefusal:@"stencil resolve: target format, aspect, sample count, or dimensions are incompatible with the source; pass refused"];
+        }
+        if (dr && sr && (depthResolve.image != stencilResolve.image ||
+                         depthResolve.level != stencilResolve.level || depthResolve.slice != stencilResolve.slice ||
+                         depthResolve.layers != stencilResolve.layers || depthResolve.width != stencilResolve.width ||
+                         depthResolve.height != stencilResolve.height))
+            return [self nvmtlPassRefusal:@"depth/stencil resolve: simultaneous depth and stencil resolves must target one backing image and subresource; pass refused"];
+
+        if (dr || sr) {
+            nvmtl_ds_selection resolved = dr ? depthResolve : stencilResolve;
+            NVMTLTexture *resolveTexture = (NVMTLTexture *)(dr ? da.resolveTexture : sa.resolveTexture);
+            if (nvmtl_frame_trace_on()) {
+                _frameDepthResolve = resolveTexture;
+                if (!resolveTexture->_surf)
+                    nvmtl_frame_private_invalidate(cb, _framePart, 0, resolveTexture, "private_depth_resolve_untracked");
+            }
+            uint32_t rw = 0, rh = 0;
+            if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, resolved.image, 1, resolved.level, resolved.slice, resolved.layers,
+                                               0, 0, &_pass.dresview, &rw, &rh)) return NO;
+            _pass.dres = resolved.image;
+            _pass.dresmode = dr ? 1u + (uint32_t)da.depthResolveFilter : 0u;
+            _pass.sresmode = sr ? 1u + (uint32_t)sa.stencilResolveFilter : 0u;
+            [cb->_resources addObject:resolveTexture];
+        }
+
+        _pass.ds = source.image;
         if (nvmtl_hz_untracked_tex(dt)) _hzAttSkip |= 1u << 8;
-        _pass.ds_level = dt->_baseLevel + (uint32_t)which.level;
-        _pass.ds_layer = dt->_baseSlice + (uint32_t)which.slice;
-        if (sa.texture) [cb->_resources addObject:sa.texture];
+        _pass.ds_level = source.level;
+        _pass.ds_layer = source.slice;
+        [cb->_resources addObject:dt];
+        if (sa.texture && stencilTexture != dt) [cb->_resources addObject:stencilTexture];
         if (dw < w) w = dw;
         if (dh < h) h = dh;
         any = YES;
