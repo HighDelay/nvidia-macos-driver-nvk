@@ -36,6 +36,19 @@ python3 tools/metal_frame_trace.py frames.log > frames.jsonl
 python3 tools/metal_frame_trace.py --source probe frames.log > probe-frames.jsonl
 ```
 
+## Summarize refresh timing per head
+
+For an existing `postboot` capture directory, run the offline deadline summary with each head's verified panel rate:
+
+```sh
+python3 tools/metal_frame_deadline.py /path/to/postboot-capture \
+    --head-refresh 0=60 --head-refresh 1=60 > head-timing.json
+```
+
+The report groups physical swaps and latches by capture phase and display head. It summarizes copy-to-latch and swap-to-latch time, and joins the compositor output's IOSurface writer to its GPU completion when the capture contains one unambiguous match. The `estimated_late_over_one_refresh_count` field counts swap-to-latch intervals longer than one supplied panel period. This estimates extra refresh opportunities from recorded times and the panel rate. The kernel trace does not record a requested-vblank deadline.
+
+PTS counts come from the existing source-graph validator and stay as phase totals. They are not assigned to individual timing rows. P010 fence events and uploads are reported separately. A capture without the fence-trace setting cannot supply P010 wait duration.
+
 For a single window spanning two displays, capture one fixed layout at a time. To find where the secondary head loses the video input, select the decoder process and the KMS head from that capture:
 
 ```sh
