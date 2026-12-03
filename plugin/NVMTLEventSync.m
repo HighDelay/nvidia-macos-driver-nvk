@@ -1416,7 +1416,17 @@ static void nvmtl_ahead_kick(void) {
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
+    if (async) dispatch_once(&once, ^{
+        // WindowServer's compositor can synchronously wait for this worker
+        // to submit a part and publish its completed writes.
+        const char *process = getprogname();
+        dispatch_queue_attr_t attributes = DISPATCH_QUEUE_SERIAL;
+        if (process && !strcmp(process, "WindowServer")) {
+            attributes = dispatch_queue_attr_make_with_qos_class(
+                attributes, QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+        worker = dispatch_queue_create("nvmtl.execution", attributes);
+    });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pending_buffers.count) return;
