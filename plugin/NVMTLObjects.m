@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 
 void nvlog(const char *fmt, ...);
 void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropped by the repeat limiter
@@ -525,12 +526,12 @@ void nvmtl_compositor_wait_trace_gpu(uint64_t cbToken, uint64_t part, uint64_t s
                                      uint64_t waitEndMach, uint64_t waitApiTicks,
                                      uint32_t calls, uint32_t retries, int32_t vkResult) {
     os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
-        "event=gpu_wait pid=%{public}d tid=%{public}llu cb=%{public}llx part=%{public}llu submit_seq=%{public}llu submit_accepted_mach=%{public}llu wait_begin_mach=%{public}llu wait_end_mach=%{public}llu wait_api_ticks=%{public}llu calls=%{public}u retries=%{public}u vk_result=%{public}d",
+        "event=gpu_wait pid=%{public}d tid=%{public}llu cb=%{public}llx part=%{public}llu submit_seq=%{public}llu submit_accepted_mach=%{public}llu wait_begin_mach=%{public}llu wait_end_mach=%{public}llu wait_api_ticks=%{public}llu calls=%{public}u retries=%{public}u vk_result=%{public}d worker_qos=%{public}u",
         getpid(), (unsigned long long)nvmtl_compositor_wait_tid(), (unsigned long long)cbToken,
         (unsigned long long)part, (unsigned long long)submitSeq,
         (unsigned long long)submitAcceptedMach, (unsigned long long)waitBeginMach,
         (unsigned long long)waitEndMach, (unsigned long long)waitApiTicks,
-        calls, retries, vkResult);
+        calls, retries, vkResult, (unsigned)qos_class_self());
 }
 void nvmtl_compositor_wait_trace_p010_bind(uint64_t cbToken, uint32_t sid, uint32_t seed) {
     os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
