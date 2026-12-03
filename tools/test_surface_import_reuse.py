@@ -90,6 +90,34 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(!nvmtl_vram_keep_get(1,&surfaces[1],1,0,&b,&born));
     assert(b.map==(void *)0x40000 && b.size==8192);
     nvmtl_vram_keep_put(1,&surfaces[1],1,&b,born); drain(); assert(host_drops==1);
+    // Two live wrappers have separate imports. Their returns leave at most one
+    // parked owner; a late return cannot displace the younger import.
+    for (unsigned newer_first = 0; newer_first < 2; newer_first++) {
+        assert(!nvmtl_vram_keep_get(0, &surfaces[2], 0, 4096, &b, &born));
+        now++;
+        assert(!nvmtl_vram_keep_get(0, &surfaces[2], 0, 4096, &other, &other_born));
+        assert(b.buf != other.buf);
+        void *newer = other.buf;
+        unsigned old_drops = drops;
+        if (newer_first) nvmtl_vram_keep_put(0, &surfaces[2], 0, &other, other_born);
+        nvmtl_vram_keep_put(0, &surfaces[2], 0, &b, born);
+        if (!newer_first) nvmtl_vram_keep_put(0, &surfaces[2], 0, &other, other_born);
+        assert(!b.buf && !other.buf && drops == old_drops + 1);
+        assert(g_vram_kept_n == 1 && g_vram_kept_bytes == 4096 && surfaces[2].refs == 2);
+        assert(!nvmtl_vram_keep_get(0, &surfaces[2], 0, 4096, &b, &born));
+        assert(b.buf == newer && born == other_born && surfaces[2].refs == 1);
+        nvmtl_vram_keep_put(0, &surfaces[2], 0, &b, born);
+        drain();
+    }
+    // The currently locked span is still checked by the host-page copy path.
+    b = (nvk_buffer){.buf=(void *)0x1234, .map=(void *)0x40000, .size=4096}; born = now;
+    other = (nvk_buffer){.buf=(void *)0x1235, .map=(void *)0x50000, .size=8192}; other_born = ++now;
+    nvmtl_vram_keep_put(1, &surfaces[2], 1, &other, other_born);
+    nvmtl_vram_keep_put(1, &surfaces[2], 1, &b, born);
+    assert(g_vram_kept_n == 1 && g_vram_kept_bytes == 8192);
+    assert(!nvmtl_vram_keep_get(1, &surfaces[2], 1, 0, &other, &other_born));
+    assert(other.map == (void *)0x50000);
+    nvmtl_vk_host_pages_drop(&other);
     // Size and entry limits independently evict the oldest parked import.
     for (unsigned i=0;i<3;i++) {
         assert(!nvmtl_vram_keep_get(0,&surfaces[i],0,600*1024,&b,&born));
@@ -114,7 +142,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (unsigned i=0;i<4;i++) assert(!pthread_create(&threads[i],NULL,worker,(void *)(uintptr_t)i));
     for (unsigned i=0;i<4;i++) assert(!pthread_join(threads[i],NULL));
     threaded=0; drain(); assert(scheduled);
-    puts("PASS: identity/plane/size isolation, import reuse, host accounting, byte/count bounds, expiry, ownership and 10000 concurrent transfers");
+    puts("PASS: identity, import reuse, duplicate returns, host accounting, budget, expiry and 10000 concurrent transfers");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix='nvmtl-import-reuse-') as tmp:

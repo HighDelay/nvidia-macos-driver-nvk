@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <math.h>
@@ -9802,77 +9803,50 @@ static void nvmtl_copy_from_surface(void *dst, const void *src, size_t n)
 // A kept import also keeps the surface's pages wired, so the bytes kept per process are capped (NVMTL_HOST_PAGES_MB,
 // default 256, 0 = never keep); past the cap a copy imports and releases its pages as before.
 static _Atomic uint64_t g_host_pages_kept;
+static uint64_t g_host_pages_cap;
+static void nvmtl_host_pages_cap_init(void)
+{
+    const char *value = getenv("NVMTL_HOST_PAGES_MB");
+    if (!value || !*value) { g_host_pages_cap = 256ull << 20; return; }
+    char *end;
+    const long long mb = strtoll(value, &end, 10);
+    if (end != value && !*end && mb > 0 && (uint64_t)mb <= (UINT64_MAX >> 20))
+        g_host_pages_cap = (uint64_t)mb << 20;
+}
 static uint64_t nvmtl_host_pages_cap(void)
 {
-    static int64_t cap = -1;
-    if (cap < 0) { const char *e = getenv("NVMTL_HOST_PAGES_MB"); cap = (e && *e) ? (int64_t)atoll(e) << 20 : (int64_t)256 << 20; if (cap < 0) cap = 0; }
-    return (uint64_t)cap;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, nvmtl_host_pages_cap_init);
+    return g_host_pages_cap;
+}
+static bool nvmtl_host_pages_reserve(size_t bytes)
+{
+    const uint64_t cap = nvmtl_host_pages_cap();
+    if (bytes > cap) return false;
+    uint64_t kept = atomic_load_explicit(&g_host_pages_kept, memory_order_relaxed);
+    do {
+        if (kept > cap - bytes) return false;
+    } while (!atomic_compare_exchange_weak_explicit(&g_host_pages_kept, &kept, kept + bytes,
+                                                     memory_order_relaxed, memory_order_relaxed));
+    return true;
 }
 void nvmtl_vk_host_pages_drop(nvk_buffer *cache)
 {
     if (!cache) return;
-    if (cache->buf) { atomic_fetch_sub(&g_host_pages_kept, (uint64_t)cache->size); nvmtl_vk_buffer_destroy(cache); }
-    memset(cache, 0, sizeof *cache);
-}
-// NVMTL_HOST_PAGES_SHARE=1: wrappers of one surface share one import of its pages (nvmtl_import_cache.h). CoreAnimation
-// wraps the same surfaces in a new texture every frame and each new texture's private cache starts empty, so each frame
-// imported the pages again (two resource-manager calls each way). A lease is found by surface id, size and the cookie
-// the caller keeps in the surface, and by the address the pages are mapped at; it outlives its last user by two seconds.
-// OFF by default until it has been measured with screen capture running.
-#include "nvmtl_import_cache.h"
-static nvmtl_ic g_hp_ic;
-static pthread_mutex_t g_hp_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread struct { int set; uint32_t sid; uint64_t cookie; } t_hp_key;
-static __thread void *t_hp_leased;   // the buffer pointer of the lease this thread's current copy holds, else NULL
-void nvmtl_vk_host_pages_key(uint32_t sid, uint64_t cookie) { t_hp_key.set = cookie != 0; t_hp_key.sid = sid; t_hp_key.cookie = cookie; }
-static int nvmtl_hp_share_on(void)
-{
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_HOST_PAGES_SHARE"); on = e && e[0] == '1'; nvlog("host pages: shared leases %s (NVMTL_HOST_PAGES_SHARE=%s)", on ? "on" : "off", e ?: "unset"); }
-    return on;
-}
-static void nvmtl_hp_expire(void)
-{
-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
-    pthread_mutex_lock(&g_hp_lock);
-    const int n = nvmtl_ic_expire(&g_hp_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull, 0, gone, NVMTL_IC_SLOTS);
-    pthread_mutex_unlock(&g_hp_lock);
-    for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
-}
-/* 1 and *tmp filled when a lease serves these pages; 0 when the caller imports them itself. */
-static int nvmtl_hp_lease(void *base, size_t bytes, nvk_buffer *tmp)
-{
-    if (!t_hp_key.set || !nvmtl_hp_share_on() || bytes > (64u << 20)) return 0;
-    nvmtl_hp_expire();
-    pthread_mutex_lock(&g_hp_lock);
-    const int hit = nvmtl_ic_acquire(&g_hp_ic, t_hp_key.sid, bytes, t_hp_key.cookie, tmp, sizeof *tmp);
-    pthread_mutex_unlock(&g_hp_lock);
-    if (hit && tmp->map == base) { t_hp_leased = tmp->buf; return 1; }
-    if (hit) {   // the surface's pages moved under a live cookie: give the lease back and import afresh
-        unsigned char gone[NVMTL_IC_PAYLOAD];
-        pthread_mutex_lock(&g_hp_lock);
-        (void)nvmtl_ic_release(&g_hp_ic, (uintptr_t)tmp->buf, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gone);
-        pthread_mutex_unlock(&g_hp_lock);
+    if (cache->buf) {
+        const uint64_t bytes = cache->size;
+        nvmtl_vk_buffer_destroy(cache);
+        atomic_fetch_sub_explicit(&g_host_pages_kept, bytes, memory_order_relaxed);
     }
-    if (nvmtl_vk_buffer_import_host(base, bytes, tmp)) { memset(tmp, 0, sizeof *tmp); return 0; }
-    unsigned char evicted[NVMTL_IC_PAYLOAD]; uintptr_t evicted_id = 0;
-    pthread_mutex_lock(&g_hp_lock);
-    const int kept = nvmtl_ic_insert(&g_hp_ic, t_hp_key.sid, bytes, t_hp_key.cookie, (uintptr_t)tmp->buf, tmp, sizeof *tmp, evicted, &evicted_id);
-    pthread_mutex_unlock(&g_hp_lock);
-    if (evicted_id) { nvk_buffer b; memcpy(&b, evicted, sizeof b); nvmtl_vk_buffer_destroy(&b); }
-    if (kept) t_hp_leased = tmp->buf;
-    return 1;
+    memset(cache, 0, sizeof *cache);
 }
 static nvk_buffer *nvmtl_host_pages(nvk_buffer *cache, void *base, size_t bytes, nvk_buffer *tmp)
 {
-    if (nvmtl_hp_lease(base, bytes, tmp)) return tmp;
     if (cache && cache->buf && cache->map == base && cache->size == bytes) return cache;
     if (cache && cache->buf) nvmtl_vk_host_pages_drop(cache);   // the surface's pages moved or it was resized
-    nvk_buffer *b = tmp;
-    if (cache && atomic_fetch_add(&g_host_pages_kept, (uint64_t)bytes) + bytes <= nvmtl_host_pages_cap()) b = cache;
-    else if (cache) atomic_fetch_sub(&g_host_pages_kept, (uint64_t)bytes);
+    nvk_buffer *b = cache && nvmtl_host_pages_reserve(bytes) ? cache : tmp;
     if (nvmtl_vk_buffer_import_host(base, bytes, b)) {
-        if (b == cache) atomic_fetch_sub(&g_host_pages_kept, (uint64_t)bytes);
+        if (b == cache) atomic_fetch_sub_explicit(&g_host_pages_kept, bytes, memory_order_relaxed);
         memset(b, 0, sizeof *b); return NULL;
     }
     return b;
