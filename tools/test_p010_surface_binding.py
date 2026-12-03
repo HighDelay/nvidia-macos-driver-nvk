@@ -58,6 +58,7 @@ P010_HELPERS = [
     extract_function(OBJECTS, "static BOOL nvmtl_p010_already_current("),
     extract_function(OBJECTS, "static void nvmtl_p010_note_queued("),
     extract_function(OBJECTS, "static nvmtl_p010_upload_result nvmtl_p010_upload_locked("),
+    extract_function(OBJECTS, "static void nvmtl_p010_trace_binding("),
     extract_function(OBJECTS, "static nvmtl_p010_upload_result nvmtl_upload_p010_binding("),
 ]
 P010_HOST_IMPORT_CAP = next(
@@ -82,6 +83,7 @@ if "nvmtl_vk_image_write_host_pair_traced" not in legacy_pair_upload:
 fixture = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdatomic.h>
@@ -231,6 +233,18 @@ static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
 }
 
 static unsigned reuse_events;
+static unsigned binding_events;
+static bool binding_trace_enabled;
+static uint32_t binding_sid, binding_seed;
+static uint64_t binding_cb;
+static uint64_t nvmtl_global_trace_id(id cb) { assert(cb); return 19; }
+static bool nvmtl_compositor_wait_trace_enabled(void) { return binding_trace_enabled; }
+static void nvmtl_compositor_wait_trace_p010_bind(uint64_t cb, uint32_t sid, uint32_t seed) {
+    binding_events++;
+    binding_cb = cb;
+    binding_sid = sid;
+    binding_seed = seed;
+}
 static BOOL last_reuse_pair;
 static NSUInteger last_reuse_plane;
 static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOOL pair,
@@ -375,6 +389,7 @@ checks = r'''
 static void reset_counts(void) {
     sync_uploads=async_uploads=async_planes=pending_checks=legacy_pair_uploads=0;
     direct_uploads=mapping_requests=traced_uploads=frame_upload_events=0; mapped_import_size=0;
+    binding_events=0; binding_trace_enabled=false;
     memset(&last_upload_trace,0,sizeof last_upload_trace); last_frame_route[0]=0; last_frame_seed=0;
     submitted_images[0]=submitted_images[1]=NULL;
     direct_offsets[0]=direct_offsets[1]=direct_rows[0]=direct_rows[1]=0;
@@ -604,8 +619,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     Surface direct_uncertain_surface=make_surface(); mark_pool_frame(&direct_uncertain_surface);
     NVMTLTexture *direct_uncertain=make_texture(&direct_uncertain_surface,0,MTLPixelFormatR16Unorm,MTLTextureUsageShaderRead);
     reset_counts(); direct_result=NVMTL_SURFACE_UPLOAD_FAILED;
+    binding_trace_enabled=true;
     nvmtl_surface_in_for_cb(cb,direct_uncertain);
     assert(direct_uploads==1 && async_uploads==0 && sync_uploads==0 && !direct_uncertain->_surfSynced);
+    assert(binding_events==0);
     assert(direct_uncertain_surface.use_count==1 && quarantined_lease_context);
 
     Surface unknown_format_surface=make_surface(); unknown_format_surface.pixel_format=0x62616466u;
@@ -618,16 +635,21 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(async_uploads==1 && async_planes==2 && sync_uploads==0);
     assert(y->_surfSynced && uv->_surfSynced && y->_surfSeed==surface.seed && uv->_surfSeed==surface.seed);
     assert(y->_surfGen==20 && uv->_surfGen==21);
+    assert(binding_events==0);
+    binding_trace_enabled=true;
     reuse_events=0;
     nvmtl_surface_in_for_cb(cb,y);  // the second plane bind for this seed must deduplicate
     assert(async_uploads==1 && sync_uploads==0);
     assert(reuse_events==1 && last_reuse_pair);
+    assert(binding_events==1 && binding_cb==nvmtl_global_trace_id(cb) &&
+        binding_sid==surface.id && binding_seed==surface.seed);
 
     // A changed IOSurface seed queues a new snapshot and republishes both planes together.
     surface.seed++;
     nvmtl_surface_in_for_cb(cb,uv);
     assert(async_uploads==2 && async_planes==2 && sync_uploads==0);
     assert(y->_surfSeed==surface.seed && uv->_surfSeed==surface.seed);
+    assert(binding_events==2 && binding_seed==surface.seed);
     assert(y->_surfGen==20 && uv->_surfGen==21);
 
     // If one plane is already current, enqueue only the stale plane.

@@ -496,6 +496,48 @@ static unsigned long long nvmtl_global_trace_id(id o) {
     os_unfair_lock_unlock(&lock);
     return id;
 }
+/* Create the category handle at load so the disabled per-submit gate needs no lazy-init atomics or clocks. */
+static os_log_t g_compositor_wait_log;
+__attribute__((constructor)) static void nvmtl_compositor_wait_log_init(void) {
+    g_compositor_wait_log = os_log_create("org.nullmoth.nvmtl", "compositor-wait");
+}
+int nvmtl_compositor_wait_trace_enabled(void) {
+    const char *process = getprogname();
+    return process && !strcmp(process, "WindowServer") && g_compositor_wait_log &&
+        os_log_type_enabled(g_compositor_wait_log, OS_LOG_TYPE_DEBUG);
+}
+static uint64_t nvmtl_compositor_wait_tid(void) {
+    uint64_t tid = 0;
+    (void)pthread_threadid_np(NULL, &tid);
+    return tid;
+}
+void nvmtl_compositor_wait_trace_cpu(uint64_t cbToken, uint64_t entryMach,
+                                     uint64_t commitReturnMach, uint64_t waitEndMach,
+                                     const char *waitMode) {
+    os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+        "event=cpu_wait pid=%{public}d tid=%{public}llu cb=%{public}llx entry_mach=%{public}llu commit_return_mach=%{public}llu wait_end_mach=%{public}llu wait_mode=%{public}s",
+        getpid(), (unsigned long long)nvmtl_compositor_wait_tid(), (unsigned long long)cbToken,
+        (unsigned long long)entryMach, (unsigned long long)commitReturnMach,
+        (unsigned long long)waitEndMach, waitMode ?: "unknown");
+}
+void nvmtl_compositor_wait_trace_gpu(uint64_t cbToken, uint64_t part, uint64_t submitSeq,
+                                     uint64_t submitAcceptedMach, uint64_t waitBeginMach,
+                                     uint64_t waitEndMach, uint64_t waitApiTicks,
+                                     uint32_t calls, uint32_t retries, int32_t vkResult) {
+    os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+        "event=gpu_wait pid=%{public}d tid=%{public}llu cb=%{public}llx part=%{public}llu submit_seq=%{public}llu submit_accepted_mach=%{public}llu wait_begin_mach=%{public}llu wait_end_mach=%{public}llu wait_api_ticks=%{public}llu calls=%{public}u retries=%{public}u vk_result=%{public}d",
+        getpid(), (unsigned long long)nvmtl_compositor_wait_tid(), (unsigned long long)cbToken,
+        (unsigned long long)part, (unsigned long long)submitSeq,
+        (unsigned long long)submitAcceptedMach, (unsigned long long)waitBeginMach,
+        (unsigned long long)waitEndMach, (unsigned long long)waitApiTicks,
+        calls, retries, vkResult);
+}
+void nvmtl_compositor_wait_trace_p010_bind(uint64_t cbToken, uint32_t sid, uint32_t seed) {
+    os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+        "event=p010_bind t=%{public}llu pid=%{public}d tid=%{public}llu cb=%{public}llx sid=%{public}u seed=%{public}u bind=handled",
+        (unsigned long long)mach_absolute_time(), getpid(),
+        (unsigned long long)nvmtl_compositor_wait_tid(), (unsigned long long)cbToken, sid, seed);
+}
 @protocol NVMTLFunctionConstantInit
 - (instancetype)initWithName:(NSString *)name type:(NSUInteger)type index:(NSUInteger)index required:(BOOL)required;
 @end
@@ -3385,6 +3427,11 @@ static BOOL nvmtl_p010_already_current(NVMTLTexture *t, NVMTLTexture *companion,
     nvmtl_frame_p010_cache_use(t, seed, pair, "binding_cache", "reused");
     return YES;
 }
+static void nvmtl_p010_trace_binding(NVMTLCommandBuffer *cb, NVMTLTexture *texture, uint32_t seed) {
+    if (!nvmtl_compositor_wait_trace_enabled()) return;
+    nvmtl_compositor_wait_trace_p010_bind(nvmtl_global_trace_id(cb),
+                                         (uint32_t)IOSurfaceGetID(texture->_surf), seed);
+}
 static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     NVMTLTexture *root = nvmtl_p010_binding_root(t);
     if (!cb || !root || !root->_q || !nvmtl_surfin_import()) return NVMTL_P010_UPLOAD_FALLBACK;
@@ -3397,10 +3444,15 @@ static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb
     id firstLock = nvmtl_surface_sync(first);
     if (!second) {
         @synchronized (firstLock) {
-            if (nvmtl_p010_already_current(root, nil, NO, IOSurfaceGetSeed(root->_surf))) return NVMTL_P010_UPLOAD_HANDLED;
+            const uint32_t currentSeed = IOSurfaceGetSeed(root->_surf);
+            if (nvmtl_p010_already_current(root, nil, NO, currentSeed)) {
+                nvmtl_p010_trace_binding(cb, root, currentSeed);
+                return NVMTL_P010_UPLOAD_HANDLED;
+            }
             uint32_t seed = 0;
             if (IOSurfaceLock(root->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) return NVMTL_P010_UPLOAD_FALLBACK;
             nvmtl_p010_upload_result result = nvmtl_p010_upload_locked(cb, root, nil, seed);
+            if (result == NVMTL_P010_UPLOAD_HANDLED) nvmtl_p010_trace_binding(cb, root, seed);
             IOSurfaceUnlock(root->_surf, kIOSurfaceLockReadOnly, NULL);
             return result;
         }
@@ -3408,10 +3460,15 @@ static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb
     id secondLock = nvmtl_surface_sync(second);
     @synchronized (firstLock) {
         @synchronized (secondLock) {
-            if (nvmtl_p010_already_current(root, companion, YES, IOSurfaceGetSeed(root->_surf))) return NVMTL_P010_UPLOAD_HANDLED;
+            const uint32_t currentSeed = IOSurfaceGetSeed(root->_surf);
+            if (nvmtl_p010_already_current(root, companion, YES, currentSeed)) {
+                nvmtl_p010_trace_binding(cb, root, currentSeed);
+                return NVMTL_P010_UPLOAD_HANDLED;
+            }
             uint32_t seed = 0;
             if (IOSurfaceLock(root->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) return NVMTL_P010_UPLOAD_FALLBACK;
             nvmtl_p010_upload_result result = nvmtl_p010_upload_locked(cb, root, companion, seed);
+            if (result == NVMTL_P010_UPLOAD_HANDLED) nvmtl_p010_trace_binding(cb, root, seed);
             IOSurfaceUnlock(root->_surf, kIOSurfaceLockReadOnly, NULL);
             return result;
         }
@@ -9480,8 +9537,17 @@ static void nvmtl_late_present(void) {
 // page-off orders CPU captures. Keep the completion fallback when the kernel
 // does not accept the marks or NVMTL_WS_WAIT_COMPLETION requests it.
 - (BOOL)commitAndWaitUntilSubmitted {
+    const BOOL observe = nvmtl_compositor_wait_trace_enabled();
+    const uint64_t entryMach = observe ? mach_absolute_time() : 0;
     [self commit];
-    if (nvmtl_ws_waits_for_gpu_completion()) [self waitUntilCompleted]; else [self waitUntilScheduled];
+    const uint64_t commitReturnMach = observe ? mach_absolute_time() : 0;
+    const BOOL waitForCompletion = nvmtl_ws_waits_for_gpu_completion();
+    if (waitForCompletion) [self waitUntilCompleted]; else [self waitUntilScheduled];
+    if (observe) {
+        nvmtl_compositor_wait_trace_cpu(nvmtl_global_trace_id(self),
+            entryMach, commitReturnMach, mach_absolute_time(),
+            waitForCompletion ? "completed" : "scheduled");
+    }
     return self.status != MTLCommandBufferStatusError;
 }
 - (void)commit {

@@ -8934,6 +8934,7 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
 struct nvmtl_inflight {
     nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; uint64_t accounting_submitted;
     VkResult queue_submit_result; int queue_submit_attempted;
+    uint64_t compositor_cb_token, compositor_part, compositor_submit_accepted_mach;
 };
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
@@ -9065,11 +9066,25 @@ static int nvmtl_vk_upload_submit_wait_at(nvk_cmdbuf *c, const char *who, nvmtl_
 {
     return nvmtl_vk_submit_wait_context_at(c, who, trace);
 }
+static int nvmtl_vk_submit_begin_context_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who,
+                                            uint64_t cb_token, uint64_t part);
 int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+{
+    return nvmtl_vk_submit_begin_context_at(c, f, who, 0, 0);
+}
+int nvmtl_vk_submit_begin_observed_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who,
+                                      uint64_t cb_token, uint64_t part)
+{
+    return nvmtl_vk_submit_begin_context_at(c, f, who, cb_token, part);
+}
+static int nvmtl_vk_submit_begin_context_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who,
+                                            uint64_t cb_token, uint64_t part)
 {
     nvmtl_subwho_note(who, 0);
     g_last_submit_who = who;
     memset(f, 0, sizeof *f); f->c = c;
+    f->compositor_cb_token = cb_token;
+    f->compositor_part = part;
     uint64_t *const pt = f->pt;
     if (c && c->dead) return -3;   // made after the loss: nothing was recorded, nothing is in flight
     if (g_state != 1 || !c || !c->cb) return -2;
@@ -9128,6 +9143,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
         f->queue_submit_attempted = 1;
         result = pvkQueueSubmit(g_queue, 1, &si, fence);
     } else result = VK_ERROR_DEVICE_LOST;
+    if (result == VK_SUCCESS && f->compositor_cb_token)
+        f->compositor_submit_accepted_mach = mach_absolute_time();
     f->queue_submit_result = result;
     if (result != VK_SUCCESS) {
         g_state = -1;
@@ -9157,6 +9174,8 @@ static int nvmtl_vk_submit_finish_traced(nvmtl_inflight *f, nvmtl_p010_fence_con
     const long budget_ms = nvmtl_gpu_wait_budget_ms();
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VkResult wr; long waited_ms = 0, said_ms = 0; int timeout_giveup = 0;
+    uint64_t wait_begin_mach = 0, wait_end_mach = 0, wait_api_ticks = 0;
+    uint32_t wait_calls = 0;
     // A fence that is late is a GPU that is busy, not a GPU that is gone. Giving up at the budget used to disable the
     // backend for the rest of the process; in WindowServer every later command buffer was then refused and CoreDisplay
     // aborted the session, which is what three Macs on macOS 26 reported as a crash. The wait now runs on past the
@@ -9168,8 +9187,16 @@ static int nvmtl_vk_submit_finish_traced(nvmtl_inflight *f, nvmtl_p010_fence_con
     for (;;) {
         const long slice_ms = budget_ms < 250 ? 500 : budget_ms * 2;
         const uint64_t trace_before = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+        const uint64_t call_begin_mach = f->compositor_cb_token ? mach_absolute_time() : 0;
         wr = pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, (uint64_t)slice_ms * 1000 * 1000);
+        const uint64_t call_end_mach = f->compositor_cb_token ? mach_absolute_time() : 0;
         if (trace) nvmtl_fence_wait_measure_add(&trace->wait, trace_before, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+        if (f->compositor_cb_token) {
+            if (!wait_calls) wait_begin_mach = call_begin_mach;
+            wait_end_mach = call_end_mach;
+            wait_api_ticks += call_end_mach - call_begin_mach;
+            if (wait_calls != UINT32_MAX) wait_calls++;
+        }
         waited_ms = (long)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000000ull);
         if (wr != VK_TIMEOUT) break;
         if (g_state != 1) break;
@@ -9186,6 +9213,10 @@ static int nvmtl_vk_submit_finish_traced(nvmtl_inflight *f, nvmtl_p010_fence_con
     pt[5] = nvmtl_perf_now();
     atomic_fetch_add(&g_submit_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0);
     atomic_fetch_add(&g_submit_waits, 1);
+    if (wait_calls)
+        nvmtl_compositor_wait_trace_gpu(f->compositor_cb_token, f->compositor_part, c->fx_seq,
+            f->compositor_submit_accepted_mach, wait_begin_mach, wait_end_mach,
+            wait_api_ticks, wait_calls, wait_calls - 1, (int32_t)wr);
     if (waited_ms > g_slow_submit_ms) {
         g_slow_submit_ms = waited_ms;
         if (waited_ms >= 1000)

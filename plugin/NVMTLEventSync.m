@@ -1167,7 +1167,10 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         if (!f) return NO;
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
-        const int r = nvmtl_vk_submit_begin(&part->commands, f);
+        const int r = nvmtl_compositor_wait_trace_enabled()
+            ? nvmtl_vk_submit_begin_observed_at(&part->commands, f, __func__,
+                                               nvmtl_global_trace_id(self), submitPartIndex)
+            : nvmtl_vk_submit_begin(&part->commands, f);
         _nextSubmit++;
         if (r) {
             nvmtl_vk_inflight_free(f);
@@ -1250,7 +1253,13 @@ static void nvmtl_gsub_ahead_pass1(void) {
             nvmtl_prepare_submission_copies(part);
             for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
             nvmtl_inflight *f = nvmtl_vk_inflight_new();
-            result = f ? nvmtl_vk_submit_begin(&part->commands, f) : -1;
+            result = -1;
+            if (f) {
+                result = nvmtl_compositor_wait_trace_enabled()
+                    ? nvmtl_vk_submit_begin_observed_at(&part->commands, f, __func__,
+                                                       nvmtl_global_trace_id(self), _nextPart)
+                    : nvmtl_vk_submit_begin(&part->commands, f);
+            }
             if (result) nvmtl_vk_inflight_free(f);
             else {
                 part->inflight = f;

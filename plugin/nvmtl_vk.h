@@ -369,9 +369,22 @@ void nvmtl_vk_res2_stats(uint64_t out[5]);
 int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem);
 void nvmtl_vk_res3_stats(uint64_t out[6]);
 int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who);
+int  nvmtl_vk_submit_begin_observed_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who,
+                                        uint64_t cb_token, uint64_t part);
 #define nvmtl_vk_submit_wait(c) nvmtl_vk_submit_wait_at((c), __func__)
 #define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
 int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
+/* Silent unless WindowServer's compositor-wait DEBUG category is enabled. */
+int nvmtl_compositor_wait_trace_enabled(void);
+void nvmtl_compositor_wait_trace_cpu(uint64_t cb_token, uint64_t entry_mach,
+                                     uint64_t commit_return_mach, uint64_t wait_end_mach,
+                                     const char *wait_mode);
+void nvmtl_compositor_wait_trace_gpu(uint64_t cb_token, uint64_t part, uint64_t submit_seq,
+                                     uint64_t submit_accepted_mach, uint64_t wait_begin_mach,
+                                     uint64_t wait_end_mach, uint64_t wait_api_ticks,
+                                     uint32_t calls, uint32_t retries, int32_t vk_result);
+/* Call only after the category gate succeeds and the P010 bind is HANDLED. */
+void nvmtl_compositor_wait_trace_p010_bind(uint64_t cb_token, uint32_t sid, uint32_t seed);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);
 int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);
