@@ -58,6 +58,15 @@ static const char *nvmtl_frame_process(void) {
     });
     return name;
 }
+static os_log_t nvmtl_p010_upload_log(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create("org.nullmoth.nvmtl", "p010-upload");
+    });
+    return log;
+}
+
 static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
                                     nvmtl_surface_upload_plane plane, const char *route,
                                     const uint32_t generations[2],
@@ -65,11 +74,7 @@ static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
     const char *process = getprogname();
     if (!process || strcmp(process, "WindowServer")) return;
     const BOOL frameTraceOn = nvmtl_frame_trace_on();
-    static os_log_t uploadLog;
-    static dispatch_once_t uploadLogOnce;
-    dispatch_once(&uploadLogOnce, ^{
-        uploadLog = os_log_create("org.nullmoth.nvmtl", "p010-upload");
-    });
+    os_log_t uploadLog = nvmtl_p010_upload_log();
     const BOOL debugLogOn = os_log_type_enabled(uploadLog, OS_LOG_TYPE_DEBUG);
     if (!frameTraceOn && !debugLogOn) return;
     if (!nvmtl_p010_windowserver_texture(texture)) return;
@@ -90,6 +95,22 @@ static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
         nvmtl_surface_upload_plane_name(plane), route ?: "unknown", yGeneration, uvGeneration,
         stage ?: "unknown");
 }
+// These paths resolve a current backing without queuing a fresh P010 upload.
+static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOOL pair,
+                                       const char *route, const char *stage) {
+    const char *process = getprogname();
+    if (!process || strcmp(process, "WindowServer")) return;
+    os_log_t log = nvmtl_p010_upload_log();
+    if (!os_log_type_enabled(log, OS_LOG_TYPE_DEBUG) || !nvmtl_p010_windowserver_texture(texture)) return;
+    const nvmtl_surface_upload_plane plane = pair ? NVMTL_SURFACE_UPLOAD_PAIR :
+        (texture->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV);
+    os_log_with_type(log, OS_LOG_TYPE_DEBUG,
+        "NMFRAME event=p010_upload t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu sid=%{public}u seed=%{public}u plane=%{public}s route=%{public}s stage=%{public}s",
+        (unsigned long long)mach_absolute_time(), getpid(), process,
+        (unsigned long long)nvmtl_frame_session(), (unsigned)IOSurfaceGetID(texture->_surf), seed,
+        nvmtl_surface_upload_plane_name(plane), route, stage);
+}
+
 static uint64_t nvmtl_frame_cb_id(NVMTLCommandBuffer *cb) {
     if (!nvmtl_frame_trace_on() || !cb) return 0;
     uint64_t id = __atomic_load_n(&cb->_frameTraceCB, __ATOMIC_ACQUIRE);
@@ -2567,13 +2588,24 @@ static bool nvmtl_surfout_import(void) {
     if (!r->_surf) return;
     @synchronized (nvmtl_surface_sync(r)) {
     const uint32_t vgen = r->_vramOn && !r->_surfaceLinear.img ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
-    if (__atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE) && IOSurfaceGetSeed(r->_surf) == __atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE) && ((r->_vramOn && !r->_surfaceLinear.img) || vgen == r->_surfGen)) return;
+    if (__atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE)) {
+        const uint32_t syncedSeed = __atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE);
+        if (IOSurfaceGetSeed(r->_surf) == syncedSeed &&
+            ((r->_vramOn && !r->_surfaceLinear.img) || vgen == r->_surfGen)) {
+            nvmtl_frame_p010_cache_use(r, syncedSeed, NO, "surface_in_cache", "reused");
+            return;
+        }
+    }
     if (![r nvmtlSurfaceCopyable]) return;
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
       if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
-          if (r->_surfaceLinear.img && nvmtl_vk_copy_image(r->_q, &r->_surfaceLinear, 0, 0, &r->_i, 0, 0, r->_i.w, r->_i.h)) return;
+          const BOOL linearImageCopy = r->_surfaceLinear.img != VK_NULL_HANDLE;
+          if (linearImageCopy && nvmtl_vk_copy_image(r->_q, &r->_surfaceLinear, 0, 0, &r->_i, 0, 0, r->_i.w, r->_i.h)) return;
           r->_surfGen = vgen;
           __atomic_store_n(&r->_surfSeed, now, __ATOMIC_RELEASE); __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE); g_surfin_skip++;
+          nvmtl_frame_p010_cache_use(r, now, NO,
+                                    linearImageCopy ? "shared_vram_copy" : "shared_vram_reuse",
+                                    linearImageCopy ? "copied" : "reused");
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; } }
     uint32_t seed = 0;
@@ -3216,6 +3248,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
                                                           NVMTLTexture *companion, uint32_t seed) {
     NVMTLTexture *planes[2] = { t, NULL };
     uint32_t count = 1;
+    NVMTLTexture *reusedPlane = nil;
     const BOOL pair = companion && nvmtl_p010_windowserver_texture(companion) && companion->_surf == t->_surf &&
         companion->_plane != t->_plane && companion->_q == t->_q &&
         ![cb->_surfOverwrites containsObject:companion] && !nvmtl_surface_pending_write(cb, companion);
@@ -3224,10 +3257,20 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
         NVMTLTexture *uv = t->_plane == 1 ? t : companion;
         const BOOL yCurrent = nvmtl_p010_current(y, seed, nvmtl_vram_gen(t->_surf, 0));
         const BOOL uvCurrent = nvmtl_p010_current(uv, seed, nvmtl_vram_gen(t->_surf, 1));
-        if (yCurrent && uvCurrent) return NVMTL_P010_UPLOAD_HANDLED;
-        if (yCurrent || uvCurrent) planes[0] = yCurrent ? uv : y;
-        else { planes[0] = y; planes[1] = uv; count = 2; }
+        if (yCurrent && uvCurrent) {
+            nvmtl_frame_p010_cache_use(t, seed, YES, "binding_locked_cache", "reused");
+            return NVMTL_P010_UPLOAD_HANDLED;
+        }
+        if (yCurrent || uvCurrent) {
+            reusedPlane = yCurrent ? y : uv;
+            planes[0] = yCurrent ? uv : y;
+        } else {
+            planes[0] = y;
+            planes[1] = uv;
+            count = 2;
+        }
     } else if (nvmtl_p010_current(t, seed, nvmtl_vram_gen(t->_surf, (uint32_t)t->_plane))) {
+        nvmtl_frame_p010_cache_use(t, seed, NO, "binding_locked_cache", "reused");
         return NVMTL_P010_UPLOAD_HANDLED;
     }
     const uint32_t generations[2] = {
@@ -3326,16 +3369,21 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
         if (planes[i]->_vramOn && !planes[i]->_surfaceLinear.img)
             nvmtl_vram_tag_set(planes[i]->_surf, planes[i]->_plane, seed);
     nvmtl_p010_note_queued(count == 2, pool, mappingWarm, planes[0], seed);
+    if (reusedPlane)
+        nvmtl_frame_p010_cache_use(reusedPlane, seed, NO, "binding_partial_cache", "reused");
     return NVMTL_P010_UPLOAD_HANDLED;
 }
 static BOOL nvmtl_p010_already_current(NVMTLTexture *t, NVMTLTexture *companion, BOOL pair, uint32_t seed) {
     if (!t) return NO;
     const uint32_t generation = nvmtl_vram_gen(t->_surf, (uint32_t)t->_plane);
     if (!nvmtl_p010_current(t, seed, generation)) return NO;
-    if (!pair) return YES;
-    if (!companion) return NO;
-    const uint32_t companionGeneration = nvmtl_vram_gen(companion->_surf, (uint32_t)companion->_plane);
-    return nvmtl_p010_current(companion, seed, companionGeneration);
+    if (pair) {
+        if (!companion) return NO;
+        const uint32_t companionGeneration = nvmtl_vram_gen(companion->_surf, (uint32_t)companion->_plane);
+        if (!nvmtl_p010_current(companion, seed, companionGeneration)) return NO;
+    }
+    nvmtl_frame_p010_cache_use(t, seed, pair, "binding_cache", "reused");
+    return YES;
 }
 static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     NVMTLTexture *root = nvmtl_p010_binding_root(t);

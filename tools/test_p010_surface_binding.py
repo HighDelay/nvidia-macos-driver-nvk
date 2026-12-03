@@ -230,6 +230,18 @@ static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
     strlcpy(last_frame_route,route ? route : "",sizeof last_frame_route);
 }
 
+static unsigned reuse_events;
+static BOOL last_reuse_pair;
+static NSUInteger last_reuse_plane;
+static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOOL pair,
+                                       const char *route, const char *stage) {
+    assert(texture && seed == IOSurfaceGetSeed(texture->_surf));
+    assert(route && !strcmp(stage,"reused"));
+    reuse_events++;
+    last_reuse_pair=pair;
+    last_reuse_plane=texture->_plane;
+}
+
 @interface NVMTLCommandBuffer : NSObject {
 @public NSMutableSet *_surfOverwrites, *_pendingWrites;
 }
@@ -606,8 +618,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(async_uploads==1 && async_planes==2 && sync_uploads==0);
     assert(y->_surfSynced && uv->_surfSynced && y->_surfSeed==surface.seed && uv->_surfSeed==surface.seed);
     assert(y->_surfGen==20 && uv->_surfGen==21);
+    reuse_events=0;
     nvmtl_surface_in_for_cb(cb,y);  // the second plane bind for this seed must deduplicate
     assert(async_uploads==1 && sync_uploads==0);
+    assert(reuse_events==1 && last_reuse_pair);
 
     // A changed IOSurface seed queues a new snapshot and republishes both planes together.
     surface.seed++;
@@ -619,13 +633,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     // If one plane is already current, enqueue only the stale plane.
     uv->_surfSynced=NO;
     reset_counts();
+    reuse_events=0;
     nvmtl_surface_in_for_cb(cb,y);
     assert(async_uploads==1 && async_planes==1 && submitted_images[0]==(nvk_image *)&uv->_i);
+    assert(reuse_events==1 && !last_reuse_pair && last_reuse_plane==0);
     assert(y->_surfGen==20 && uv->_surfGen==21 && y->_surfSynced && uv->_surfSynced);
     y->_surfSynced=NO;
     reset_counts();
     nvmtl_surface_in_for_cb(cb,uv);
     assert(async_uploads==1 && async_planes==1 && submitted_images[0]==(nvk_image *)&y->_i);
+    assert(reuse_events==2 && !last_reuse_pair && last_reuse_plane==1);
     assert(y->_surfGen==20 && uv->_surfGen==21 && y->_surfSynced && uv->_surfSynced);
 
     // No matching companion uses a one-plane snapshot.

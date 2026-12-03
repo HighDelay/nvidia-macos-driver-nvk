@@ -31,6 +31,8 @@ def extract_function(source: str, signature: str) -> str:
         raise AssertionError(f"unterminated function: {signature}")
 
 
+logger = extract_function(SOURCE, "static os_log_t nvmtl_p010_upload_log(")
+cache = extract_function(SOURCE, "static void nvmtl_frame_p010_cache_use(")
 observer = extract_function(SOURCE, "static void nvmtl_frame_p010_upload(")
 queued = extract_function(SOURCE, "static void nvmtl_p010_note_queued(")
 legacy_pair = extract_function(SOURCE, "static BOOL nvmtl_upload_biplanar_pair(")
@@ -83,7 +85,9 @@ static void os_log_with_type(os_log_t log, os_log_type_t type, const char *forma
         (void)va_arg(args,unsigned long long); (void)va_arg(args,int); (void)va_arg(args,const char *);
         (void)va_arg(args,unsigned long long); last_sid=va_arg(args,unsigned); last_seed=va_arg(args,unsigned);
         last_plane=va_arg(args,const char *); last_route=va_arg(args,const char *);
-        last_y_generation=va_arg(args,unsigned); last_uv_generation=va_arg(args,unsigned);
+        if (strstr(format,"ygen=")) {
+            last_y_generation=va_arg(args,unsigned); last_uv_generation=va_arg(args,unsigned);
+        }
         if (log==(os_log_t)2 && type==OS_LOG_TYPE_DEBUG) last_stage=va_arg(args,const char *);
         va_end(args);
     }
@@ -140,14 +144,23 @@ int main(void) {
     assert(frame_events==1 && debug_events==oldEvents && generation_queries==oldQueries);
     assert(last_sid==surface.id && last_seed==9004 && !strcmp(last_plane,"pair") &&
            !strcmp(last_route,"legacy_pair") && last_y_generation==77 && last_uv_generation==88);
-    puts("PASS: disabled observer performs no P010/generation queries; DEBUG on/off and legacy opt-in preserve event paths");
+    nvmtl_frame_p010_cache_use(&texture, 9004, YES, "binding_cache", "reused");
+    assert(frame_events==1 && debug_events==oldEvents && generation_queries==oldQueries);
+    debug_category_enabled=1;
+    nvmtl_frame_p010_cache_use(&texture, 9004, YES, "binding_cache", "reused");
+    assert(frame_events==1 && debug_events==oldEvents+1 && generation_queries==oldQueries);
+    assert(!strcmp(last_plane,"pair") && !strcmp(last_stage,"reused") && last_seed==9004);
+    texture._plane=1;
+    nvmtl_frame_p010_cache_use(&texture, 9004, NO, "binding_partial_cache", "reused");
+    assert(debug_events==oldEvents+2 && !strcmp(last_plane,"uv") && generation_queries==oldQueries);
+    puts("PASS: gated upload and cache logging preserve the legacy events");
 }
 '''
 
 with tempfile.TemporaryDirectory() as temporary:
     test_source = Path(temporary) / "test.m"
     executable = Path(temporary) / "test"
-    test_source.write_text(fixture + "\n" + observer + "\n" + harness)
+    test_source.write_text("\n".join((fixture, logger, observer, cache, harness)))
     subprocess.run(
         ["clang", "-fobjc-arc", "-framework", "Foundation", str(test_source), "-o", str(executable)],
         check=True,
