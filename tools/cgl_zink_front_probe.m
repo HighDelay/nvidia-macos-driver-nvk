@@ -85,14 +85,16 @@ static void expect_back(unsigned color)
 int main(int argc, char **argv)
 {
    @autoreleasepool {
-      if (argc != 2) { fprintf(stderr,"usage: %s flush|finish|flush-apple|finish-apple|double|worker|noncurrent|other|apple-other|late-view\n",argv[0]); return 2; }
+      if (argc != 2) { fprintf(stderr,"usage: %s flush|finish|flush-apple|finish-apple|double|worker|noncurrent|other|apple-other|late-view|early-swap|shared-view|shared-view-immediate\n",argv[0]); return 2; }
       setvbuf(stdout,NULL,_IOLBF,0);
       if (!CGPreflightScreenCaptureAccess()) { puts("SKIP: screen-recording permission not granted"); return 77; }
       BOOL noncurrent = !strcmp(argv[1],"noncurrent") || !strcmp(argv[1],"other") || !strcmp(argv[1],"apple-other");
       BOOL other = !strcmp(argv[1],"other") || !strcmp(argv[1],"apple-other");
       BOOL apple = !strcmp(argv[1],"apple-other");
       BOOL late_view = !strcmp(argv[1],"late-view"), early_swap = !strcmp(argv[1],"early-swap");
-      BOOL doubled = !strcmp(argv[1],"double") || noncurrent || late_view || early_swap;
+      BOOL shared_immediate = !strcmp(argv[1],"shared-view-immediate");
+      BOOL shared_view = shared_immediate || !strcmp(argv[1],"shared-view");
+      BOOL doubled = !strcmp(argv[1],"double") || noncurrent || late_view || early_swap || shared_view;
       BOOL worker = !strcmp(argv[1],"worker");
       const char *selected_mode=getenv("NVKZINK_PRESENT");
       char *saved_mode=selected_mode?strdup(selected_mode):NULL;
@@ -138,6 +140,61 @@ int main(int argc, char **argv)
        * compositor check. With the repair, verify restoration before any
        * public GL adapter could lazily repair the Mesa binding itself. */
       void *(*mesa_current)(void)=dlsym(library,"nvk_zink_get_current");
+      if (shared_view) {
+         void (*set_observer)(nvk_zink_present_observer)=dlsym(library,"nvk_zink_set_present_observer");
+         CHECK(set_observer);
+         set_observer(observe);
+         GLint interval = !shared_immediate;
+         CHECK(CGLSetParameter(context.CGLContextObj,kCGLCPSwapInterval,&interval)==kCGLNoError);
+         draw(0,1); CHECK(present(context.CGLContextObj)); expect_window(window,0,1);
+         unsigned expected_native = 1;
+         CHECK(native_copies == expected_native);
+         /* Give both secondary views the same size, different from the main
+          * view. Resizing Zink can drop an import the carrier still caches. */
+         NSWindow *popup = [[NSWindow alloc] initWithContentRect:NSMakeRect(410,50,320,120)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+         popup.level = NSFloatingWindowLevel;
+         NSWindow *dialog = [[NSWindow alloc] initWithContentRect:NSMakeRect(410,250,320,120)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+         [popup orderFront:nil]; [dialog orderFront:nil]; pump();
+         /* A single CGL context can render two viewports in one event-loop turn. */
+         for (unsigned i = 0; i < 8; ++i) {
+            NSWindow *secondary = i % 2 ? dialog : popup;
+            BOOL main_first = !shared_immediate && i % 2 == 0;
+            unsigned main_left = (i + 3) % 6, main_right = (i + 4) % 6;
+            unsigned child_left = (i + 1) % 6, child_right = (i + 2) % 6;
+            if (main_first) {
+               context.view = view; [context update];
+               draw(main_left,main_right); CHECK(present(context.CGLContextObj));
+               ++expected_native;
+            }
+            context.view = secondary.contentView; [context update];
+            if (shared_immediate) {
+               interval = 0;
+               CHECK(CGLSetParameter(context.CGLContextObj,kCGLCPSwapInterval,&interval)==kCGLNoError);
+               draw(5,4); CHECK(present(context.CGLContextObj));
+               ++expected_native;
+            }
+            interval = 1;
+            CHECK(CGLSetParameter(context.CGLContextObj,kCGLCPSwapInterval,&interval)==kCGLNoError);
+            draw(child_left,child_right); CHECK(present(context.CGLContextObj));
+            if (shared_immediate && i < 2) expect_window(secondary,child_left,child_right);
+            if (!main_first) {
+               context.view = view; [context update];
+               interval = shared_immediate ? i % 2 : 1;
+               CHECK(CGLSetParameter(context.CGLContextObj,kCGLCPSwapInterval,&interval)==kCGLNoError);
+               draw(main_left,main_right); CHECK(present(context.CGLContextObj));
+               ++expected_native;
+            }
+            expect_window(window,main_left,main_right);
+            expect_window(secondary,child_left,child_right);
+            CHECK(native_copies == expected_native);
+         }
+         set_observer(NULL);
+         [dialog orderOut:nil]; [popup orderOut:nil]; [window orderOut:nil];
+         [NSOpenGLContext clearCurrentContext]; dlclose(library); free(saved_mode);
+         puts("PASS: one context presents to two windows across view switches"); return 0;
+      }
       if (early_swap) {
          void (*set_observer)(nvk_zink_present_observer)=dlsym(library,"nvk_zink_set_present_observer"); CHECK(set_observer);
          set_observer(observe); glViewport(0,0,320,160);

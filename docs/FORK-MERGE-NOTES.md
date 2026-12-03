@@ -2,6 +2,12 @@
 
 ## HighDelay NVK 3.0.5 integration
 
+The revision 3 source merge uses HighDelay main at [`ba557f12`](https://github.com/HighDelay/nvidia-macos-driver-nvk/commit/ba557f12).
+Keep the shared OpenGL popup and child-window fixes, uncapped Zink swaps,
+the matched DXVK 3.2 HUD pair and its provenance, and Apple add-on kext
+preservation in both kernel collection builds. Retain GeekAudio's localized
+installer prompts and the WindowServer execution queue priority change.
+
 The test merge uses the [3.0.5 release and update r2](https://github.com/HighDelay/nvidia-macos-driver-nvk/releases/tag/v3.0.5-nvk)
 as the package baseline and HighDelay main at `85661d44` for source.
 Preserve GeekAudio's private buffered scanout for eligible SDR heads. Route HDR
@@ -2135,15 +2141,15 @@ launcher setting is required.
 Keep the shared DXVK/VKD3D importer in
 `nvk/wine-macos/component_packages.py` and the symmetric archive/source inputs in
 `provider.py`. The developer bootstrap uses that same DXVK import path. Each
-component's records identify the verified archive and DLL pair. DXVK 3.2 comes
-from the official upstream archive. VKD3D imports its fork's patch and compiler
-records.
+component's records identify the verified archive and DLL pair. The patched
+DXVK 3.2 build restores the HUD texture's sampled view for swapchains that
+composite the HUD. VKD3D imports its fork's patch and compiler records.
 Preserve archive pins, source/patch/license verification, complete matched x64
 pairs and atomic provider staging. The default inherits existing pairs and records;
 explicit inputs must retain the DXVK shared-resource and VKD3D descriptor-set
-repairs. DXVK 3.2 incorporates the former upstream. Verify the official pair's
-hashes and source revision. Retain the patch record for 3.1.1 providers.
-This tooling cleanup does not require replacing an installed provider or release.
+repairs. DXVK 3.2 incorporates the former upstream. Keep the HUD patch, tested
+DLL hashes and build record together in the provider for future builds. The
+importer still recognizes the stock 3.2 and patched 3.1.1 archives for older builds.
 
 ## Native NVK runtime for Wine / DXVK
 

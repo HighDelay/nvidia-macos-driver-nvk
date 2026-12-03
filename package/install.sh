@@ -525,8 +525,8 @@ permanent_kext_path() {
 
 step "3. 测试内核集合"
 T=$(mktemp -d /var/tmp/nullmoth.XXXX) && [ -n "$T" ] && mkdir -p "$T/repo" || die "无法创建预检临时目录"
-# Preserve installed extensions outside the default repositories (for example
-# MacPorts macFUSE). Rebuilding only /Library/Extensions silently drops them.
+# Preserve extensions outside /Library/Extensions, including Apple add-ons
+# such as RemoteVirtualInterface and third-party kexts such as MacPorts macFUSE.
 # Use their permanent paths, not disposable preflight/staging copies.
 EXTERNAL_KEXT_ARGS=(); EXTERNAL_KEXT_IDS=""
 if [ -s "$KC" ]; then
@@ -534,8 +534,8 @@ if [ -s "$KC" ]; then
     || die "无法检查现有内核集合，不能保留外部扩展"
   while IFS=$'\t' read -r external_id external_version external_path external_rest; do
     case "$external_path" in *.kext) ;; *) continue;; esac
-    case "$external_path" in "$EXT"/*|/Library/Apple/System/Library/Extensions/*|/System/*) continue;; esac
-    printf '%s' "$external_id" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "Invalid external extension identity / 外部扩展的标识无效"
+    case "$external_path" in "$EXT"/*|/System/*) continue;; esac
+    printf '%s' "$external_id" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "外部扩展的标识无效"
     if [ "$AMD_PANEL_TOUCHED" = 1 ] && [ "$external_id" = com.nullmoth.NMGopFB ]; then continue; fi
     case "$external_id" in com.nullmoth.NVRM|com.nullmoth.NVAccel|com.nullmoth.NVRMFB|com.nullmoth.NVRMAGDC|com.nullmoth.NMIntelFB) continue;; esac
     permanent_path=$(permanent_kext_path "$external_id" "$external_version" "$external_path") \
