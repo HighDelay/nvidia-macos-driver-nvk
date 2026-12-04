@@ -894,7 +894,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static inline volatile SInt32 sFlipLatched[8] = {};
     IOReturn presentFlipRequest(NVRMFlipRequest *f, bool pureRequest);
     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut,
-                      bool pure = false, UInt64 cookie = 0, UInt32 sid = 0, UInt32 writer = 0, UInt64 traceFlip = 0, bool waitForLatch = false);
+                      bool pure = false, UInt64 cookie = 0, UInt32 sid = 0, UInt32 writer = 0, UInt64 traceFlip = 0, bool waitForLatch = false,
+                      int scanoutBpc = -1);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
@@ -1094,6 +1095,10 @@ public:
     bool fSurHomeWant30 = false;   // fSurHome's share of fScanWant30
     struct NvKmsKapiSurface *fRetiredSurf = nullptr;   // the home scanout in the format it is not shown in
     bool managesScanoutCopy() const { return (fHdrEnabled || fTenBitEnabled) && !fDviModeValidation; }
+    bool requiresScanoutCopy() const
+    {
+        return managesScanoutCopy() && (fHdrEnabled || fScan30 || fScanWant30 || fScanConsole);
+    }
     IOReturn copyScanout(const NVRMScanoutCopy &frame, NVRMScanoutCopyTrace *trace = nullptr);
     bool setScanout30(bool on, int *rc);
     bool promoteScanout();
@@ -2741,7 +2746,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     const bool hdr = hdrMode < 0 ? fHdrActive : hdrMode != 0;
     const IOIndex depth = modeDepth < 0 ? fModeDepth : modeDepth;
     const bool modeset = head.modeSetConfig.bActive && (head.flags.modeChanged || head.flags.activeChanged);
-    if (modeset && depth) {   // every mode set, so that a wake keeps the 10-bit link
+    if (modeset && (depth || (modeDepth < 0 && fScan30))) {   // keep the 10-bit link on wake
         head.modeSetConfig.colorBpc = 10;
         head.flags.colorBpcChanged = NV_TRUE;
     }
@@ -3708,6 +3713,9 @@ bool NVRMNVDAFramebuffer::applyMode()
     }
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     fModeSet = ok;
+    // Reusing the firmware mode may never call switchMode(). Arm the first
+    // accelerated frame while leaving the boot console in BGRA.
+    if (ok && maxDepth() && !fScanConsole && !fScan30) fScanWant30 = true;
     fCurShownKnown = false;   // the mode set named no cursor
     publishCursorGeometry(nullptr);
     publishFlipWait();
@@ -4722,7 +4730,9 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         return kIOReturnNotReady;
     }
     const bool want30 = hdr || (fTenBitEnabled && !fDviModeValidation);
-    const bool tenBit = want30 && (testOnly || (!fScanConsole && __atomic_load_n(&fHdrFrameReady, __ATOMIC_RELAXED)));
+    // An SDR modeset must still be usable when the link cannot carry 10 bpc.
+    // Try the implicit promotion separately on its first frame.
+    const bool tenBit = want30 && (hdr || depth);
     NvU32 pitch = 0;
     if (!nvrmKmsRasterValid(w, h) || !nvrmKmsRasterValid(m.timings.hVisible, m.timings.vVisible) ||
         !nvrmCheckedPitch(w, fPitchAlign, &pitch)) return kIOReturnBadArgument;
@@ -4755,7 +4765,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         lr->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE; lr->config.minPresentInterval = 1;
         lr->flags.surfaceChanged = lr->flags.srcXYChanged = lr->flags.srcWHChanged = lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
         nvrmUnownedHeadsOff(cfg);
-        if (fModeDepth) hr->flags.colorBpcChanged = NV_TRUE;   // back at depth 0 the link returns to NVKMS's own choice
+        if (fModeDepth || fScan30) hr->flags.colorBpcChanged = NV_TRUE;   // reset an old 10-bpc link on an SDR mode
         ok = submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, false, false, false, hdr ? 1 : 0, false, false, depth);
         FBLOG("switchMode 0x%x: %s %ux%u -> raster %ux%u @%u mHz pclk %u rotation 0x%x -> %u (flipResult %d)", (unsigned)id,
               commit ? "COMMIT" : "test", w, h, m.timings.hVisible, m.timings.vVisible, m.timings.refreshRate,
@@ -5591,12 +5601,12 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         r->handle = fMem;
         r->flags = (fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0u) |
                    (fHeadSlept ? NVRM_VRAM_SCANOUT_ASLEEP : 0u);
-        if (managed && !fSurActive && !fHidden && !fConsoleAperture) {
+        if (requiresScanoutCopy() && !fSurActive && !fHidden && !fConsoleAperture) {
             r->flags |= NVRM_VRAM_SCANOUT_MANAGED_COPY;
             if (fScan30 || fScanWant30) r->flags |= NVRM_VRAM_SCANOUT_COPY_ONLY;
             r->allocationCookie = fScanoutGeneration;
         }
-        if (fHdrEnabled && !__atomic_load_n(&fHdrFrameReady, __ATOMIC_ACQUIRE))
+        if (managesScanoutCopy() && !__atomic_load_n(&fHdrFrameReady, __ATOMIC_ACQUIRE))
             r->flags |= NVRM_VRAM_SCANOUT_REPORT_FRAME;
         // Asked once per frame: logging every answer was 92% of a 512 KiB Send-logs kernel log (1401 issue #16), about
         // 67 s of history. Log only when the answer changes.
@@ -5622,7 +5632,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         if (!gate.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted ||
             frame->handle != fMem || frame->width != fW || frame->height != fH || frame->pitch != fPitch)
             return kIOReturnNotReady;
-        if (fHdrEnabled) noteHdrFrame();
+        if (managesScanoutCopy()) noteHdrFrame();
         return kIOReturnSuccess;
     }
     if (functionName && functionName->isEqualTo(NVRM_GPUVA_FN_HANDLES)) {
@@ -5710,7 +5720,7 @@ bool NVRMNVDAFramebuffer::copyPresentSupported() const
 {
     // The buffered scanouts are X8R8G8B8 surfaces for one ordinary display head.
     return fCopyPresent && !fHidden && !fSurActive && !fSurBuilding &&
-        !fSurQuarantined && !managesScanoutCopy() && !fHdrActive && !fScan30;
+        !fSurQuarantined && !requiresScanoutCopy() && !fHdrActive && !fScan30;
 }
 
 bool NVRMNVDAFramebuffer::copyPresentReady()
@@ -6007,12 +6017,8 @@ bool NVRMNVDAFramebuffer::setScanout30(bool on, int *rc)
     }
     auto *old = fSurf;
     fSurf = fRetiredSurf;
-    // Zero is black in both formats; anything else is wrong in the other one until it is overwritten. Opaque BGRA black,
-    // 0xff000000, is blue 1008 of 1023 in X2B10G10R10, and a 30-bit desktop read as X8R8G8B8 is a rainbow. So the picture
-    // has to be gone before the flip latches. The caller's frame or the console's text follows.
-    nvu_zero_wide(fKva, (size_t)fPitch * fH);
-    __asm__ __volatile__("sfence" ::: "memory");
-    const bool ok = flipToMemory(nullptr, 0, 0, 0, rc, true, 0, 0, 0, 0, true);
+    const int bpc = on || fHdrActive ? 10 : 0;
+    const bool ok = flipToMemory(nullptr, 0, 0, 0, rc, true, 0, 0, 0, 0, true, bpc);
     if (ok) {
         fScan30 = on;
         fRetiredSurf = old;
@@ -6141,7 +6147,7 @@ IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRe
 
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie,
-                                   UInt32 sid, UInt32 writer, UInt64 traceFlip, bool waitForLatch)
+                                   UInt32 sid, UInt32 writer, UInt64 traceFlip, bool waitForLatch, int scanoutBpc)
 {
     // presentFlipRequest holds the display gate through submission and result classification.
     if (fStandby || fSubmissionFaulted) return false;
@@ -6225,13 +6231,18 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
     cfg->headsMask = 1u << fHead;
     struct NvKmsKapiHeadRequestedConfig *hr = &cfg->headRequestedConfig[fHead];
-    nvrmHeadConfigBaseline(hr);
+    const bool transition = scanoutBpc >= 0;
+    nvrmHeadConfigBaseline(hr, transition && !fHdrActive && fGammaOn && fGamma ? olutFromGamma() : nullptr);
     hr->modeSetConfig.bActive = NV_TRUE;
     hr->modeSetConfig.numDisplays = 1;
     hr->modeSetConfig.displays[0] = fDisplay;
     hr->modeSetConfig.mode = fMode;
-    if (!pure) hr->flags.activeChanged = hr->flags.displaysChanged = hr->flags.modeChanged = NV_TRUE;
-    const bool lean = pure && gFlipLean;
+    if (!pure || transition) hr->flags.activeChanged = hr->flags.displaysChanged = hr->flags.modeChanged = NV_TRUE;
+    if (transition) {
+        hr->modeSetConfig.colorBpc = fOutputBpc ? fOutputBpc : (NvU32)scanoutBpc;
+        hr->flags.colorBpcChanged = NV_TRUE;
+    }
+    const bool lean = pure && !transition && gFlipLean;
     if (lean) {
         hr->flags.olutFpNormScaleChanged = NV_FALSE;
         for (unsigned i = 0; i < NVKMS_KAPI_LAYER_MAX; i++) hr->layerRequestedConfig[i].flags.cscChanged = NV_FALSE;
@@ -6256,7 +6267,19 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         frameTrace.surface = surf;
         frameTracePtr = &frameTrace;
     }
-    NvBool ok = submitConfig(cfg, rep, NV_TRUE, false, false, !waitForLatch, -1, false, waitForLatch, -1, frameTracePtr);
+    NvBool ok = NV_TRUE;
+    if (transition) {
+        // Validate link depth and surface together before touching the visible
+        // aperture. Zero is black in both layouts while the new format latches.
+        ok = submitConfig(cfg, rep, NV_FALSE, false, false, false, -1, false, true, 0);
+        if (ok) {
+            nvu_zero_wide(fKva, (size_t)fPitch * fH);
+            __asm__ __volatile__("sfence" ::: "memory");
+            nvu_zero(rep, sizeof *rep);
+        }
+    }
+    if (ok) ok = submitConfig(cfg, rep, NV_TRUE, false, false, !waitForLatch, -1, false, waitForLatch,
+                              transition ? 0 : -1, frameTracePtr);
     if (pure) { const SInt64 us = (SInt64)((mach_absolute_time() - ft0) / 1000);
         OSAddAtomic64(us, &gFlipUsSum); OSAddAtomic64(1, &gFlipN); if (us > gFlipUsMax) gFlipUsMax = us; }
     // IN_PROGRESS on a refusal is the previous flip still on its way (submitConfig's late path, or NVKMS's own answer
