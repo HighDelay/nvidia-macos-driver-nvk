@@ -151,7 +151,8 @@ struct NVRMNVDAFramebuffer {
     NVRMHeadGateState &primaryGate() { return headGate; }
     bool fHidden = false, fSurActive = false, fSurBuilding = false;
     bool fSurQuarantined = false, fHdrActive = false, fScan30 = false;
-    bool managesScanoutCopy() const { return fHdrActive || fScan30; }
+    bool fScanWant30 = false;
+    bool requiresScanoutCopy() const { return fHdrActive || fScan30 || fScanWant30; }
     bool copyPresentSupported() const;
     bool rmGpuReady() { return true; }
     bool waitFlipDone(unsigned us) { assert(us == 0); return statusAvailable && !pending; }
@@ -216,7 +217,7 @@ int main() {
     NVRMCopyPresentRequest frame = {NVRM_COPY_PRESENT_ABI_VERSION, NV_IOP_FMT_BGRA, 2, 2, 12, pixels};
     NVRMNVDAFramebuffer unsupported(0);
     const auto unsupportedModes = {&NVRMNVDAFramebuffer::fHdrActive, &NVRMNVDAFramebuffer::fScan30,
-                                   &NVRMNVDAFramebuffer::fSurActive};
+                                   &NVRMNVDAFramebuffer::fSurActive, &NVRMNVDAFramebuffer::fScanWant30};
     for (auto mode : unsupportedModes) {
         unsupported.*mode = true;
         assert(unsupported.presentCopiedFrame(frame, nullptr, 0) == kIOReturnUnsupported);

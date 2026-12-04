@@ -21,7 +21,7 @@ assert fb.count('info->maxDepthIndex = maxDepth();') == 2 and fb.count('info->ma
 assert 'getPixelFormats() override { return maxDepth() ? kPixelFormats30 : kPixelFormats; }' in fb
 submit = method('NvBool NVRMNVDAFramebuffer::submitConfig(struct')
 assert 'const IOIndex depth = modeDepth < 0 ? fModeDepth : modeDepth;' in submit
-assert submit.index('if (modeset && depth)') < submit.index('if (fOutputBpc)')
+assert submit.index('if (modeset && (depth || (modeDepth < 0 && fScan30)))') < submit.index('if (fOutputBpc)')
 switch = method('IOReturn NVRMNVDAFramebuffer::switchMode(')
 assert 'hdr ? 1 : 0, false, false, depth);' in switch
 assert switch.count('fModeDepth = ') == 1
