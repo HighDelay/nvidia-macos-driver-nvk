@@ -1835,6 +1835,9 @@ IOReturn NVRM::go(uint32_t pass)
             LOG("event locks created for the control device and the GPU");
             rm_write_registry_string(NULL, NULL, "RmMsg", ":", 1);
             rm_write_registry_dword(NULL, NULL, "ResmanDebugLevel", 0);
+            // Let RM fail the first timed-out RPC when the GSP heartbeat is dead.
+            // Apply the default before nvregdwords so an explicit override still wins.
+            rm_write_registry_dword(NULL, NULL, "RmGspTimeoutClassification", 1);
             {   // NVIDIA's registry options, as NVreg_RegistryDwords: nvregdwords=Key=Value;Key2=Value2
                 static char regdw[256];
                 if (PE_parse_boot_argn("nvregdwords", regdw, sizeof regdw) && regdw[0]) {
