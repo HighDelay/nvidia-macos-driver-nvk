@@ -137,7 +137,7 @@ struct FB {
     IODetailedTimingInformationV2 fDT[8]{};
 
     bool managesScanoutCopy() const { return (fHdrEnabled || fTenBitEnabled) && !fDviModeValidation; }
-    int maxDepth() { return fTenBitEnabled && !fDviModeValidation && !fSurActive ? 1 : 0; }
+    int maxDepth() { return fTenBitEnabled && !fSdrRgbLimited && !fDviModeValidation && !fSurActive ? 1 : 0; }
 ROUTE
     bool rmGpuReady() { return gpuReady; }
     bool hdrAllowed() { return fHdrEnabled && !fDviModeValidation; }

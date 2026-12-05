@@ -63,9 +63,8 @@ boost() {
 }
 mkdir -p "$OUT/kexts" "$OUT/userland"
 step nvrm   env NVRM_PRISTINE_OGKM="$PRISTINE" bash "$HERE/build/build_nvrm.sh" "$HERE/kexts/NVRM" "$OGKM" "$OUT/kexts/nvrm"
-# The framebuffer build defaults to the generic CPU-copy path. Callers may
-# opt into a hardware-specific build-time default without changing that source
-# default, for example with NM_FB_DEFS=-DNVRM_COPY_GPU_DEFAULT=1.
+# Buffered GPU copy is automatic only on the validated RTX 3080 PCI ID.
+# NM_FB_DEFS=-DNVRM_COPY_GPU_DEFAULT=0 disables it. Value 1 forces the provider.
 step fb     env OGKM="$OGKM" FB_DEFS="${NM_FB_DEFS:-}" bash "$HERE/build/fb_build.sh" "$HERE/kexts" "$OUT/kexts/fb"
 step accel  accel
 step agdc   bash "$HERE/build/build_agdc.sh" "$HERE/kexts/NVRMAGDC" "$OUT/kexts/agdc"

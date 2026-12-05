@@ -1,8 +1,11 @@
 # NVRMFB GPU scanout-copy validation
 
-The generic framebuffer build keeps `NVRM_COPY_GPU_DEFAULT` at `0`. This
-preserves its CPU-copy default. For the RTX 3080 dual-display scanout test,
-build the test NVRMFB with the GPU-copy provider enabled explicitly:
+With `nvrmfbcopyflip=1`, the generic build advertises GPU copy on NVIDIA
+10de:2206 (RTX 3080). Other or unidentified devices retain CPU copy.
+`NVRM_COPY_GPU_DEFAULT=2` selects this policy. Value `0` disables the provider
+and `1` permits it regardless of PCI ID. The runtime switch can disable copy
+only after the provider is advertised. Pitch, allocation and fault checks
+still apply. To force the provider in a test build, run
 
 ```sh
 OGKM=/path/to/open-gpu-kernel-modules-620.70.06 \
@@ -52,3 +55,8 @@ during live presentation. A route switch of `1` with counters that remain
 zero does not establish that the GPU path ran. Check the framebuffer provider
 property, loaded NVRMFB UUID, matching display heads, and copy counter deltas
 before interpreting frame-trace coverage.
+
+For each framebuffer, `NVRMLastModeLinkBpc` in IORegistry records the NVKMS
+link depth at the last successful mode commit. An absent value is unknown.
+Compare this with the scanout format separately. A 10-bit source or desktop
+does not establish the physical link depth.
