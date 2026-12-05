@@ -101,6 +101,7 @@ extern "C" {
 #define NVRM_COPY_GPU_DEFAULT 0
 #endif
 #include "nvrm-dvi-modes.h"
+#include "nvrm-sdr-depth.h"
 
 // Surfaces may use half of a resizable BAR1 (>= 4 GB) and three quarters of a smaller one. WAS: a fixed 192 MB below
 // 4 GB, which is 3/4 of the 256 MB firmware window but left a 512 MB or 1 GB BAR1 no better off (issue #27).
@@ -1120,7 +1121,8 @@ public:
     void close() override;
     // Depth 1 is the same raster in 30-bit colour, offered with nvfb10bit=1.
     IOIndex fModeDepth = 0, fSurHomeDepth = 0;
-    IOIndex maxDepth() const { return fTenBitEnabled && !fDviModeValidation && !surroundActive() ? 1 : 0; }
+    bool fSdrRgbLimited = false;
+    IOIndex maxDepth() const { return fTenBitEnabled && !fSdrRgbLimited && !fDviModeValidation && !surroundActive() ? 1 : 0; }
 };
 OSDefineMetaClassAndStructors(NVRMNVDAFramebuffer, IOFramebuffer)
 static bool nvrmCopyFrameTraceVersionValid(const NVRMCopyFrameTrace *trace)
@@ -2232,6 +2234,8 @@ static bool nvrmEdidSerialString(const NvU8 *edid, char *out, unsigned outSize)
 }
 void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
 {
+    if (size != fEdidSize || (size && memcmp(fEdid, src, size)))
+        removeProperty("NVRMLastModeLinkBpc");
     fEdidSize = (NvU16)(size > sizeof fEdid ? sizeof fEdid : size);
     nvu_copy(fEdid, src, fEdidSize);
     char name[14];
@@ -2254,6 +2258,13 @@ void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
         nvrmDdcFastBrightnessRead(fEdid, fEdidSize, gDpy[fIndex].hdaConnectorType);
     const UInt32 generation = fastBrightness ? __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED) : 0;
     __atomic_store_n(&fDdcFastReadGeneration, generation, __ATOMIC_RELEASE);
+    // Re-evaluate on sink replacement. Do not override explicit link policy or HDR.
+    fSdrRgbLimited = fTenBitEnabled && size == fEdidSize && !fHdrEnabled && !fOutputBpc && fOutputFormat == kNvrmColorFormatAuto &&
+                     nvrmSdrRgbLimited(fEdid, fEdidSize);
+    if (fTenBitEnabled && fSdrRgbLimited) {
+        fScanWant30 = fScanDemoted = false;
+        FBLOG("fb%u: sink does not advertise SDR RGB10, retaining automatic link depth", fIndex);
+    }
     nvrmEdidPanelSizeMm(fEdid, fEdidSize, &fEdidMmW, &fEdidMmH);
     fHdrCapable = fHdrEnabled && nvrmEdidHdrPq(fEdid, fEdidSize);
     fVrrMinHz = fVrrMaxHz = 0;
@@ -2400,6 +2411,8 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         fb->fEdidSize = 0;
                         fb->removeProperty("NVRMDisplayProductName");
                         fb->removeProperty("NVRMDisplayEDIDIdentity");
+                        fb->fSdrRgbLimited = false;
+                        fb->removeProperty("NVRMLastModeLinkBpc");
                         fb->clearDisplayAudioProperties();
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
                     }
@@ -2460,6 +2473,8 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             fb->fEdidSize = 0;
             fb->removeProperty("NVRMDisplayProductName");
             fb->removeProperty("NVRMDisplayEDIDIdentity");
+            fb->fSdrRgbLimited = false;
+            fb->removeProperty("NVRMLastModeLinkBpc");
             fb->clearDisplayAudioProperties();
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
         }
@@ -2801,7 +2816,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     const bool hdr = hdrMode < 0 ? fHdrActive : hdrMode != 0;
     const IOIndex depth = modeDepth < 0 ? fModeDepth : modeDepth;
     const bool modeset = head.modeSetConfig.bActive && (head.flags.modeChanged || head.flags.activeChanged);
-    if (modeset && (depth || (modeDepth < 0 && fScan30))) {   // keep the 10-bit link on wake
+    if (modeset && !fSdrRgbLimited && (depth || (modeDepth < 0 && fScan30))) {   // keep the 10-bit link on wake
         head.modeSetConfig.colorBpc = 10;
         head.flags.colorBpcChanged = NV_TRUE;
     }
@@ -2933,6 +2948,25 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         return NV_FALSE;
     }
     if (cursorOnly) return NV_TRUE;
+    if (modeset || head.flags.colorBpcChanged || head.flags.displaysChanged || head.flags.activeChanged) {
+        // Query only successful mode commits. Neither requested bpc, EDID nor
+        // the storage format describes the link NVKMS actually programmed.
+        removeProperty("NVRMLastModeLinkBpc");
+        if (!surround && head.modeSetConfig.bActive && head.modeSetConfig.numDisplays == 1 &&
+            head.modeSetConfig.displays[0] == fDisplay) {
+            IOService *rm = getProvider();
+            while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0) rm = rm->getProvider();
+            const OSSymbol *fn = OSSymbol::withCString("nvReadLinkBpc");
+            NvU32 bpc = 0;
+            if (rm && fn && rm->callPlatformFunction(fn, false, fDev, &fDisplay, &fHead, &bpc)
+                      == kIOReturnSuccess && bpc) {
+                setProperty("NVRMLastModeLinkBpc", (unsigned long long)bpc, 32);
+                FBLOG("link head %u display 0x%x: requested %u bpc, current %u bpc",
+                      fHead, fDisplay, head.modeSetConfig.colorBpc, bpc);
+            }
+            if (fn) fn->release();
+        }
+    }
     fSubmissionHeads = submissionHeads;
     if (!tracked) { fSubmissionSeen = false; return NV_TRUE; }
     if (traceHeads && frameTrace && frameTrace->flip) {
@@ -4784,7 +4818,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         fHdrModeDeferred = true;   // macOS would draw 30-bit pixels into the boot screen's BGRA scanout
         return kIOReturnNotReady;
     }
-    const bool want30 = hdr || (fTenBitEnabled && !fDviModeValidation && (depth || !fL10rFlipEnabled));
+    const bool want30 = hdr || (fTenBitEnabled && !fSdrRgbLimited && !fDviModeValidation && (depth || !fL10rFlipEnabled));
     // An SDR modeset must still be usable when the link cannot carry 10 bpc.
     // Try the implicit promotion separately on its first frame.
     const bool tenBit = want30 && (hdr || depth);
@@ -5062,7 +5096,7 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
         r.supportedColorimetryModes |= kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
         r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10;
     }
-    if (!grouped && !fDviModeValidation && (fTenBitEnabled || hdrAllowed()))
+    if (!grouped && !fDviModeValidation && ((fTenBitEnabled && !fSdrRgbLimited) || hdrAllowed()))
         r.supportedBitsPerColorComponent |= kIORangeBitsPerColorComponent10;
     OSData *g = OSData::withBytes(&r, sizeof r);
     if (g) { setProperty(kIOFBTimingRangeKey, g); g->release(); }
@@ -5656,6 +5690,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
                     ++fScanoutGeneration;
                 }
             }
+            removeProperty("NVRMLastModeLinkBpc");
             if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
             fSysSlept = true;                            // the next power-on is a system wake (familyDidWake)
             FBLOG("GPU going to standby: head %u off with it", fHead);
@@ -6200,7 +6235,7 @@ void NVRMNVDAFramebuffer::restorePromotion()
     if (!primary.valid() || OSAddAtomic(0, &fStopping) || !fScanConsole) return;
     fScanConsole = false;
     ++fScanoutGeneration;
-    fScanWant30 = fScanDemoted && !fScan30;
+    fScanWant30 = fScanDemoted && !fScan30 && !fSdrRgbLimited;
     fScanDemoted = false;
 }
 
@@ -6644,11 +6679,12 @@ bool NVRMNVDAFramebuffer::setHeadPower(bool awake)
     if (!dpms || !fModeSet || !fSurf || fHeadSlept) return true;
     if (!rmGpuReady()) {   // NVRM already put the GPU in standby, and NVKMS turned every head off with it
         fHeadSlept = true;
+        removeProperty("NVRMLastModeLinkBpc");
         FBLOG("display sleep: GPU already in standby - NVKMS turned head %u off", fHead);
         return true;
     }
     const bool ok = headOff();
-    if (ok) fHeadSlept = true;
+    if (ok) { fHeadSlept = true; removeProperty("NVRMLastModeLinkBpc"); }
     FBLOG("display sleep: head %u off -> %s", fHead, ok ? "ok (monitor goes to standby)" : "FAILED (last frame stays)");
     return ok;
 }

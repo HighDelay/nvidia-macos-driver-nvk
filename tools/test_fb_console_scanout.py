@@ -124,6 +124,7 @@ struct FB {
     unsigned headDepth = 0, latchBlue = 0, latchStale = 0;
     void *fKva = pixels;
     UInt64 fMemBytes = sizeof pixels, fScanoutGeneration = 1;
+    bool fSdrRgbLimited = false;
     bool fHdrEnabled = true, fTenBitEnabled = false, fHdrFrameReady = false, fScanConsole = false;
     bool fL10rFlipEnabled = false;
     unsigned depth = 0;
