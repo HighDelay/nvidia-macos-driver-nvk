@@ -14,7 +14,8 @@ import stage_package
 
 source=(ROOT/'package/install.sh').read_text()
 options=source[source.index('INTEL_PANEL_CHOICE=ask'):source.index('\nKEXTS=')]
-step=source[source.index('# Optional WebKit helper lives'):source.index('\necho; echo "Done. Reboot now:')]
+start=source.index('# Optional WebKit helper lives')
+step=source[start:source.index('\necho; echo ',start)]
 
 
 class WebkitInstallerTests(unittest.TestCase):
@@ -54,15 +55,18 @@ SOURCE_PACKAGE="/original extracted package"
         self.assertIn('/original extracted package/Optional/NVWebKitFixup/NVWebKitFixup.kext',result.stdout)
         self.assertIn('EFI/OC/Kexts/',result.stdout)
         self.assertIn('hardware video decoding for supported codecs',result.stdout)
-        self.assertIn('MinKernel=24.0.0; MaxKernel=25.99.99',result.stdout)
+        self.assertIn('MinKernel=24.0.0',result.stdout)
+        self.assertIn('MaxKernel=25.99.99',result.stdout)
+        self.assertIn('若此启动配置加载 WhateverXe，请停用 NVWebKitFixup',result.stdout)
         self.assertNotIn('private package',result.stdout)
 
     def test_terminal_default_manual_and_skip(self):
         for answer in ('','m','invalid'):
             result,called=self.invoke(answer=answer);self.assertEqual(result.returncode,0,result.stderr)
-            self.assertIsNone(called);self.assertIn('Manual Safari WebGL helper setup',result.stdout)
+            self.assertIsNone(called);self.assertIn('Safari WebGL 辅助组件手动安装说明',result.stdout)
+            self.assertIn('[M]手动 / [a]自动 / [s]跳过 [M]',result.stdout)
         result,called=self.invoke(answer='s');self.assertIsNone(called)
-        self.assertIn('helper skipped',result.stdout);self.assertNotIn('Manual Safari',result.stdout)
+        self.assertIn('已跳过 Safari WebGL 辅助组件',result.stdout);self.assertNotIn('手动安装说明',result.stdout)
 
     def test_automatic_detection_and_explicit_target_preserve_spaces(self):
         for choice in (['--webkit-fixup=auto'],[]):
@@ -78,7 +82,7 @@ SOURCE_PACKAGE="/original extracted package"
         for name in ('efi.py','NVWebKitFixup.kext/Contents/MacOS/NVWebKitFixup','NVWebKitFixup.kext/Contents/_CodeSignature/CodeResources'):
             result,called=self.invoke('--webkit-fixup=auto','--efi-target','disk7s1',missing=name)
             self.assertEqual(result.returncode,0,result.stderr);self.assertIsNone(called)
-            self.assertIn('checksums do not cover',result.stdout)
+            self.assertIn('软件包校验和未覆盖 EFI 辅助组件',result.stdout)
 
     def test_explicit_skip_and_invalid_options(self):
         result,called=self.invoke('--webkit-fixup=skip');self.assertIsNone(called);self.assertEqual(result.returncode,0)
