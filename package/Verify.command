@@ -16,6 +16,8 @@ for bundle in NVMTLDriver.bundle NVKZinkGLDriver.bundle; do
     /usr/bin/codesign --verify --strict "$HERE/Library/GPUBundles/$bundle"
   fi
 done
+# The package no longer carries NVIDIAShared.bundle (NVIDIA's closed compiler libraries).
+[ ! -e "$HERE/Library/GPUBundles/NVIDIAShared.bundle" ] || { echo "STOP: the package carries NVIDIAShared.bundle"; exit 1; }
 /bin/bash "$HERE/nullmoth-runtime-check.sh" "$HERE" "$(sw_vers -productVersion)"
 RUNTIME="$HERE/Library/GPUBundles/nvmtl/zink"
 export NVKZINK_PRESENT=gpu NVKZINK_REQUIRE_GPU=1

@@ -49,15 +49,21 @@ while [ $# -gt 0 ]; do
   esac; shift
 done
 [ -n "$DEST" ] || { echo "usage: fw_fetch.sh --dest DIR [--run FILE] [--installed DIR]" >&2; exit 2; }
-T=""
-cleanup() { [ -z "$T" ] || rm -rf "$T"; }
+T=""; cpid=""
+cleanup() {
+  if [ -n "$cpid" ]; then
+    kill "$cpid" 2>/dev/null || true
+    wait "$cpid" 2>/dev/null || true
+  fi
+  [ -z "$T" ] || rm -rf "$T"
+}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 fail() {
   echo "   STOP: $*" >&2
   echo "   The GPU firmware comes from NVIDIA's own driver package and is not part of this download." >&2
-  echo "   To supply it by hand: download $URL_RUN" >&2
-  echo "   (SHA-256 $SHA_RUN), place NVIDIA-Linux-x86_64-$VER.run next to pkgroot and run the installer again." >&2
+  echo "   To supply it by hand: download $URL_RUN (SHA-256 $SHA_RUN)." >&2
+  echo "   Put NVIDIA-Linux-x86_64-$VER.run in Downloads, on a USB stick, or next to pkgroot." >&2
   echo "   You can also pass --run FILE directly to this helper." >&2
   rm -rf "$DEST/nvidia" 2>/dev/null
   exit 1
@@ -81,24 +87,48 @@ fi
 
 # 2./3. NVIDIA's package
 T=$(mktemp -d /var/tmp/nullmoth-fw.XXXXXX) && [ -d "$T" ] && chmod 700 "$T" || fail "cannot create a private folder"
+NAME="NVIDIA-Linux-x86_64-$VER.run"
 if [ -z "$RUN" ]; then
-  # a copy the user left beside the installer
-  for c in "$HERE/NVIDIA-Linux-x86_64-$VER.run" "$HERE/../NVIDIA-Linux-x86_64-$VER.run"; do [ -f "$c" ] && { RUN=$c; break; }; done
+  # A copy the user already has. 3.0 looked only beside the installer, so a Mac with no network and the file in
+  # Downloads or on the 1401 stick still stopped here (#644, #639). Each place is checked; only a copy that matches the
+  # pin is taken, so a wrong or half-downloaded file in one place does not hide a good one in another.
+  U=${SUDO_USER:-$(stat -f %Su /dev/console 2>/dev/null)}
+  UH=""; [ -n "$U" ] && [ "$U" != root ] && UH=$(dscl . -read "/Users/$U" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+  SEARCH=""; [ -n "${FW_TEST_PINS:-}" ] && SEARCH=${FW_TEST_SEARCH:-}   # tests only: no real folders
+  for c in ${SEARCH:+$SEARCH/$NAME $SEARCH/NullMoth/$NAME} "$HERE/$NAME" "$HERE/../$NAME" ${UH:+"$UH/Downloads/$NAME" "$UH/Desktop/$NAME"} "/Users/Shared/$NAME" \
+           /Volumes/*/"$NAME" /Volumes/*/NullMoth/"$NAME"; do
+    [ -f "$c" ] && [ ! -L "$c" ] || continue
+    if [ "$(sha_of "$c")" = "$SHA_RUN" ]; then RUN=$c; echo "   ok  found $c"; break; fi
+    echo "   NOTE $c does not match the pin (an older or unfinished download?); not used"
+  done
 fi
 if [ -n "$RUN" ]; then
   [ -f "$RUN" ] || fail "$RUN does not exist"
   cp "$RUN" "$T/driver.run" || fail "cannot read $RUN"
 else
   echo "   Downloading NVIDIA's $VER driver package (about 550 MB) for the GPU firmware / 正在从 NVIDIA 下载显卡固件所需的驱动归档（约 550 MB）"
-  downloaded=0
-  for attempt in 1 2 3 4; do
-    if curl -fL --proto "$CURL_PROTO" --tlsv1.2 --connect-timeout 20 --speed-time 40 --speed-limit 1024 \
-      --continue-at - -sS -o "$T/driver.run" "$URL_RUN"; then
-      downloaded=1
-      break
-    fi
+  # resumed where it stopped, up to eight times: a slow or dropping network finishes instead of restarting at 0
+  ok=0
+  # a progress line every 15 s: the download is silent otherwise, and the 1401 Mac app sat on "installing" for
+  # minutes with nothing moving (#598)
+  for i in 1 2 3 4 5 6 7 8; do
+    curl -fL --proto "$CURL_PROTO" --tlsv1.2 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -sS \
+         -C - -o "$T/driver.run" "$URL_RUN" &
+    cpid=$!
+    tick=0
+    while kill -0 "$cpid" 2>/dev/null; do
+      sleep 1; tick=$((tick + 1))
+      [ $((tick % 15)) = 0 ] && kill -0 "$cpid" 2>/dev/null || continue
+      have=$(stat -f %z "$T/driver.run" 2>/dev/null || echo 0)
+      echo "   downloaded $((have / 1048576)) MB of about 550 MB"
+    done
+    if wait "$cpid"; then ok=1; fi
+    cpid=""
+    [ "$ok" = 0 ] || break
+    echo "   the download stopped (try $i of 8); continuing it"
+    [ -n "${FW_TEST_PINS:-}" ] || sleep $((i * 3))
   done
-  [ "$downloaded" = 1 ] || fail "the download from download.nvidia.com failed (no network?)"
+  [ "$ok" = 1 ] || fail "the download from download.nvidia.com did not finish (no network, or it is blocked)"
 fi
 got=$(sha_of "$T/driver.run")
 [ "$got" = "$SHA_RUN" ] || fail "the driver package does not match its pinned SHA-256 (got $got)"

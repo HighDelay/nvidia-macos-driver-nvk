@@ -36,7 +36,7 @@ assert flip.index('submitConfig(cfg, rep, NV_FALSE') < flip.index('nvu_zero_wide
 assert flip.index('nvu_zero_wide(fKva') < flip.index('submitConfig(cfg, rep, NV_TRUE')
 assert 'commit < (testOnly ? 1 : 2)' in modeset
 assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
-assert 'if (!waitForLatch && gFlipLatch == 2 && !surround)' in fb
+assert 'if (!waitForLatch && nvrmFlipLatchMode(gFlipLatch, gFlipLatchAuto, flipWaitUs() * 800ull) == 2 && !surround)' in fb
 assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
 assert 'if (fScan30 || fScanWant30 || fScanConsole) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
 

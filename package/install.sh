@@ -230,7 +230,7 @@ CARD=""; for i in $NV_IDS; do case " $(echo $SUPPORTED_IDS) " in *" $i "*) CARD=
 # Every device id from 1E00 up is Turing or newer (TU102 is 1E02; Volta and older sit below it), which RM drives through GSP.
 # The list above names the GeForce/RTX ids measured so far; a Quadro T1200 laptop (1FBC) was refused as "older".
 [ -n "$CARD" ] || for i in $NV_IDS; do case $i in *[!0-9A-F]*|"") ;; *) [ $((16#$i)) -ge $((16#1E00)) ] && CARD=$i;; esac; done
-[ -n "$CARD" ] || die "这张 NVIDIA 显卡（设备 $(echo $NV_IDS)）早于本驱动支持的型号（RTX 20 / Turing 及更新型号）；macOS 会继续使用基本显示模式，未作任何更改"
+[ -n "$CARD" ] || die "这张 NVIDIA 显卡（设备 $(echo $NV_IDS)）早于本驱动支持的型号（Turing、GTX 16、RTX 20 及更新型号）；macOS 会继续使用基本显示模式，未作任何更改"
 ok "macOS ${v}，x86_64，已检测到 NVIDIA GPU"
 
 step "2. 软件包完整性检查"
@@ -258,6 +258,10 @@ VAR="$HERE/Library/NullMoth/kexts/$MAJ"
 bash "$HERE/sums_complete.sh" "$HERE" || die "软件包中存在未列入 SHA256SUMS 的文件：请重新下载软件包"
 [ -f "$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib" ] ||
   die "this package has no libnvencvt.dylib: re-download the complete package / 此软件包缺少视频编解码组件 libnvencvt.dylib：请重新下载完整包"
+# A plugin built without NVMTL_RELEASE reads request files in /tmp and writes frame dumps there. Refuse it before anything changes.
+PLUGBIN="$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+{ [ -f "$PLUGBIN" ] && LC_ALL=C grep -aq 'NVMTL_FLAVOR=release' "$PLUGBIN" && ! LC_ALL=C grep -aq 'NVMTL_FLAVOR=dev' "$PLUGBIN"; } || \
+  die "The graphics plugin is not a release build (NVMTL_FLAVOR=release) / 软件包内的图形插件不是发行版构建，请重新下载完整包"
 for target in 15 26; do
   [ -f "$HERE/Library/NullMoth/kexts/$target/NVAccel.kext/Contents/MacOS/NVAccel" ] && \
     [ -f "$HERE/Library/NullMoth/kexts/$target/NVAccel.kext/Contents/Info.plist" ] || die "此软件包缺少完整的 macOS $target 图形加速组件"
