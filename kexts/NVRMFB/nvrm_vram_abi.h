@@ -19,6 +19,8 @@
 #define NVRM_VRAM_SCANOUT_COPY_ONLY 0x8u // Route the next frame through the copy path.
 #define NVRM_VRAM_SCANOUT_ASLEEP 0x10u // The mapping is valid but this display head is asleep.
 
+#define NVRM_VRAM_SCANOUT_L10R_FLIP 0x20u // This 30-bit head accepts an l10r IOSurface directly.
+
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 
 struct NVRMVramRequest {

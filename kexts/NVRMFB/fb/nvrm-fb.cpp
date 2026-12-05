@@ -652,6 +652,13 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fHdrEnabled = false, fTenBitEnabled = false, fHdrCapable = false;
     bool fHdrActive = false, fScan30 = false;
     bool fHdrFrameReady = false, fHdrModeDeferred = false;
+    bool fL10rFlipEnabled = false;
+    bool canFlipL10r() const
+    {
+        return fL10rFlipEnabled && fModeSet && fScan30 && !fScanWant30 && !fScanConsole &&
+               fModeDepth && !fHdrActive && !fCurTransform && !fHeadSlept && !fDpyLost &&
+               !fConsoleAperture && !fSurActive && !fSurBuilding && !fHidden;
+    }
     NvU32 fOutputBpc = 0, fOutputFormat = 3, fOutputRange = 0;
     bool hdrAllowed() const { return fHdrEnabled && fHdrCapable && !fDviModeValidation; }
     IOReturn admitHdrMode();
@@ -830,7 +837,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     uint64_t vblPeriodAbs();
     thread_call_t fBars = nullptr;
     struct NVFlipEntry { struct NvKmsKapiMemory *mem; struct NvKmsKapiSurface *surf;
-                         unsigned w, h, pitch; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; };
+                         unsigned w, h, pitch; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; bool l10r; };
     NVFlipEntry fFlipCache[16] = {};
     IOSimpleLock *fFlipCacheLock = nullptr;
     unsigned    fFlipCacheN = 0, fFlipCount = 0, fFlipRejects = 0, fFlipEvict = 0;
@@ -896,10 +903,10 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool inSurroundMode(IODisplayModeID mode) const
         { return surroundActive() && mode == (IODisplayModeID)fSurTiming.detailedTimingModeID; }
     static inline volatile SInt32 sFlipLatched[8] = {};
-    IOReturn presentFlipRequest(NVRMFlipRequest *f, bool pureRequest);
+    IOReturn presentFlipRequest(NVRMFlipRequest *f, bool pureRequest, bool l10r = false);
     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut,
                       bool pure = false, UInt64 cookie = 0, UInt32 sid = 0, UInt32 writer = 0, UInt64 traceFlip = 0, bool waitForLatch = false,
-                      int scanoutBpc = -1);
+                      int scanoutBpc = -1, bool l10r = false);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
@@ -1501,6 +1508,10 @@ bool NVRMNVDAFramebuffer::kapiInit()
         fCurMaxPx     = ri->caps.maxCursorSizeInPixels;
         fCurCompModes = ri->caps.validCursorCompositionModes;
         NvU64 fmts = ri->supportedSurfaceMemoryFormats[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+        UInt32 l10rFlip = 0;
+        fL10rFlipEnabled = (fmts & (1ull << NvKmsSurfaceMemoryFormatA2R10G10B10)) &&
+            PE_parse_boot_argn("nvfbl10rflip", &l10rFlip, sizeof l10rFlip) && l10rFlip == 1;
+        if (fL10rFlipEnabled) setProperty("NVRML10rFlipEnabled", kOSBooleanTrue);
         NvU64 want = ((NvU64)1) << (NvU64)NvKmsSurfaceMemoryFormatX8R8G8B8;
         FBLOG("primary layer: formats 0x%llx X8R8G8B8 %s | compModes 0x%x OPAQUE %s | contiguousPhysMappings %u",
               fmts, (fmts & want) ? "SUPPORTED" : "*** NOT SUPPORTED ***",
@@ -4773,7 +4784,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         fHdrModeDeferred = true;   // macOS would draw 30-bit pixels into the boot screen's BGRA scanout
         return kIOReturnNotReady;
     }
-    const bool want30 = hdr || (fTenBitEnabled && !fDviModeValidation);
+    const bool want30 = hdr || (fTenBitEnabled && !fDviModeValidation && (depth || !fL10rFlipEnabled));
     // An SDR modeset must still be usable when the link cannot carry 10 bpc.
     // Try the implicit promotion separately on its first frame.
     const bool tenBit = want30 && (hdr || depth);
@@ -5672,6 +5683,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         if (requiresScanoutCopy() && !fSurActive && !fHidden && !fConsoleAperture) {
             r->flags |= NVRM_VRAM_SCANOUT_MANAGED_COPY;
             if (fScan30 || fScanWant30) r->flags |= NVRM_VRAM_SCANOUT_COPY_ONLY;
+            if (canFlipL10r()) r->flags |= NVRM_VRAM_SCANOUT_L10R_FLIP;
             r->allocationCookie = fScanoutGeneration;
         }
         if (managesScanoutCopy() && !__atomic_load_n(&fHdrFrameReady, __ATOMIC_ACQUIRE))
@@ -5712,6 +5724,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         FBLOG("nvRmHandles -> kapiDevice %s", fDev ? "set" : "null");
         return kIOReturnSuccess;
     }
+    if (functionName && functionName->isEqualTo(NVRM_FLIP_L10R_FN))
+        return presentFlipRequest(static_cast<NVRMFlipRequest *>(param1), true, true);
     if (functionName && functionName->isEqualTo("nvFlipToSurfacePure"))
         return presentFlipRequest(static_cast<NVRMFlipRequest *>(param1), true);
     if (functionName && functionName->isEqualTo(NVRM_FLIP_FN))
@@ -6190,9 +6204,15 @@ void NVRMNVDAFramebuffer::restorePromotion()
     fScanDemoted = false;
 }
 
-IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRequest)
+IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRequest, bool l10r)
 {
     if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
+    if (l10r) {
+        const UInt32 required = NVRM_FLIP_FLAG_L10R | (f->flags & NVRM_FLIP_FLAG_FRAME_TRACE);
+        if (!f->kapiMemory || f->flags != required) return kIOReturnBadArgument;
+    } else if (f->flags & NVRM_FLIP_FLAG_L10R) {
+        return kIOReturnBadArgument;
+    }
     f->flipResult = -1;
     NVRMDisplayGate gate;
     if (!gate.valid()) return kIOReturnIOError;
@@ -6205,7 +6225,7 @@ IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRe
     const bool ok = flipToMemory(home ? nullptr : static_cast<NvKmsKapiMemory *>(f->kapiMemory),
                                  f->width, f->height, f->pitch, &f->flipResult,
                                  pureRequest && (!home || pureHome), f->allocationCookie,
-                                 frameTraceRequest.sid, frameTraceRequest.writer, frameTraceRequest.flip);
+                                 frameTraceRequest.sid, frameTraceRequest.writer, frameTraceRequest.flip, l10r, -1, l10r);
     if (ok) return kIOReturnSuccess;
     if (fHeadSlept) return kIOReturnNotReady;  // power may have changed while waiting for the head
     if (f->flipResult == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS) return kIOReturnBusy;
@@ -6215,7 +6235,7 @@ IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRe
 
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie,
-                                   UInt32 sid, UInt32 writer, UInt64 traceFlip, bool waitForLatch, int scanoutBpc)
+                                   UInt32 sid, UInt32 writer, UInt64 traceFlip, bool waitForLatch, int scanoutBpc, bool l10r)
 {
     // presentFlipRequest holds the display gate through submission and result classification.
     if (fStandby || fSubmissionFaulted) return false;
@@ -6224,11 +6244,9 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     NVRMHeadGate primary(startLock(), primaryGate(), !pure);
     if (!primary.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted || fHidden || fHeadSlept) return false;
     if (mem) {
-        // Shared zero-copy surfaces carry BGRA. A 30-bit mode uses the
-        // accelerator's checked conversion into the home scanout.
-        if (fScan30 || fScanWant30 || fScanConsole) return false;
+        if (l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) return false;
         const UInt64 bytes = gAllocations.size(mem, cookie);
-        if (!bytes || !w || !h || w > 65535 || h > 65535 || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) return false;
+        if (!bytes || !w || !h || w > 65535 || h > 65535 || (pitch & 3) || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) return false;
     }
     if (rcOut) *rcOut = -1;
     if (!fKms || !fDev || (!mem && !fSurf)) return false;
@@ -6252,7 +6270,7 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         // change. Requiring the current epoch makes a reused address always take a fresh surface.
         for (unsigned i = 0; i < fFlipCacheN; i++)
             if (fFlipCache[i].epoch == epoch && fFlipCache[i].cookie == cookie && fFlipCache[i].mem == mem &&
-                fFlipCache[i].pitch == pitch && fFlipCache[i].w == w && fFlipCache[i].h == h) { surf = fFlipCache[i].surf; break; }
+                fFlipCache[i].pitch == pitch && fFlipCache[i].w == w && fFlipCache[i].h == h && fFlipCache[i].l10r == l10r) { surf = fFlipCache[i].surf; break; }
         IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
     }
     if (!surf) {
@@ -6284,11 +6302,12 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         if (!pin) return false;
         struct NvKmsKapiCreateSurfaceParams sp = {};
         sp.planes[0].memory = pin; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
-        sp.width = w; sp.height = h; sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
+        sp.width = w; sp.height = h;
+        sp.format = l10r ? NvKmsSurfaceMemoryFormatA2R10G10B10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
         surf = fKms->createSurface(fDev, &sp);
         if (!surf) { fKms->freeMemory(fDev, pin); return false; }
         entry.mem = mem; entry.surf = surf; entry.pin = pin; entry.cookie = cookie; entry.epoch = epoch;
-        entry.w = w; entry.h = h; entry.pitch = pitch;
+        entry.w = w; entry.h = h; entry.pitch = pitch; entry.l10r = l10r;
         if (slot >= fFlipCacheN) fFlipCacheN = slot + 1;
     }
     struct NvKmsKapiRequestedModeSetConfig *cfg =
@@ -6320,7 +6339,7 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     lr->config.srcWidth = (NvU16)w; lr->config.srcHeight = (NvU16)h;
     lr->config.dstWidth = (NvU16)fRasterW; lr->config.dstHeight = (NvU16)fRasterH;
     lr->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
-    lr->config.minPresentInterval = pure ? (NvU8)(gFlipInterval < 0 ? 0 : gFlipInterval > 4 ? 4 : gFlipInterval) : 0;
+    lr->config.minPresentInterval = l10r ? 1 : pure ? (NvU8)(gFlipInterval < 0 ? 0 : gFlipInterval > 4 ? 4 : gFlipInterval) : 0;
     lr->config.tearing = NV_FALSE;
     lr->flags.surfaceChanged = NV_TRUE;
     if (!lean)
@@ -6547,9 +6566,14 @@ IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IO
         return kIOReturnSuccess;
     case kConnectionFlags:  if (value) *value = fInternal ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;
     case kConnectionColorModesSupported:       if (value) *value = 0x00000001; return kIOReturnSuccess;
-    case kConnectionColorDepthsSupported:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerColorDepth:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerDepthsSupported: if (value) *value = 0x00000002; return kIOReturnSuccess;
+    case kConnectionColorDepthsSupported:
+    case kConnectionControllerDepthsSupported:
+        if (value) *value = kIOBitsPerColorComponent8 |
+            ((maxDepth() || hdrAllowed()) ? kIOBitsPerColorComponent10 : 0);
+        return kIOReturnSuccess;
+    case kConnectionControllerColorDepth:
+        if (value) *value = fScan30 ? kIOBitsPerColorComponent10 : kIOBitsPerColorComponent8;
+        return kIOReturnSuccess;
     case kConnectionColorMode:                 if (value) *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionDisplayFlags:              if (value) *value = 0; return kIOReturnSuccess;
     case kConnectionSupportsHLDDCSense:

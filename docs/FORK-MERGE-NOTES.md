@@ -10,6 +10,13 @@ display controls, private SDR copies, per-head tracing, and the P010 pool-lease
 ABI. The start-rate override runs only on active framebuffers. The installer
 checks the codec and plugin build flavor on the verified private payload.
 
+The follow-up sync at
+[`051c26ac`](https://github.com/HighDelay/nvidia-macos-driver-nvk/commit/051c26acebcf769d86015ec5444996d1fea468d2)
+adds active link-depth reporting and opt-in l10r direct scanout. Its capability
+bit stays distinct from GeekAudio's asleep-head bit in both ABI headers.
+Keep the l10r producer wait, tracked latch, managed-copy fallback, and frame
+writer attribution. The l10r boot argument remains opt-in.
+
 The HighDelay validation below applies to its own tree. Recheck the integration
 against the published upstream archive before preparing a GeekAudio release.
 

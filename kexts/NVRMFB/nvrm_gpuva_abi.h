@@ -40,6 +40,8 @@ static inline int nvrm_frame_trace_claim(volatile unsigned long long *slotFlip, 
 }
 
 #define NVRM_FLIP_FN  "nvFlipToSurface"
+#define NVRM_FLIP_L10R_FN "nvFlipToSurfaceL10r"
+#define NVRM_FLIP_FLAG_L10R 0x2u // Used only with the dedicated l10r request name.
 
 struct NVRMFlipRequest {
     unsigned int version;
