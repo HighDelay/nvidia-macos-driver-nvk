@@ -125,7 +125,8 @@ enum { NVMTL_SURFACE_UPLOAD_QUEUED = 0, NVMTL_SURFACE_UPLOAD_FALLBACK = 1, NVMTL
 typedef enum { NVMTL_P010_UPLOAD_FATAL = -1, NVMTL_P010_UPLOAD_FALLBACK = 0, NVMTL_P010_UPLOAD_HANDLED = 1 } nvmtl_p010_upload_result;
 typedef NSUInteger MTLPixelFormat;
 
-static const char *test_progname(void) { return "WindowServer"; }
+static const char *p010_test_process = "WindowServer";
+static const char *test_progname(void) { return p010_test_process; }
 #define getprogname test_progname
 static size_t host_import_alignment = 4096;
 static BOOL test_number_get(const void *number, int type, int64_t *out) {
@@ -750,26 +751,40 @@ int nvmtl_shared_kernel_trace_enabled(void) {
 '''
 P010_STATS_GATE_TEST = r'''
 static void reset_mapping_profile(void) {
-    atomic_store(&g_p010_mapping_pool_ring, -1);
+    atomic_store(&g_p010_mapping_profile, -1);
 }
 static void test_mapping_profile(void) {
     unsetenv("NVMTL_P010_MAPPING_PROFILE");
     reset_mapping_profile();
-    assert(!nvmtl_p010_mapping_pool_ring_on());
+    assert(!strcmp(nvmtl_p010_mapping_policy_current()->name, "default"));
     assert(nvmtl_p010_mapping_import_cap() == NVMTL_P010_HOST_IMPORT_CAP);
     assert(nvmtl_p010_mapping_cache_limit() == NVMTL_P010_MAPPING_CACHE_COUNT);
     assert(nvmtl_p010_mapping_idle_ns() == NVMTL_P010_MAPPING_IDLE_NS);
 
     setenv("NVMTL_P010_MAPPING_PROFILE", "pool-ring", 1);
     reset_mapping_profile();
-    assert(nvmtl_p010_mapping_pool_ring_on());
+    assert(!strcmp(nvmtl_p010_mapping_policy_current()->name, "pool-ring"));
     assert(nvmtl_p010_mapping_import_cap() == NVMTL_P010_POOL_RING_IMPORT_CAP);
     assert(nvmtl_p010_mapping_cache_limit() == NVMTL_P010_POOL_RING_CACHE_COUNT);
     assert(nvmtl_p010_mapping_idle_ns() == NVMTL_P010_POOL_RING_IDLE_NS);
 
+    setenv("NVMTL_P010_MAPPING_PROFILE", "dual-pool-ring", 1);
+    reset_mapping_profile();
+    assert(!strcmp(nvmtl_p010_mapping_policy_current()->name, "dual-pool-ring"));
+    assert(nvmtl_p010_mapping_import_cap() == (768ull << 20));
+    assert(nvmtl_p010_mapping_cache_limit() == 32);
+    assert(nvmtl_p010_mapping_idle_ns() == NVMTL_P010_POOL_RING_IDLE_NS);
+
+    p010_test_process = "UnrelatedProcess";
+    reset_mapping_profile();
+    assert(!strcmp(nvmtl_p010_mapping_policy_current()->name, "default"));
+    assert(nvmtl_p010_mapping_import_cap() == NVMTL_P010_HOST_IMPORT_CAP);
+    assert(nvmtl_p010_mapping_cache_limit() == NVMTL_P010_MAPPING_CACHE_COUNT);
+    p010_test_process = "WindowServer";
+
     setenv("NVMTL_P010_MAPPING_PROFILE", "unknown", 1);
     reset_mapping_profile();
-    assert(!nvmtl_p010_mapping_pool_ring_on());
+    assert(!strcmp(nvmtl_p010_mapping_policy_current()->name, "default"));
     unsetenv("NVMTL_P010_MAPPING_PROFILE");
     reset_mapping_profile();
 }

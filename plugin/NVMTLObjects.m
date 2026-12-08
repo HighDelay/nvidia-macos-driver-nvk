@@ -2305,7 +2305,7 @@ static _Atomic uint64_t g_p010_mapping_budget_rejections;
 static _Atomic uint64_t g_p010_mapping_peak_bytes;
 static _Atomic uint64_t g_p010_mapping_peak_entries;
 static _Atomic uint64_t g_p010_mapping_stats_uploads;
-static _Atomic int g_p010_mapping_pool_ring = -1;
+static _Atomic int g_p010_mapping_profile = -1;
 static _Atomic int g_p010_mapping_stats_mode = -1;
 static void nvmtl_p010_mapping_record_max(_Atomic uint64_t *target, uint64_t value);
 static BOOL nvmtl_p010_mapping_stats_on(void) {
@@ -2327,26 +2327,44 @@ static void nvmtl_p010_mapping_record_max(_Atomic uint64_t *target, uint64_t val
            !atomic_compare_exchange_weak_explicit(target, &previous, value,
                                                    memory_order_relaxed, memory_order_relaxed)) { }
 }
-static BOOL nvmtl_p010_mapping_pool_ring_on(void) {
-    int enabled = atomic_load_explicit(&g_p010_mapping_pool_ring, memory_order_acquire);
-    if (enabled < 0) {
+typedef struct {
+    const char *name;
+    uint64_t import_cap;
+    NSUInteger cache_limit;
+    uint64_t idle_ns;
+} nvmtl_p010_mapping_policy;
+
+static const nvmtl_p010_mapping_policy *nvmtl_p010_mapping_policy_current(void) {
+    static const nvmtl_p010_mapping_policy policies[] = {
+        { "default", NVMTL_P010_HOST_IMPORT_CAP, NVMTL_P010_MAPPING_CACHE_COUNT, NVMTL_P010_MAPPING_IDLE_NS },
+        { "pool-ring", NVMTL_P010_POOL_RING_IMPORT_CAP, NVMTL_P010_POOL_RING_CACHE_COUNT, NVMTL_P010_POOL_RING_IDLE_NS },
+        { "dual-pool-ring", 2 * NVMTL_P010_POOL_RING_IMPORT_CAP, 2 * NVMTL_P010_POOL_RING_CACHE_COUNT, NVMTL_P010_POOL_RING_IDLE_NS },
+    };
+    int profile = atomic_load_explicit(&g_p010_mapping_profile, memory_order_acquire);
+    if (profile < 0) {
         const char *setting = getenv("NVMTL_P010_MAPPING_PROFILE");
-        const int requested = setting && !strcmp(setting, "pool-ring");
+        int requested = 0;
+        if (setting && !strcmp(setting, policies[1].name)) {
+            requested = 1;
+        } else if (setting && !strcmp(setting, policies[2].name)) {
+            const char *process = getprogname();
+            if (process && !strcmp(process, "WindowServer")) requested = 2;
+        }
         int unset = -1;
-        atomic_compare_exchange_strong_explicit(&g_p010_mapping_pool_ring, &unset, requested,
-                                                  memory_order_acq_rel, memory_order_relaxed);
-        enabled = atomic_load_explicit(&g_p010_mapping_pool_ring, memory_order_acquire);
+        atomic_compare_exchange_strong_explicit(&g_p010_mapping_profile, &unset, requested,
+                                                 memory_order_acq_rel, memory_order_relaxed);
+        profile = atomic_load_explicit(&g_p010_mapping_profile, memory_order_acquire);
     }
-    return enabled != 0;
+    return &policies[profile];
 }
 static uint64_t nvmtl_p010_mapping_import_cap(void) {
-    return nvmtl_p010_mapping_pool_ring_on() ? NVMTL_P010_POOL_RING_IMPORT_CAP : NVMTL_P010_HOST_IMPORT_CAP;
+    return nvmtl_p010_mapping_policy_current()->import_cap;
 }
 static NSUInteger nvmtl_p010_mapping_cache_limit(void) {
-    return nvmtl_p010_mapping_pool_ring_on() ? NVMTL_P010_POOL_RING_CACHE_COUNT : NVMTL_P010_MAPPING_CACHE_COUNT;
+    return nvmtl_p010_mapping_policy_current()->cache_limit;
 }
 static uint64_t nvmtl_p010_mapping_idle_ns(void) {
-    return nvmtl_p010_mapping_pool_ring_on() ? NVMTL_P010_POOL_RING_IDLE_NS : NVMTL_P010_MAPPING_IDLE_NS;
+    return nvmtl_p010_mapping_policy_current()->idle_ns;
 }
 static int nvmtl_p010_host_budget_reserve(size_t bytes) {
     const uint64_t limit = nvmtl_p010_mapping_import_cap();
@@ -3381,11 +3399,10 @@ static void nvmtl_p010_note_queued(BOOL pair, BOOL pool, BOOL warm, NVMTLTexture
     if (statsUploads && (statsUploads == 1 || !(statsUploads & 15u))) {
         const uint64_t imports = atomic_load_explicit(&g_p010_mapping_imports, memory_order_relaxed);
         const uint64_t importNs = atomic_load_explicit(&g_p010_mapping_import_ns, memory_order_relaxed);
-        const BOOL poolRing = nvmtl_p010_mapping_pool_ring_on();
         char details[768];
         snprintf(details, sizeof details,
                  "profile=%s stats_uploads=%llu pool_uploads=%llu cap_mib=%llu cache_limit=%llu idle_ms=%llu hits=%llu misses=%llu imports=%llu import_failures=%llu import_avg_us=%llu import_max_us=%llu evict_idle=%llu evict_budget=%llu evict_count=%llu budget_reject=%llu live_bytes=%llu peak_bytes=%llu peak_entries=%llu",
-                 poolRing ? "pool-ring" : "default",
+                 nvmtl_p010_mapping_policy_current()->name,
                  (unsigned long long)statsUploads, (unsigned long long)n,
                  (unsigned long long)(nvmtl_p010_mapping_import_cap() >> 20),
                  (unsigned long long)nvmtl_p010_mapping_cache_limit(),

@@ -13,6 +13,12 @@ larger ring. An opt-in `pool-ring` profile raises the per-process bound to
 the process becomes idle. The limit is per process, not machine-wide; do not
 enable it as a global default without measuring all P010-importing clients.
 
+Use `dual-pool-ring` for a controlled WindowServer comparison with two active
+4K Main10 pools. It retains up to 32 mappings within a 768 MiB process budget,
+with the same 1 second idle expiry and fence lifetime as `pool-ring`.
+Compare both profiles with the same driver build and measure the peak imported
+bytes together with CPU and presentation timing.
+
 ## Controlled comparison
 
 For a non-root test process, set these before launch:
