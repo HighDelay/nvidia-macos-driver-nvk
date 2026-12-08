@@ -2,8 +2,25 @@
 set -eu
 
 if [[ $# != 1 || $(id -u) == 0 ]]; then
-    echo "Run as the logged-in user: $0 DISPLAY-UUID | --remove" >&2
+    echo "Run as the logged-in user: $0 --list | DISPLAY-UUID | --remove" >&2
     exit 2
+fi
+
+if [[ $1 == --list ]]; then
+    exec /usr/bin/osascript -l JavaScript <<'JS'
+ObjC.import('AppKit')
+ObjC.import('CoreGraphics')
+const screens = $.NSScreen.screens
+const lines = []
+for (let i = 0; i < screens.count; i++) {
+    const screen = screens.objectAtIndex(i)
+    const id = ObjC.unwrap(screen.deviceDescription.objectForKey('NSScreenNumber'))
+    const uuid = $.CGDisplayCreateUUIDFromDisplayID(id)
+    const value = ObjC.castRefToObject($.CFUUIDCreateString(null, uuid))
+    lines.push(ObjC.unwrap(screen.localizedName) + '  ' + ObjC.unwrap(value))
+}
+lines.join('\n')
+JS
 fi
 
 label=com.geekaudio.display-brightness-sync
@@ -41,12 +58,11 @@ finish() {
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 
-sdk="$(xcrun --show-sdk-path)"
-xcrun clang -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror \
-    -framework Foundation -framework ApplicationServices \
-    -F"$sdk/System/Library/PrivateFrameworks" -framework DisplayServices \
-    "$source_dir/main.m" -o "$work/program"
-codesign --force --sign - --identifier "$label" "$work/program"
+if [[ -f "$source_dir/display-brightness-sync" ]]; then
+    install -m 755 "$source_dir/display-brightness-sync" "$work/program"
+else
+    /bin/bash "$source_dir/build.sh" "$work/program"
+fi
 codesign --verify --strict "$work/program"
 "$work/program" "$1" --check
 

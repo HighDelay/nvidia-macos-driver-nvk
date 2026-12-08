@@ -310,6 +310,19 @@ def stage_video_runtime(root, video, files):
     run("codesign", "--verify", "--strict", root / PLUGIN)
 
 
+def stage_display_brightness_sync(root):
+    source = REPO / "tools/display-brightness-sync"
+    destination = root / "Optional/Display-Brightness-Sync"
+    require(not destination.is_symlink(), "brightness helper directory is a symlink")
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ("install.sh", "README.md"):
+        replace_file(source / name, destination / name)
+    with tempfile.TemporaryDirectory() as directory:
+        program = Path(directory) / "display-brightness-sync"
+        run("/bin/bash", source / "build.sh", program)
+        replace_file(program, destination / program.name)
+
+
 def stage_air_runtime(root, build):
     library = build / "air-runtime/libLLVM.dylib"
     build_zstd = build / "air-runtime/libzstd.1.dylib"
@@ -680,7 +693,8 @@ def stage(args):
         for major, accelerator in accelerators.items():
             if accelerator:
                 write_manifest(work / ACCEL[major].parent)
-        for name in ("install.sh", "Verify.command", "fw_fetch.sh", "sums_complete.sh", "ai_install.sh"):
+        stage_display_brightness_sync(work)
+        for name in ("install.sh", "Install.command", "Uninstall.command", "Verify.command", "fw_fetch.sh", "sums_complete.sh", "ai_install.sh"):
             replace_file(REPO / "package" / name, work / name)
         for name in ("install.sh", "uninstall.sh", "ai_install.sh"):
             (work / name).chmod(0o755)

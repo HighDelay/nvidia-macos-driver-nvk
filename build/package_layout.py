@@ -120,6 +120,8 @@ def organize(payload, records, identity=None):
     compact['optional_amd_panel'] = {'bundled': amd_panel.is_file(), 'default': 'No', 'existing_opt_ins_retained': True}
     audio = payload / 'Optional/NMXAudio.kext/Contents/MacOS/NMXAudio'
     compact['optional_audio'] = {'bundled': audio.is_file(), 'default': 'No', 'minimum_macos_major': 26, 'existing_opt_ins_retained': True}
+    brightness = payload / 'Optional/Display-Brightness-Sync/display-brightness-sync'
+    compact['optional_external_brightness_sync'] = {'bundled': brightness.is_file(), 'default': 'Off', 'scope': 'Login user and selected display UUID'}
     webkit = payload/'Optional/NVWebKitFixup/NVWebKitFixup.kext/Contents/MacOS/NVWebKitFixup'
     compact['optional_webkit_fixup'] = {'bundled': webkit.is_file(), 'default': 'Manual instructions',
                                        'installation': 'OpenCore EFI only; Automatic detects a unique compatible EFI or asks for a choice; explicit target overrides detection'}
@@ -132,6 +134,8 @@ def organize(payload, records, identity=None):
     current.write_text(json.dumps(compact, indent=2) + '\n')
     current.chmod(0o644)
     readme = (ROOT / 'docs/COMBINED-INSTALL.md').read_text()
+    if brightness.is_file():
+        readme = readme.replace('## Setup guides\n', '## Setup guides\n\n- [External display brightness slider](Optional/Display-Brightness-Sync/README.md)')
     for relative, name in GUIDES.items():
         if (payload / 'Guides' / name).is_file():
             readme = readme.replace(GITHUB_FILES + GUIDE_SOURCES[relative].as_posix(), 'Guides/' + name)

@@ -1,5 +1,12 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio 3.3 Revision 3
+
+Revision 3 builds on the published Revision 2 commit `679b042c`. The external-display and HEVC fixes originated on task branches based on HighDelay `55c61ff1`.
+
+- Keep the early per-connection DDC/CI luminance read, coalescing of brightness-key targets and readback of the final panel value. The optional user agent follows one selected display UUID and reconciles out-of-order slider notifications. These changes were verified with an RTX 3080 and a T2751U over DisplayPort. [Brightness helper](../tools/display-brightness-sync/README.md)
+- Keep HEVC bit-reader state local to each SPS, PPS and slice-header parse. Concurrent decoder sessions can otherwise overwrite one another's position. The runtime build reapplies the same change from the codec overlay. The native aerial comparison supports a correctness fix, with no measured CPU improvement. The shipped sandbox decoder list contains Stremio and QQLive.
+
 ## GeekAudio source sync with HighDelay NVK 3.3
 
 This merge starts from GeekAudio 3.2 Revision 1 at 2f5123de and takes HighDelay
