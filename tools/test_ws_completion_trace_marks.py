@@ -45,6 +45,12 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t sid, int pending) {
     return env_is("MARK_SUPPORT", "on") ? 0 : 0x80000002u;
 }
 static void nvlog(const char *format, ...) { (void)format; }
+static BOOL nvmtl_compositor_wait_trace_enabled(void) { return NO; }
+static uint64_t nvmtl_global_trace_id(id buffer) { (void)buffer; return 0; }
+static void nvmtl_compositor_wait_trace_cpu(uint64_t token, uint64_t entry,
+                                           uint64_t commit, uint64_t end, const char *mode) {
+    (void)token; (void)entry; (void)commit; (void)end; (void)mode;
+}
 
 ''' + policy + r'''
 enum { MTLCommandBufferStatusError = 5 };

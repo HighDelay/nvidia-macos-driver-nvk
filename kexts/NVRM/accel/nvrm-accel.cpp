@@ -6,6 +6,8 @@
 
 #include "../nvrm_off.h"
 #include "../../NVRMFB/fb/nvrm-rotation.h"
+#include "../nvrm_caller_policy.h"
+#include <sys/kauth.h>
 #ifdef NMX_ACCEL
 // NMXAccel: this accelerator built for the AMD and Intel GPUs that NMXGPU drives (see nmx_accel_names.h)
 #include "nmx_accel_names.h"
@@ -2934,11 +2936,13 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
+// The process name alone is not an identity (any user can run a binary called WindowServer), so the caller must also be
+// the window server's account (or root).
 static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 {
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
-    if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
+    if (strcmp(nm, "WindowServer") || !nvrm_uid_privileged((uint32_t)kauth_getuid())) return NVRM_SS_OFF;
     const bool pending = (p->plane & 1u) != 0;
     if (p->plane & NVRM_SS_PLANE_GPU_GROUP) {
         const unsigned op = (p->plane & NVRM_SS_PLANE_GPU_GROUP_OP_MASK) >> NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT;

@@ -1,5 +1,30 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio source sync with HighDelay NVK 3.3
+
+This merge starts from GeekAudio 3.2 Revision 1 at 2f5123de and takes HighDelay
+[v3.3-nvk](https://github.com/HighDelay/nvidia-macos-driver-nvk/releases/tag/v3.3-nvk)
+at 177cfdaa. The comparison below is against that tag's source.
+
+| GeekAudio change | HighDelay coverage |
+| --- | --- |
+| CUDA version under Metal in Graphics/Displays, without a PCI placeholder | The same source and layout tests. The report still needs the optional CUDASlotInfo helper. |
+| Interactive priority for the WindowServer execution worker | HighDelay's execution queue uses interactive priority for every process. Use that implementation. |
+| Native GPU history in Activity Monitor | Published upstream. Keep GeekAudio's timed retry after transient RM delays and its default GSP timeout classification. |
+| 10-bit link reporting and opt-in direct l10r scanout | Shared since HighDelay 3.2. Keep GeekAudio's first desktop frame promotion and fallback, SDR sink limits, last NVKMS link depth, and opt-in buffered GPU copy for RTX 3080 PCI ID 10de:2206. |
+| Plug and unplug handling | HighDelay retains head rediscovery, EDID update and optional polling. Activation of an idle reserved head and NVAccel's owning-framebuffer wake mapping remain GeekAudio changes. |
+| External brightness and audio | HighDelay has DDC/CI transport, opt-in NMHDA software volume and an HDMI/DP presence-pin fallback. Keep the external native brightness control and retry, hardware monitor volume and ELD/model names, and GeekAudio's NMXAudio stereo controls and localized endpoint names. |
+| IOSurface host import reuse | HighDelay retains cached imports and adds generic batching and staging reuse. Keep GeekAudio's one-idle-import policy and its concurrent cache budget. |
+| QuickTime, P010 and per-display tracing | HighDelay has common codec fixes and generic IOSurface batching outside WindowServer. Keep the single-Ampere QuickTime route, decoder and HEVC Main10 changes, pool leases, producer fences, compositor wait diagnostics and per-head flip/latch tracing. |
+| Shared Metal events and depth/stencil | Keep GeekAudio's native cross-GPU shared-event bridge and attachment range/backing checks. |
+| Installer and distribution | HighDelay also defaults ANGLE to Metal, omits the old vendor compiler and has optional WebKit setup. Keep Simplified Chinese prompts, the WhateverXe exclusion and firmware reuse/fetch in the GeekAudio installer. |
+
+Keep HighDelay's caller authorization check on the GeekAudio completion and
+writer-group paths. Keep P010 on its dedicated path when generic upload batching
+is enabled. Generic texture upload retirement keeps P010 trace results and
+reuses staging after a successful completion. Match the framebuffer ABI,
+the Metal plugin and NVEncVT when staging a package.
+
 ## GeekAudio source sync with HighDelay NVK 3.2
 
 The integration merges HighDelay main at
@@ -19,6 +44,43 @@ writer attribution. The l10r boot argument remains opt-in.
 
 The HighDelay validation below applies to its own tree. Recheck the integration
 against the published upstream archive before preparing a GeekAudio release.
+
+## Upstream 3.3 integration
+
+Upstream 3.3 arrived as a single commit (`8e5351e1`). This merge keeps the fork's NVIDIA 620
+interface, NVRMFB, display, audio, Safari, panel, rendering and performance changes.
+
+Taken:
+- CUDA-over-NVK fixes in `nvk/dlss/patch_dlss_cache.py`: more than 4,096 ELF sections,
+  64 KiB-plus shared-memory launches, static kernels and GPU-side kernel chaining
+  (`NVK_CUBIN_GDQ=0` restores the old path).
+- Kernel security limits:
+  - The pin reservation is checked against the hard ceiling.
+  - The escape buffer is capped at 16 KiB.
+  - `nvrm_root_owner.h` limits `NVRM_ESC_SURF_VRAM` to RM clients the connection allocated.
+  - The whole-BAR VRAM range, the AGDC object pointers and accelerator completion marks are
+    restricted to root and the window server.
+  - AGDC table locking.
+- NMDRM per-minor open state, the NVRM `IOMatchCategory`, the HDMI audio presence-pin
+  fallback, probe verdict notes and the hard-link/owner check in release log files.
+- The installer's SIP preflight. The boost daemon now checks code signatures, and
+  `vulkan-for-apps.sh` stages files in a root-only folder.
+
+Excluded:
+- NMTrust and NMTrustList. They depend on the 1401 app's code-signing flow and OpenCore
+  changes this fork's installer does not make.
+- The experimental AMD, Intel and older-NVIDIA kits, NVRMLegacy, the nouveau back end and
+  its libdrm, and the legacy macOS paths. The user dropped these as not needed.
+- `kexts_lost` and the second collection build. They protect older-card kits, which the fork
+  does not install.
+- The bundled Local AI copy (Hackintosh-cuda v0.2.4 plus NullMoth patches, "v3.3.0"). The
+  fork replaces it with an optional installer choice that fetches GeekAudio's own release.
+- The upstream items already excluded in earlier merges stay excluded: work-mark #672,
+  nvoffbar, multi-GPU, the plugin import cache and the plane cookie.
+
+`tools/test_surface_mark_dispatch.py` now covers the ownership check. An unowned client is
+refused before the surface service runs; an owned client reaches it. The test fails if the
+check is removed.
 
 ## Upstream 3.2 integration
 
@@ -74,11 +136,115 @@ Upstream tests of differing fork implementations stay as unqualified fixtures:
 `test_fb_hidpi_modes_flag`, `test_nvrmfb_rotate_180`, `test_backlight_startup_default`
 and `test_vlink_memo`.
 
+`tools/run_all_tests.py` reports these, and every other upstream test of an excluded
+or unported implementation, as "not taken" with its reason (`NOT_TAKEN`). Tests that
+need build inputs are listed in `NEEDS_INPUT`. On 2026-12-07 the user chose not to
+port the remaining upstream fixes behind `NOT_TAKEN`: start-up policy wiring, the
+WindowServer restart-loop guard, BAR recovery, small-BAR1 size classes, refresh-rate
+timing priority, log-volume gating, warning ceilings, host-page leases and Game Mode
+TSG re-prioritisation. Remove an entry when its implementation is adopted.
+
 Host validation: all components built with zero warnings, NVK exports matched the
 pre-merge renderer and both modeset ABI markers remained. The full suite had no new
 failures in previously passing tests, and nine earlier failures passed. The new
 NVRM/NVRMFB paths, flip-latch deferral, VFX translator and NAK split still need RTX
 2060 SUPER / Tahoe runtime testing. Sequoia and other GPUs remain unqualified.
+
+## Native presentation mailbox and NVRM map logging, 2026-12-07
+
+PR #20 changed `nvk/native-macos/bridge.mm` for both the native Minecraft and
+Wine frontends. Keep these behaviors:
+- Present-resource reuse is on by default in the native frontend.
+  `NULLMOTH_PRESENT_REUSE=0` disables it and `NULLMOTH_PRESENT_PROFILE=1` enables
+  profiling, like the Wine variables.
+- The per-swapchain reuse cap is 128 MiB, so three 4K drawables stay cached.
+- Immediate-mode mailbox presents no longer wait for rendering to complete.
+  - Each frame carries a pooled fence (at most 16 kept per chain).
+  - A superseded frame retires and is reaped when its fence signals.
+  - When every image is busy, acquire waits on the oldest retiring fence.
+  - Semaphores are destroyed only after completion. Rejected presents still
+    drain their waits synchronously.
+  - `NULLMOTH_MAILBOX_SYNC=1` restores the blocking wait.
+- `copy_to_drawable` releases `submit` before `publish_tag` and
+  `[drawable present]`. `surface_dirty` and the cache update stay under the lock.
+  The synchronous path still holds its outer lock, and the single worker keeps
+  presentation order.
+- Immediate mailbox chains create at least four images; Metal drawables stay at
+  three or fewer.
+- Their layer is display-synced unless `NULLMOTH_MAILBOX_VSYNC=0`.
+
+PR #21 gates the per-call `os_map_kernel_space` entry and success traces behind
+`-nvrmmapverbose`. Failure and table-full messages remain unconditional.
+
+Validation:
+- Host tests pass under ASan/UBSan and TSan for both frontends.
+- On an RTX 2060 SUPER with Tahoe at full BAR, the smoke test verified pixels and
+  resize/restore. FIFO verified 180/180 frames. 3600-frame immediate runs
+  (`NVKBRIDGE_TEST_IMMEDIATE=1`) passed with the defaults and with each opt-out.
+- The forced limited-BAR host-import test needs a limited-BAR configuration.
+  It failed identically on the previous main at full BAR and was not qualified here.
+- The PR author reported RTX 4050 Laptop results: a native Minecraft session and,
+  for #21, a kext boot test.
+
+## Runtime performance batch, 2026-12-07
+
+Keep these when merging upstream. Each behaviour change has a switch that
+restores the previous path.
+
+NVK: the 3.1 chain appends `nvk-nak-split-narrow`, `nvk-bind-reuse-va` and
+`nvk-event-wait-gate` after `nvk-boost-apps`.
+- `nvk-nak-split-narrow` splits any global load still wider than its alignment
+  before NAK's `size <= align` assertion. It covers single values and components
+  wider than the alignment. It is a candidate fix for the Haste report, not yet
+  confirmed against that game's shaders.
+- `nvk-bind-reuse-va` binds an image at its memory's VA when the PTE kinds match.
+  The memory must not be shared or imported and the image must not be sparse;
+  the bounds and alignment checks must pass. The VA records the kind RM returned.
+  Switch: `NVK_BIND_REUSE_VA=0`.
+- `nvk-event-wait-gate` registers the completion OS event and emits non-stall
+  interrupts only when event waits are on. It does not emit them on copy-engine-only
+  channels. Synchronous flush, `wait_block` and device creation share one mode
+  decision.
+
+Metal plugin:
+- The explicit render shadow is created only when the pipeline beginning the
+  pass reads colour; a later colour-reading pipeline restarts the pass into a
+  shadow. Switch: `NVMTL_FETCH_SHADOW_ALWAYS=1`.
+- `nvmtl.execution` runs at user-interactive QoS.
+- Bind paths skip retains already recorded in the same seal generation and skip
+  surface work for plain textures. Switch: `NVMTL_BIND_FAST=0`.
+- Framebuffers, attachment views and fences are cached or pooled, with
+  invalidation on image, view and pipeline destruction. Switches:
+  `NVMTL_FB_CACHE=0`, `NVMTL_ATT_VIEW_CACHE=0`, `NVMTL_FENCE_POOL=0`.
+- Compute skips an unused set 1, and pipeline layouts are interned. Switches:
+  `NVMTL_COMPUTE_SKIP_SET1=0`, `NVMTL_LAYOUT_INTERN=0`.
+- Per-draw state is cached. Switches: `NVMTL_STATE_CACHE=0`, `NVMTL_ADDR_FAST=0`.
+- Asynchronous `replaceRegion:` uploads are on for non-IOSurface textures, with
+  all-commands barriers and pooled staging. Switches: `NVMTL_ASYNC_TEX_UPLOAD=0`,
+  `NVMTL_ASYNC_STAGE_POOL=0`.
+- Changed IOSurface uploads are coalesced per command buffer at seal, outside
+  WindowServer. Switch: `NVMTL_SURFIN_BATCH=0`.
+- Shader-cache writes no longer request `F_FULLFSYNC`. Switch: `NVMTL_CACHE_FSYNC=1`.
+
+Not adopted: `STORE_OP_DONT_CARE`, which gives no gain on NVK and is unsafe with
+mid-encoder pass restarts. Removing `nvmtl_order_barrier` is also excluded,
+because it is needed for Cyberpunk correctness.
+
+Zink: the generated CGL adapter reads the current context once per call. The
+backing-size poll runs once per presented frame, and `glViewport` caller checks
+are cached. Native present resolves hooks once per screen and reuses copy frames,
+at most 3 idle frames and 64 MiB. Resizes and teardown purge the reused frames.
+
+Translator: pointer-select consumer inlining runs in one pass, and
+`vec_scalar_merge` skips modules and functions without vector memory operations.
+SPIR-V output was byte-identical across 7,326 cached inputs. Switches:
+`NVMTL_NO_LINEAR_PTR_INLINE=1`, `NVMTL_NO_VSM_PREFILTER=1`.
+
+Validation:
+- Local packages passed the bundle suite and the kernel-collection link checks
+  for macOS 15 and 26.
+- The user ran them on an RTX 2060 SUPER with Tahoe 26.7.3, at 8 GB and 256 MB BAR1.
+- Sequoia and other GPUs remain unqualified.
 
 ## HighDelay NVK 3.0.5 integration
 
@@ -2201,9 +2367,9 @@ comparison remain unqualified. See [Native Vulkan presentation](../nvk/native-ma
 
 Retain default-on reuse of completed presentation resources in the Wine frontend,
 the `WINE_NVK_PRESENT_REUSE=0` troubleshooting opt-out and independent, default-off
-`WINE_NVK_PRESENT_PROFILE=1` counters. The native Minecraft frontend remains
-unchanged. Keep the exact retained IOSurface/layout match, three-entry and 64 MiB
-per-swapchain limits, drawable release after presentation, cache cleanup and
+`WINE_NVK_PRESENT_PROFILE=1` counters. The native frontend reuses resources too
+since PR #20. Keep the exact retained IOSurface/layout match, three-entry and
+128 MiB per-swapchain limits, drawable release after presentation, cache cleanup and
 acyclic ownership. Reuse is allowed only after successful GPU completion; preserve
 reset-failure handoff draining and uncertain-completion quarantine.
 

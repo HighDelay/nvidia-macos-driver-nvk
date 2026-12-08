@@ -37,6 +37,7 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
                  uint8_t hz_ut;
                  uint8_t linear; /* buffer alias: 1 = 128-byte aligned, 2 = shadow required even without mixed tiling */
                  uint8_t alias_a8; /* component mapping of the base image view */
+                 uint8_t is_surface;
                  void *sparse; /* optional sparse-image state, alongside the fork alias metadata */
                } nvk_image;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
 #define NVMTL_NVAR 16
@@ -75,6 +76,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t gl_uniform_layout, gl_uniform_slot[2], gl_uniform_range[2], gl_uniform_tracked;
     uint32_t db_dyn;   /* the depth bounds test and its range are dynamic state of this pipeline (depth attachment + depthBounds feature) */
     uint32_t view_mask;   /* multiview: the views this pipeline's render pass runs (vertex amplification), 0 for an ordinary pass */
+    uint8_t layout_shared, compute_no_set1;
 } nvk_pipeline;
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
@@ -130,6 +132,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *dt_pool; unsigned dt_n; struct nvmtl_dt_rec *dt;
                  void *counter_recording; unsigned counter_error;
                  nvmtl_sample_pattern sample_pattern;
+                 void *sample_pos_layout; nvmtl_sample_pattern sample_pos_pat; uint8_t sample_pos_valid;
                  void **rvs; unsigned nrv, caprv;
                  unsigned restart_off;  /* GL turned primitive restart off (setPrimitiveRestartEnabled:NO) */
                  uint32_t dyn_out[2];   /* address-table dynamic offset of the set the last snapshot returned, per stage */
@@ -144,6 +147,10 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  VkViewport dyn_viewport;
                  VkRect2D dyn_scissor;
                  float dyn_blend[4];
+                 uint32_t dyn_depth_test, dyn_depth_write, dyn_depth_cmp;
+                 uint32_t dyn_st_en, dyn_st_f[6], dyn_st_b[6], dyn_st_ref[2];
+                 uint32_t dyn_db_on, dyn_depth_clip, dyn_poly_line, dyn_provoking_last;
+                 float dyn_db_lo, dyn_db_hi, dyn_bias_const, dyn_bias_slope, dyn_bias_clamp, dyn_line_width;
                  /* Last vertex/index buffer bindings (Vulkan keeps them across pipeline binds). A recorded stride is only
                     trusted while the same pipeline stays bound: a pipeline with static strides overwrites the dynamic ones. */
                  void *dyn_vb[32]; uint64_t dyn_vb_off[32], dyn_vb_stride[32];
@@ -181,6 +188,16 @@ void nvmtl_vk_note_host_copy_binding(nvk_cmdbuf *c, const void *handle, uint32_t
 int  nvmtl_vk_init(void);
 enum { NVMTL_STAGE_TEXTURE_SLOTS = 128, NVMTL_STAGE_SAMPLER_SLOTS = 32 };
 int nvmtl_vk_sample_positions_backend(void);
+int nvmtl_vk_state_cache_on(void);
+#define NVMTL_DYN_DEPTH        (1u << 5)
+#define NVMTL_DYN_STENCIL      (1u << 6)
+#define NVMTL_DYN_STENCIL_REF  (1u << 7)
+#define NVMTL_DYN_DEPTH_BOUNDS (1u << 8)
+#define NVMTL_DYN_DEPTH_BIAS   (1u << 9)
+#define NVMTL_DYN_DEPTH_CLIP   (1u << 10)
+#define NVMTL_DYN_POLY_MODE    (1u << 11)
+#define NVMTL_DYN_PROVOKING    (1u << 12)
+#define NVMTL_DYN_LINE_WIDTH   (1u << 13)
 int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out);
 int  nvmtl_vk_cmd_abandon(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);
@@ -402,6 +419,13 @@ extern void (*nvmtl_pre_release_hook)(void *);
 extern void (*nvmtl_pre_submit_hook)(void);
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
 int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
+typedef struct {
+    nvk_image *img;
+    void *base;
+    size_t row_bytes;
+    size_t bytes;
+    nvk_buffer *cache;
+} nvmtl_host_upload_item;
 int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
 enum { NVMTL_SURFACE_UPLOAD_QUEUED = 0, NVMTL_SURFACE_UPLOAD_FALLBACK = 1, NVMTL_SURFACE_UPLOAD_FAILED = -1 };
 /* Snapshot one or two readable planes into owned staging and enqueue the transfer on the caller's Vulkan queue. */
@@ -436,6 +460,7 @@ int  nvmtl_vk_image_write_traced(nvk_queue *q, nvk_image *img, const void *src, 
                                  const nvmtl_surface_upload_trace *trace);
 int  nvmtl_vk_image_write_host_traced(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes,
                                       nvk_buffer *cache, const nvmtl_surface_upload_trace *trace);
+int  nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count, int *per_rc);
 int  nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
 void nvmtl_vk_host_pages_drop(nvk_buffer *cache);
 int  nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);
@@ -484,6 +509,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
 int  nvmtl_vk_pass_render_shadowed(const nvk_pass *ps);
 uint32_t nvmtl_vk_pass_shadowed_mask(const nvk_pass *ps);
+int  nvmtl_vk_pass_needs_fetch_shadow(const nvk_pass *ps, const nvk_pipeline *p);
 int  nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps);
 int  nvmtl_vk_pass_kind(const nvk_pass *ps);
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *front6, const uint32_t *back6);
@@ -601,6 +627,7 @@ int nvmtl_vk_buffer_readback(nvk_buffer *b, size_t off, size_t len, void *dst);
 void nvmtl_vk_image_destroy(nvk_image *i);
 // Finish in-flight uploads before CPU readback, image migration or backing destruction.
 void nvmtl_vk_image_upload_barrier(nvk_image *img);
+void nvmtl_vk_image_upload_reap(void);
 void nvmtl_vk_queue_destroy(nvk_queue *q);
 size_t nvmtl_vk_allocated_bytes(void);
 uint64_t nvmtl_vk_buffer_address(nvk_buffer *b);

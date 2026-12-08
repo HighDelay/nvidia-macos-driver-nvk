@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-host-page-cache-') as directory:
     directory = Path(directory)
     (directory / 'test.c').write_text(fixture.replace('@@METHODS@@', methods))
     subprocess.run(['xcrun', 'clang', '-O1', '-g', '-fsanitize=address,undefined',
-                    '-fno-sanitize-recover=all', str(directory / 'test.c'), '-o', str(directory / 'test')], check=True)
+                    '-fno-sanitize-recover=all', '-I' + str(ROOT / 'plugin'), str(directory / 'test.c'), '-o', str(directory / 'test')], check=True)
     subprocess.run([str(directory / 'test')], env={**os.environ, 'NVMTL_HOST_PAGES_MB': '1'}, check=True)
     for value in ('0', '-1', '17592186044416', '18446744073709551616', 'invalid'):
         subprocess.run([str(directory / 'test'), 'off'],

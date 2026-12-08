@@ -589,6 +589,11 @@ def stage(args):
             shared.unlink()
         elif shared.exists():
             shutil.rmtree(shared)
+        bundled_ai = work / "ai"
+        if bundled_ai.is_symlink() or bundled_ai.is_file():
+            bundled_ai.unlink()
+        elif bundled_ai.exists():
+            shutil.rmtree(bundled_ai)
         if nvrm:
             destination = work / NVRM
             shutil.rmtree(destination)
@@ -668,9 +673,9 @@ def stage(args):
         for major, accelerator in accelerators.items():
             if accelerator:
                 write_manifest(work / ACCEL[major].parent)
-        for name in ("install.sh", "Verify.command", "fw_fetch.sh", "sums_complete.sh"):
+        for name in ("install.sh", "Verify.command", "fw_fetch.sh", "sums_complete.sh", "ai_install.sh"):
             replace_file(REPO / "package" / name, work / name)
-        for name in ("install.sh", "uninstall.sh"):
+        for name in ("install.sh", "uninstall.sh", "ai_install.sh"):
             (work / name).chmod(0o755)
         validate_links(work)
         validate_native_gld(work)

@@ -79,7 +79,7 @@ def run_host_harness(source: str, name: str) -> str:
         cpp = Path(directory) / "nmframe.cpp"
         binary = Path(directory) / "nmframe"
         cpp.write_text(source)
-        subprocess.run([compiler, "-std=c++17", "-O0", str(cpp), "-o", str(binary)], check=True)
+        subprocess.run([compiler, "-std=c++17", "-O0", "-I", str(ACCEL.parent.parent), str(cpp), "-o", str(binary)], check=True)
         result = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
         return result.stdout.strip()
 
@@ -187,6 +187,8 @@ static void nvSurfMark(unsigned id, bool pending) {
     if (id < 128) fakeSurfacePending[id] = pending ? 1u : 0u;
     if (pending) ++fakePendingMarks; else ++fakeReadyMarks;
 }
+#include "nvrm_caller_policy.h"
+static uint32_t kauth_getuid() { return kNvWindowServerUid; }
 struct NVRMSurfShareEsc { unsigned surfaceID = 0; unsigned plane = 0; };
 static int proc_selfname(char *name, size_t size) {
     std::strncpy(name, "WindowServer", size);

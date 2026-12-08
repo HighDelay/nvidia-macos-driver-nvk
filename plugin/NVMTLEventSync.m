@@ -816,11 +816,13 @@ static NSError *nvmtl_device_removed_error(void)
     _reservation = nil;
 }
 - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)restart {
+    nvmtl_flush_surfin_batch(self);
     if (!_parts) _parts = [NSMutableArray new];
     nvmtl_g79_flush(self);
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
+    __atomic_fetch_add(&_sealGen, 1u, __ATOMIC_RELEASE);
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
@@ -975,6 +977,7 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
             [nvmtl_quarantined_parts addObject:p];
         }
     }
+    nvmtl_vk_image_upload_reap();
     if (!error && _presentations.count) {
         // Present on a serial queue of its own, in order, not on the execution queue: -[CAMetalDrawable present] takes the
         // layer's lock, which -[CAMetalLayer nextDrawable] holds on the app's thread, and a hook inside nextDrawable (the
@@ -1010,10 +1013,12 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
     // and holding these until the command buffer itself died filled VRAM until allocations were refused.
     [_scratch removeAllObjects]; _e78Ring = nil; _e78RingOff = 0; memset(_g79BRing, 0, sizeof _g79BRing);
+    __atomic_fetch_add(&_sealGen, 1u, __ATOMIC_RELEASE);
     [(NVMTLResSet *)_resources removeAllObjects]; [_stTwins removeAllObjects];
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
+    [_surfInPending removeAllObjects]; _surfInPending = nil;
     if (!error) nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
 }
@@ -1417,14 +1422,8 @@ static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
     if (async) dispatch_once(&once, ^{
-        // WindowServer's compositor can synchronously wait for this worker
-        // to submit a part and publish its completed writes.
-        const char *process = getprogname();
-        dispatch_queue_attr_t attributes = DISPATCH_QUEUE_SERIAL;
-        if (process && !strcmp(process, "WindowServer")) {
-            attributes = dispatch_queue_attr_make_with_qos_class(
-                attributes, QOS_CLASS_USER_INTERACTIVE, 0);
-        }
+        dispatch_queue_attr_t attributes = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         worker = dispatch_queue_create("nvmtl.execution", attributes);
     });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }

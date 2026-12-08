@@ -276,13 +276,14 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   NSMutableArray *_pixelSamplerKeys; // at most eight recent value snapshots, owned by this encoder
   // the sampler last set at each index through the plain setter; the command buffer's resources keep it alive
   __unsafe_unretained NVMTLSamplerState *_vsampAt[16], *_fsampAt[16];
+  const void *_retSeen[8]; unsigned _retNext; uint32_t _retGen;
   NVMTLRenderPipelineState *_svFor; NSData *_svKey; id _svSel; // the last sampler-variant choice of this encoder (NVMTL_NO_SV_MEMO)
   // the buffer and offset bound at each vertex/fragment index, read by embedded argument binding; plain arrays because
   // Apple's GL rebinds buffers for every draw, and a dictionary of (buffer, offset) arrays allocated on each one
   NVMTLBuffer *_vbufAt[NVMTL_NBUFAT], *_fbufAt[NVMTL_NBUFAT]; NSUInteger _vbufOff[NVMTL_NBUFAT], _fbufOff[NVMTL_NBUFAT];
   NVMTLRenderPipelineState *_ps;
   NSMutableArray *_scratch;
-  NVMTLDepthStencilState *_ds;
+  NVMTLDepthStencilState *_ds; BOOL _dsApplied;
   NVMTLBuffer *_tfb; NSUInteger _tfbOff, _tfbStride; float _tfScale; BOOL _tfScaleSet;
   NVMTLBuffer *_visBuf;
   uint32_t _visSlot; NSUInteger _visOffset;
@@ -347,16 +348,17 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
-@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
+@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; NSMutableArray *_surfInPending; uint32_t _sealGen; } @end
+void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb);
 // The last sealed part's immutable resource snapshot also owns the committed-use counts; no second list is needed.
 @interface NVMTLCommandBuffer () { @public NSSet *_gpuUses; BOOL _gpuUsesUncertain; } @end
-@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
-static inline void nvmtl_mips_written(NVMTLTexture *t) {
+@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } - (BOOL)nvmtlSurfaceCopyable; @end
+static inline void nvmtl_mips_written(__unsafe_unretained NVMTLTexture *t) {
     if (!t) return;
-    NVMTLTexture *root = t->_parent ?: t;
-    if ([root nvi]->mips > 1) __atomic_store_n(&root->_mipsWritten, YES, __ATOMIC_RELEASE);
+    __unsafe_unretained NVMTLTexture *root = t->_parent ? t->_parent : t;
+    if ((root == t ? &t->_i : [root nvi])->mips > 1) __atomic_store_n(&root->_mipsWritten, YES, __ATOMIC_RELEASE);
 }
-static inline void nvmtl_mip_written(NVMTLTexture *t, NSUInteger level) {
+static inline void nvmtl_mip_written(__unsafe_unretained NVMTLTexture *t, NSUInteger level) {
     if (t && (level || t->_baseLevel)) nvmtl_mips_written(t);
 }
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end

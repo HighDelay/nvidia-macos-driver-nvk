@@ -46,7 +46,7 @@ the instructions below continue to use the verified D3D11 route.
 1. Install the matching driver and extract [YAAGL NVK](https://github.com/HighDelay/yaagl-nvk/releases).
 2. Open the game's supplied Start command; use the NVIDIA NVK backend.
 3. For ZZZ, Settings → Game exposes **D3D12 (vkd3d-proton)** and **DLSS support**
-   separately. Both default off. Enabling DLSS requires D3D12 and an RTX GPU;
+   separately. Both default off. YAAGL's DLSS setting requires D3D12 and an RTX GPU;
    select the actual DLSS quality inside the game. The launcher installs the
    matching components in its private prefix and registers NGX with backups.
 4. Settings → General → **DXVK / NVK HUD** controls the overlay on the next
@@ -97,10 +97,10 @@ YAAGL alone does not change an older provider. No launcher setting is required.
 For troubleshooting, set `export WINE_NVK_PRESENT_REUSE=0` in the launch shell
 before starting Wine or YAAGL, then restart the game. Unset the variable to restore
 the default. The bridge reads it when creating a Vulkan device. This option is
-specific to the Wine frontend; Minecraft's separate frontend is unchanged.
+specific to the Wine frontend. Minecraft's frontend uses `NULLMOTH_PRESENT_REUSE`.
 
 Reuse retains up to three completed IOSurface imports and their command resources,
-with a 64 MiB allocation limit per swapchain. It releases the drawable after every
+with a 128 MiB allocation limit per swapchain. It releases the drawable after every
 present and keeps the GPU completion wait. See the
 [measurement and validation details](README.md#wine-presentation-resource-reuse).
 
@@ -111,8 +111,11 @@ separate copy queue is available. The worker acquires drawables and waits for th
 GPU copy while application submissions continue. It retains at most two jobs;
 GPU completion, publication ordering and timeout quarantine remain required.
 With VSync off, the worker can replace an older pending frame with a newer
-completed frame. Set `export NULLMOTH_PRESENT_MAILBOX=0` before launching Wine
-to keep ordered presentation for immediate swaps.
+frame. The game does not wait for that frame's rendering to finish. The worker
+paces copies to the display refresh, and immediate swapchains get at least four
+images. Set `export NULLMOTH_PRESENT_MAILBOX=0` before launching Wine to keep
+ordered presentation for immediate swaps. `NULLMOTH_MAILBOX_SYNC=1` restores the
+rendering wait. `NULLMOTH_MAILBOX_VSYNC=0` removes the display pacing.
 
 For troubleshooting, set `export WINE_NVK_ASYNC_PRESENT=0` before launching Wine
 or YAAGL, then restart the game. Unset it to restore the default. The synchronous
@@ -298,6 +301,22 @@ env WINEPREFIX="$nvk_prefix" \
   VKD3D_CONFIG=nodxr WINE_NVK_HUD=fps,frametimes DXVK_HUD=0 \
   "$nvk_wine" ./Game.exe
 ```
+
+For a **D3D11 game**, `install-d3d12` is not needed. The DXVK pair from the
+standard setup plus `install-dlss` is enough. Omit the D3D12 DLLs and
+`VKD3D_CONFIG` from the launch:
+
+```sh
+env WINEPREFIX="$nvk_prefix" \
+  DYLD_LIBRARY_PATH="$nvk_runtime/lib" \
+  WINEDLLOVERRIDES='d3d11,dxgi,nvapi64,nvngx,_nvngx=n' \
+  DXVK_ENABLE_NVAPI=1 WINE_NVK_EXPERIMENTAL=dlss \
+  "$nvk_wine" ./Game.exe
+```
+
+D3D11 DLSS SR passed the bounded probe but has not been tested in a game. A
+game that shuts NGX down before closing may crash on exit; see
+[status](README.md#d3d12-and-dlss).
 
 Then enable DLSS and choose its quality in the game. `WINE_NVK_EXPERIMENTAL`
 reaches Wine child processes and is forwarded to Mesa before it initializes.

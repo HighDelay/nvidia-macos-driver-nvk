@@ -57,6 +57,8 @@ fixture = r'''
 #include <vector>
 #define NVRM_SS_KERNEL_ABI
 #include "nvrm_surfshare_abi.h"
+#include "nvrm_caller_policy.h"
+#include "nvrm_root_owner.h"
 #ifndef NVRM_SS_PLANE_GPU_GROUP
 #define NVRM_SS_PLANE_GPU_GROUP 0x40000000u
 #define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 27u
@@ -153,6 +155,9 @@ static unsigned nvSurfWriterMark(unsigned id, bool pending, bool traced, bool *m
 static unsigned nvSurfWriterMark(unsigned id, bool pending, bool traced) {
     return nvSurfWriterMark(id, pending, traced, nullptr, nullptr);
 }
+static thread_local uint32_t callerUid = kNvWindowServerUid;
+static uint32_t kauth_getuid() { return callerUid; }
+static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
 @@PENDING@@
 @@GPU_ESCAPE@@
 static bool isPending(unsigned id) {
@@ -255,7 +260,8 @@ static bool nv_xnu_chat() { return false; }
 static void nv_pm_close(uint64_t) {}
 struct Owner { unsigned fPassDone=2; nv_state_t fNv; };
 struct Mapping { struct { bool valid=true; } context; };
-struct NvrmRuntimeDemand { void release() {} };
+static std::atomic<unsigned> runtimeReleases;
+struct NvrmRuntimeDemand { void release() { runtimeReleases++; } };
 struct NVRMUserClient {
     Owner owner;
     Owner *fOwner=&owner;
@@ -267,6 +273,8 @@ struct NVRMUserClient {
     uint64_t fPm=0;
     NvrmRuntimeDemand fRuntimeDemand;
     Mapping *fMapList=nullptr;
+    uint32_t fRoots[kNvRootSlots] = {};
+    unsigned fRootNext = 0;
     std::atomic<unsigned> terminations{0};
     struct Gate {
         IOLock *l;
@@ -351,7 +359,17 @@ static void dispatchChecks() {
     gated(client,NVRM_ESC_SURF_DIRTY,bad,sizeof bad,kIOReturnSuccess,1);
     gated(client,NVRM_ESC_SURF_DIRTY,request(9,0),sizeof p,kIOReturnSuccess,1);
     gated(client,NVRM_ESC_SURF_DIRTY,request(9,NVRM_SS_PLANE_TRYLOCK),sizeof p,kIOReturnSuccess,1);
-    gated(client,NVRM_ESC_SURF_VRAM,request(),sizeof p,kIOReturnSuccess,1);
+    gated(client,NVRM_ESC_SURF_VRAM,request(),sizeof p,kIOReturnSuccess,0);
+    {
+        auto foreign=request(); foreign.hClient=0x5151;
+        assert(!client.esc(NVRM_ESC_SURF_VRAM,&foreign,sizeof foreign) && foreign.status==NVRM_SS_OFF && !foreign.hSrcClient && !foreign.hSrcMemory);
+    }
+    client.fRoots[0]=0x5151;
+    {
+        auto owned=request(); owned.hClient=0x5151;
+        gated(client,NVRM_ESC_SURF_VRAM,owned,sizeof p,kIOReturnSuccess,1);
+    }
+    client.fRoots[0]=0;
     gated(client,0x42,request(),sizeof p,kIOReturnSuccess,0); assert(rmCalls==1);
     // Adapter readiness/PM accounting still guard ordinary RM use. Marks
     // remain stateless, including during bring-up or system PM transitions.
@@ -364,7 +382,10 @@ static void dispatchChecks() {
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && isPending(9));
     caller="OBS"; p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
-    caller="WindowServer"; gSurfGpuOn=0;
+    caller="WindowServer"; callerUid=501;
+    p=request(10,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && !isPending(10));
+    callerUid=kNvWindowServerUid; gSurfGpuOn=0;
     p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
     gSurfGpuOn=1; p=request(9);
@@ -374,7 +395,7 @@ static void dispatchChecks() {
     Latch entered, released; markEntered=&entered; releaseMark=&released; blockMark=true;
     Mapping mapping; client.fMapList=&mapping;
     std::thread inFlight([&] { auto done=request(); assert(!client.esc(NVRM_ESC_SURF_DIRTY,&done,sizeof done)); });
-    entered.wait(); assert(!client.clientClose() && client.terminations==1 && cleanups==1 && !mapping.context.valid);
+    entered.wait(); assert(!client.clientClose() && client.terminations==1 && cleanups==1 && runtimeReleases==1 && !mapping.context.valid);
     released.signal(); inFlight.join(); blockMark=false;
     const unsigned calls=serviceCalls;
     client.gate.mutex.lock();

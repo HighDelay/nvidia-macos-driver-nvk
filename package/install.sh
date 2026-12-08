@@ -7,9 +7,16 @@ INTEL_PANEL_CHOICE=ask
 AMD_PANEL_CHOICE=ask
 AUDIO_CHOICE=ask
 DLSS_CHOICE=ask
+LOCAL_AI_CHOICE=ask
 WEBKIT_CHOICE=ask
 EFI_TARGET=""
 [ "${NULLMOTH_DLSS:-0}" != 1 ] || DLSS_CHOICE=yes
+case "${NULLMOTH_AI:-}" in
+  1) LOCAL_AI_CHOICE=yes;;
+  0) LOCAL_AI_CHOICE=no;;
+  "") ;;
+  *) echo "STOP: NULLMOTH_AI must be 1 or 0" >&2; exit 2;;
+esac
 while [ "$#" != 0 ]; do
   case "$1" in
     --payload)
@@ -17,6 +24,8 @@ while [ "$#" != 0 ]; do
       HERE=$(cd "$2" && pwd) || exit 2; shift 2;;
     --dlss=yes) DLSS_CHOICE=yes; shift;;
     --dlss=no) DLSS_CHOICE=no; shift;;
+    --local-ai=yes) LOCAL_AI_CHOICE=yes; shift;;
+    --local-ai=no) LOCAL_AI_CHOICE=no; shift;;
     --audio=yes) AUDIO_CHOICE=yes; shift;;
     --audio=no) AUDIO_CHOICE=no; shift;;
     --intel-panel=yes) INTEL_PANEL_CHOICE=yes; shift;;
@@ -27,7 +36,7 @@ while [ "$#" != 0 ]; do
     --efi-target)
       [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "STOP: --efi-target 后必须是 diskXsY 或已挂载的 EFI/OC 路径" >&2; exit 2; }
       EFI_TARGET=$2; shift 2;;
-    *) echo "STOP: invalid arguments. Use --payload DIR, --intel-panel=yes|no, --amd-panel=yes|no, --audio=yes|no, --dlss=yes|no, --webkit-fixup=manual|auto|skip or --efi-target TARGET. 参数无效，可用 --payload 目录、--intel-panel=yes|no、--amd-panel=yes|no、--audio=yes|no、--dlss=yes|no、--webkit-fixup=manual|auto|skip 或 --efi-target 目标。" >&2; exit 2;;
+    *) echo "STOP: invalid arguments. Use --payload DIR, --intel-panel=yes|no, --amd-panel=yes|no, --audio=yes|no, --dlss=yes|no, --local-ai=yes|no, --webkit-fixup=manual|auto|skip or --efi-target TARGET. 参数无效，可用 --payload 目录、--intel-panel=yes|no、--amd-panel=yes|no、--audio=yes|no、--dlss=yes|no、--local-ai=yes|no、--webkit-fixup=manual|auto|skip 或 --efi-target 目标。" >&2; exit 2;;
   esac
 done
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
@@ -577,6 +586,12 @@ done
 ok "测试集合已包含所有选定的 kext"
 [ "${CHECK:-0}" = 1 ] && { rm -rf "$T"; echo; echo "CHECK PASS (nothing changed)"; exit 0; }
 
+SIPS=$(csrutil status 2>/dev/null)
+if printf '%s\n' "$SIPS" | grep -q 'status: enabled\.' || printf '%s\n' "$SIPS" | grep -q 'Filesystem Protections: enabled'; then
+  rm -rf "$T"
+  die "System Integrity Protection is protecting the driver's folders on this start, so nothing can be installed. Set csr-active-config to 0x0A43 in OpenCore's config.plist, restart once so OpenCore applies it, then run the installer again / 当前启动的 SIP 保护了驱动目录。请在 OpenCore 中设置 csr-active-config 为 0x0A43，重启后重新安装"
+fi
+
 FWSRC="$HERE/Users/Shared/nvfw"
 if [ ! -d "$FWSRC" ]; then
   [ -x "$HERE/fw_fetch.sh" ] || die "缺少固件获取工具 fw_fetch.sh，未更改驱动"
@@ -992,6 +1007,49 @@ if [ "${NULLMOTH_GPU_BOOST:-}" = 1 ]; then
   fi
 fi
 
+LOCAL_AI_DONE=0
+ai_step_covered() {
+  grep -qE '^[0-9a-fA-F]{64} [ *](\./)?ai_install\.sh$' "$HERE/SHA256SUMS"
+}
+if [ -f "$HERE/ai_install.sh" ] && ! ai_step_covered; then
+  echo "   NOTE: this package's SHA256SUMS does not cover Local AI; skipping it."
+elif [ -f "$HERE/ai_install.sh" ]; then
+  LOCAL_AI_STAGED=0
+  LOCAL_AI_DIR_PRESENT=0
+  if [ ! -L /Library/NullMoth ] && [ -d /Library/NullMoth ] && [ ! -L /Library/NullMoth/ai ] && [ -d /Library/NullMoth/ai ]; then
+    LOCAL_AI_DIR_PRESENT=1
+    if [ -f /Library/NullMoth/ai/enabled ] && [ ! -L /Library/NullMoth/ai/enabled ]; then
+      LOCAL_AI_STAGED=1
+    fi
+  fi
+  if [ "$LOCAL_AI_CHOICE" = ask ] && [ "$LOCAL_AI_STAGED" = 1 ]; then
+    LOCAL_AI_CHOICE=yes
+  elif [ "$LOCAL_AI_CHOICE" = ask ]; then
+    if [ -t 0 ]; then
+      printf '\n%s\n' '----------------------------------------------------------------------'
+      printf '   启用 GeekAudio Hackintosh-cuda 本地 AI 安装助手？重启后手动运行助手时才会下载约 300 MB。 [y/N] '
+      answer=''; IFS= read -r answer || answer=''
+      case "$answer" in y|Y|yes|YES|Yes) LOCAL_AI_CHOICE=yes;; *) LOCAL_AI_CHOICE=skip;; esac
+    else
+      LOCAL_AI_CHOICE=skip
+    fi
+  fi
+  if [ "$LOCAL_AI_CHOICE" = yes ]; then
+    step "Local AI (Hackintosh-cuda by GeekAudio)"
+    if /bin/bash "$HERE/ai_install.sh" --stage; then
+      LOCAL_AI_DONE=1
+      echo "   Local AI is staged. After the restart, run: /Library/NullMoth/ai/ai_install.sh"
+    else
+      echo "   NOTE: Local AI is not staged; the driver itself is installed."
+    fi
+  elif [ "$LOCAL_AI_CHOICE" = no ]; then
+    if [ "$LOCAL_AI_STAGED" = 1 ] || [ "$LOCAL_AI_DIR_PRESENT" = 1 ]; then
+      step "Local AI (removing staged helper)"
+      /bin/bash "$HERE/ai_install.sh" --remove || echo "   NOTE: Local AI staging could not be removed; the driver itself is installed."
+    fi
+  fi
+fi
+
 # Optional WebKit helper lives in OpenCore, never the system kext repositories.
 # This runs after the driver transaction. EFI failures retain the working driver.
 webkit_manual() {
@@ -1055,5 +1113,8 @@ if [ "$ALLOWED" = "$(echo $KEXTS | wc -w | tr -d ' ')" ]; then
   echo "这是对已批准扩展的更新：重启一次即可。macOS 可能提示扩展已更新；新驱动会在本次重启时加载，无需再次批准。"
 else
   echo "如果 macOS 提示，请在“系统设置”>“隐私与安全性”中允许这些扩展，然后再重启一次。"
+fi
+if [ "$LOCAL_AI_DONE" = 1 ]; then
+  echo "本地 AI：重启后运行 /Library/NullMoth/ai/ai_install.sh"
 fi
 echo "撤销安装：sudo ./uninstall.sh $BK"

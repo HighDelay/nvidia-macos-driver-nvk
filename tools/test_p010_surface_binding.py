@@ -49,6 +49,7 @@ stats_end = OBJECTS.index("static int nvmtl_p010_host_budget_reserve", stats_sta
 P010_MAPPING_STATS = OBJECTS[stats_start:stats_end]
 
 binding = extract_function(OBJECTS, "static void nvmtl_surface_in_for_cb(")
+batch_on = extract_function(OBJECTS, "static int nvmtl_surfin_batch_on(")
 P010_HELPERS = [
     extract_function(OBJECTS, "BOOL nvmtl_p010_windowserver_texture("),
     extract_function(OBJECTS, "static NVMTLTexture *nvmtl_p010_binding_root("),
@@ -102,7 +103,7 @@ typedef struct __IOSurface {
 } Surface;
 typedef struct { void *buf, *map; size_t size; int imported; } nvk_buffer;
 typedef struct { int marker; } nvk_queue;
-typedef struct { unsigned w, h, bpp, mtl_type, mips, layers, samples, usage; void *img; } FakeImage;
+typedef struct { unsigned w, h, bpp, mtl_type, mips, layers, samples, usage, bw, bh, layout; void *img; } FakeImage;
 typedef FakeImage nvk_image;
 typedef struct { int marker; } NVMTLHostPages;
 #define CFNumberGetTypeID() 1u
@@ -113,7 +114,7 @@ typedef struct { int marker; } NVMTLHostPages;
 #define kIOSurfaceLockReadOnly 1
 enum { MTLTextureUsageShaderRead = 1, MTLTextureUsageRenderTarget = 4 };
 enum { MTLPixelFormatR8Unorm = 10, MTLPixelFormatRG8Unorm = 30, MTLPixelFormatR16Unorm = 25, MTLPixelFormatRG16Unorm = 65 };
-enum { MTLTextureType2D = 2 };
+enum { MTLTextureType2D = 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL = 5 };
 enum { NVMTL_SURFACE_UPLOAD_QUEUED = 0, NVMTL_SURFACE_UPLOAD_FALLBACK = 1, NVMTL_SURFACE_UPLOAD_FAILED = -1 };
 #define NVMTL_P010_HOST_IMPORT_CAP (128ull << 20)
 #define NVMTL_P010_MAPPING_CACHE_COUNT 8u
@@ -258,6 +259,7 @@ static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOO
 
 @interface NVMTLCommandBuffer : NSObject {
 @public NSMutableSet *_surfOverwrites, *_pendingWrites;
+    NSMutableArray *_surfInPending;
 }
 @end
 @implementation NVMTLCommandBuffer
@@ -279,6 +281,7 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
     return cb && [cb->_pendingWrites containsObject:t];
 }
 static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger p) { (void)s; return (uint32_t)(20 + p); }
+static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger p, uint32_t seed) { (void)s; (void)p; (void)seed; return 0; }
 static void nvmtl_vram_tag_set(IOSurfaceRef s, NSUInteger p, uint32_t seed) { (void)s; (void)p; (void)seed; }
 static NVMTLP010HostMapping *nvmtl_p010_mapping_get(NVMTLTexture *root, NVMTLTexture *companion,
         IOSurfaceRef surface, void *base, size_t size, BOOL *warm) {
@@ -803,7 +806,7 @@ checks = checks.replace(
 )
 source = (ROOT / "plugin/nvmtl_trace_gate.h").read_text() + "\n" + TRACE_HEADER + "\n" + fixture + "\n" + P010_SYSCTL_STUB + "\n" + P010_MAPPING_STATS + "\n" + \
     P010_STATS_GATE_TEST + "\n" + surfin_import + "\n" + frame_lease + "\n" + \
-    frame_lease_release + "\n" + "\n".join(P010_HELPERS) + "\n" + pair_registration + "\n" + binding + "\n" + checks
+    frame_lease_release + "\n" + "\n".join(P010_HELPERS) + "\n" + pair_registration + "\n" + batch_on + "\n" + binding + "\n" + checks
 source = source.replace("#define NVMTL_P010_HOST_IMPORT_CAP (128ull << 20)", P010_HOST_IMPORT_CAP, 1)
 with tempfile.TemporaryDirectory() as temporary:
     test_source = Path(temporary) / "test.m"
@@ -815,5 +818,6 @@ with tempfile.TemporaryDirectory() as temporary:
     )
     test_env = os.environ.copy()
     test_env.pop("NVMTL_SURFIN_UPLOAD", None)
+    test_env.pop("NVMTL_SURFIN_BATCH", None)
     subprocess.run([str(executable)], check=True, env=test_env)
     subprocess.run([str(executable), "--cpu-gate"], check=True, env=test_env)
