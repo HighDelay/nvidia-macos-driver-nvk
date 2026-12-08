@@ -115,7 +115,7 @@ class StagePackage(unittest.TestCase):
         self.assertEqual((self.output / STAGE.VIDEO_ADDON).read_bytes(), library.read_bytes())
         conf = (self.output / STAGE.RUNTIME / "nvrm610.conf").read_text()
         self.assertIn("NVMTL_WEBKIT_NVDEC=1\n", conf)
-        self.assertIn("\nNVMTL_SANDBOX_NVDEC=Stremio\n", conf)
+        self.assertIn("\nNVMTL_SANDBOX_NVDEC=Stremio,QQLive\n", conf)
         self.assertIn("NVMTL_NVENCVT=OBS\n", conf)
         self.assertNotIn("NVMTL_NVENCVT=1\n", conf)
         self.assert_manifest(self.output)

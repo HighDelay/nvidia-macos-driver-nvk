@@ -33,9 +33,10 @@ Other native sandboxed players can opt in through the list below. A pre-existing
 explicit setting is preserved. Restart the application after changing it; no
 reboot is needed for a userland codec update.
 
-A sandboxed player such as Stremio can register the hardware decoders in its own
-process when listed in `NVMTL_SANDBOX_NVDEC`. The package lists `Stremio` by
-default. To customize the list, put the setting in the `my settings, kept on update`
+A sandboxed player can register the hardware decoders in its own process when
+listed in `NVMTL_SANDBOX_NVDEC` and its accelerator bridge is accessible. The package
+lists `Stremio` and Tencent Video (`QQLive`) by default. To customize the list, put
+the setting in the `my settings, kept on update`
 block of `nvrm610.conf`. Separate exact process names with commas and keep the
 value within 64 characters for installer updates. Use an empty value to disable
 the list. Remove an app whose picture freezes.
