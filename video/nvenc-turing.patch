@@ -500,7 +500,7 @@ index 6d8f516..d8a6380 100644
 +// Returns the measured two-plane Main10 untile time in microseconds, or zero for other paths.
 +unsigned hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h, unsigned x0, unsigned y0, bool parallel);
 diff --git a/src/hevcparse.c b/src/hevcparse.c
-index e35ec38..48f8fce 100644
+index e35ec38..1de6217 100644
 --- a/src/hevcparse.c
 +++ b/src/hevcparse.c
 @@ -1,5 +1,6 @@
@@ -595,7 +595,7 @@ index e35ec38..48f8fce 100644
          }
          rps.num_positive = k;
          if (i + k > 32) return -1;
-@@ -193,15 +210,30 @@ static int st_ref_pic_set(Br *r, HevcStRps *sets, int idx, int num_sets, HevcStR
+@@ -193,18 +210,34 @@ static int st_ref_pic_set(Br *r, HevcStRps *sets, int idx, int num_sets, HevcStR
          rps.num_negative = (int)ue(r); rps.num_positive = (int)ue(r);
          if (rps.num_negative > 16 || rps.num_positive > 16) return -1;
          int poc = 0;
@@ -627,8 +627,13 @@ index e35ec38..48f8fce 100644
 +}
  int hevc_parse_sps(HevcParams *p, const uint8_t *nal, size_t len)
  {
-     static Br r; br_init(&r, nal, len);
-@@ -263,7 +295,7 @@ int hevc_parse_sps(HevcParams *p, const uint8_t *nal, size_t len)
+-    static Br r; br_init(&r, nal, len);
++    Br r;
++    br_init(&r, nal, len);
+     HevcSps s; memset(&s, 0, sizeof s);
+     s.vps_id = (int)u(&r, 4); s.max_sub_layers_minus1 = (int)u(&r, 3); u1(&r);
+     profile_tier_level(&r, &s, s.max_sub_layers_minus1);
+@@ -263,7 +296,7 @@ int hevc_parse_sps(HevcParams *p, const uint8_t *nal, size_t len)
          }
          if (multilayer) u1(&r);                                // inter_view_mv_vert_constraint_flag (F.7.3.2.2.5)
      }
@@ -637,7 +642,27 @@ index e35ec38..48f8fce 100644
      s.end_bit = ext_data ? 0 : (int)r.bit; s.valid = true;
      p->sps[s.sps_id] = s;
      return s.sps_id;
-@@ -485,15 +517,20 @@ int hevc_parse_slice_header(const HevcParams *p, const uint8_t *nal, size_t len,
+@@ -272,7 +305,8 @@ int hevc_parse_sps(HevcParams *p, const uint8_t *nal, size_t len)
+ // ---- PPS (7.3.2.3) ----
+ int hevc_parse_pps(HevcParams *p, const uint8_t *nal, size_t len)
+ {
+-    static Br r; br_init(&r, nal, len);
++    Br r;
++    br_init(&r, nal, len);
+     HevcPps q; memset(&q, 0, sizeof q);
+     q.pps_id = (int)ue(&r); q.sps_id = (int)ue(&r);
+     if (q.pps_id > 63 || q.sps_id > 15) return -1;
+@@ -363,7 +397,8 @@ static void pred_weight_table(Br *r, const HevcSps *sps, const HevcSlice *s)
+ 
+ int hevc_parse_slice_header(const HevcParams *p, const uint8_t *nal, size_t len, HevcSlice *s)
+ {
+-    static Br r; br_init(&r, nal, len);
++    Br r;
++    br_init(&r, nal, len);
+     memset(s, 0, sizeof *s);
+     if (len < 2) return -1;
+     s->nal_type = (nal[0] >> 1) & 63; s->temporal_id = (nal[1] & 7) - 1;
+@@ -485,15 +520,20 @@ int hevc_parse_slice_header(const HevcParams *p, const uint8_t *nal, size_t len,
  // ---- picture order count (8.3.1) ----
  int hevc_poc(HevcPocState *st, const HevcSps *sps, const HevcSlice *s, bool no_rasl_output)
  {
