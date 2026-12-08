@@ -361,7 +361,7 @@ index b41e26c04d1d369f2fabaeb5280b2dc7032a4f43..8a95f4551be90ab32c4cc2c942667fe4
  	if (c == 1)
  		snprintf(buf, buflen, "mono");
 diff --git a/realmac27/audio/NMXAudio/nmx_audio_kext.cpp b/realmac27/audio/NMXAudio/nmx_audio_kext.cpp
-index 508fe00b93521e4754f54ea4b60f3fd27049f7eb..a0d67e77e91bce3ffa09049d6e3fb9bfec812fcd 100644
+index 508fe00b93521e4754f54ea4b60f3fd27049f7eb..9fbfb53322bec8509002c6f6b2b2fbf0dd4b4a65 100644
 --- a/realmac27/audio/NMXAudio/nmx_audio_kext.cpp
 +++ b/realmac27/audio/NMXAudio/nmx_audio_kext.cpp
 @@ -16,6 +16,8 @@
@@ -941,15 +941,16 @@ index 508fe00b93521e4754f54ea4b60f3fd27049f7eb..a0d67e77e91bce3ffa09049d6e3fb9bf
      if (self->dev_ == nullptr) {
          IOLog("NMXAudio: no driver took %04x:%04x\n", self->pci_->configRead16(kIOPCIConfigVendorID),
                self->pci_->configRead16(kIOPCIConfigDeviceID));
-@@ -509,6 +828,7 @@ void NMXAudio::attachThread(void *arg, wait_result_t)
+@@ -509,6 +828,8 @@ void NMXAudio::attachThread(void *arg, wait_result_t)
          self->pci_->joinPMtree(self);
          self->registerPowerDriver(self, states, 2);
++        self->changePowerStateTo(1);
          self->registerService();
 +        self->startDisplayPoll();
          self->attach_ = 1;
      }
      /* the guard comes off once audio has run for two minutes (the first controller's thread does it) */
-@@ -521,24 +841,125 @@ void NMXAudio::attachThread(void *arg, wait_result_t)
+@@ -521,24 +842,125 @@ void NMXAudio::attachThread(void *arg, wait_result_t)
      self->release();
  }
  
@@ -1086,7 +1087,7 @@ index 508fe00b93521e4754f54ea4b60f3fd27049f7eb..a0d67e77e91bce3ffa09049d6e3fb9bf
  }
  
  extern "C" void nmx_audio_diag_publish(const char *text)
-@@ -547,20 +968,19 @@ extern "C" void nmx_audio_diag_publish(const char *text)
+@@ -547,20 +969,19 @@ extern "C" void nmx_audio_diag_publish(const char *text)
          g_attaching->setProperty("nmx-hda-diag", text);
  }
  
@@ -1117,7 +1118,7 @@ index 508fe00b93521e4754f54ea4b60f3fd27049f7eb..a0d67e77e91bce3ffa09049d6e3fb9bf
  }
  
  extern "C" void nmx_audio_block_done(void *engine, struct pcm_channel *)
-@@ -570,25 +990,55 @@ extern "C" void nmx_audio_block_done(void *engine, struct pcm_channel *)
+@@ -570,25 +991,55 @@ extern "C" void nmx_audio_block_done(void *engine, struct pcm_channel *)
  
  void NMXAudio::stop(IOService *provider)
  {
@@ -1173,7 +1174,7 @@ index 508fe00b93521e4754f54ea4b60f3fd27049f7eb..a0d67e77e91bce3ffa09049d6e3fb9bf
  extern "C" {
  kern_return_t nmx_audio_kmod_start(kmod_info_t *ki, void *data);
  kern_return_t nmx_audio_kmod_stop(kmod_info_t *ki, void *data);
-@@ -596,9 +1046,10 @@ kern_return_t nmx_audio_kmod_stop(kmod_info_t *ki, void *data);
+@@ -596,9 +1047,10 @@ kern_return_t nmx_audio_kmod_stop(kmod_info_t *ki, void *data);
  
  kern_return_t nmx_audio_kmod_start(kmod_info_t *, void *)
  {
@@ -1186,7 +1187,7 @@ index 508fe00b93521e4754f54ea4b60f3fd27049f7eb..a0d67e77e91bce3ffa09049d6e3fb9bf
  }
  
  kern_return_t nmx_audio_kmod_stop(kmod_info_t *, void *)
-@@ -607,15 +1058,17 @@ kern_return_t nmx_audio_kmod_stop(kmod_info_t *, void *)
+@@ -607,15 +1059,17 @@ kern_return_t nmx_audio_kmod_stop(kmod_info_t *, void *)
          nmx_port_stop();
      if (g_devices)
          g_devices->release();
