@@ -30,6 +30,7 @@ fixture = r'''
 #include <cstring>
 #include <vector>
 #include "nvrm_ddc_abi.h"
+#include "nvrm_ddc_brightness_check.h"
 #include "nvrm_ddc_vcp.h"
 #include "nvrm_eld.h"
 #include "nvrm-fb-safety.h"
@@ -59,7 +60,13 @@ struct NVRMDisplayGate {
     bool valid() { return true; }
 };
 static int OSAddAtomic(int, const int *n) { return *n; }
+using IOInterruptState = int;
+static IOInterruptState IOSimpleLockLockDisableInterrupt(void *) { return 0; }
+static void IOSimpleLockUnlockEnableInterrupt(void *, IOInterruptState) {}
 struct FB {
+    void *fFlipCacheLock = this;
+    NVRMBrightnessCheck fDdcCheck;
+    UInt64 fDdcPending = 0;
     bool fInternal = false, awake = true;
     int fStopping = 0;
     bool rmGpuReady() { return awake; }
@@ -266,6 +273,16 @@ int main() {
     fb.fStopping = 0;
     gWhileWaiting = nullptr;
     assert(requestResult(fb, 0, s) == kIOReturnSuccess);
+
+    unsigned char rawSet[] = {0x51, 0x84, 0x03, 0x10, 0, 23, 0xbf};
+    FB raw;
+    raw.fDdcPending = (UInt64(1) << 32) | 40;
+    raw.fDdcCheck.begin(raw.fDdcPending, 1);
+    IOI2CRequest rawReq = req(rawSet, sizeof rawSet, nullptr, 0);
+    rawSet[6] ^= 1;
+    assert(requestResult(raw, 0, rawReq) == kIOReturnSuccess && raw.fDdcCheck.request);
+    rawSet[6] ^= 1;
+    assert(requestResult(raw, 0, rawReq) == kIOReturnSuccess && !raw.fDdcCheck.request && !raw.fDdcPending);
 
     // ABI helpers
     assert(nvrmDdcAddr7(0x6E, false) == 0x37 && nvrmDdcAddr7(0x6F, true) == 0x37 && nvrmDdcAddr7(0xA0, false) == 0x50);

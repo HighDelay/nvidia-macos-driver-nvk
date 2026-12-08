@@ -45,6 +45,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 }
 #include "nvrm-hud.h"
 #include "nvrm-fb-safety.h"
+#include "../nvrm_ddc_brightness_check.h"
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrmfb_scaled_desktop.h"
 #include "nvrmfb_start_rate.h"
@@ -519,6 +520,7 @@ class NVRMExternalBrightness : public IODisplayParameterHandler {
     bool fVolumeUnsupported = false;
     IODisplay *fRetryDisplay = nullptr;
     UInt32 fRetryGeneration = 0;
+    UInt64 fBrightnessDisplayID = 0;
     UInt32 fAttachBrightness = 0;
     UInt32 fAttachMaximum = 0;
     UInt32 fAttachGeneration = 0;
@@ -529,6 +531,7 @@ class NVRMExternalBrightness : public IODisplayParameterHandler {
     bool publishParameters(IODisplay *display, bool probeVolume, bool &retry);
 public:
     void probeBeforeDisplayMatch();
+    void reconcileBrightness(UInt64 serial, UInt32 actual);
     void retryProbe();
     void cancelProbe() { OSSafeReleaseNULL(fRetryDisplay); }
     void setFramebuffer(NVRMNVDAFramebuffer *framebuffer);
@@ -1079,6 +1082,9 @@ public:
     IOCommandGate *fDdcBrightnessGate = nullptr;
     thread_call_t fDdcBrightnessCall = nullptr;
     thread_call_t fDdcProbeCall = nullptr;
+    thread_call_t fDdcCheckCall = nullptr;
+    NVRMBrightnessCheck fDdcCheck;
+    UInt64 fDdcBatchUntil = 0;
     IORecursiveLock *fDdcSinkLock = nullptr; // native DDC writes and changes to the sink; never taken by flips
     bool fDdcInFlight = false;
     bool fDdcPowered = false;
@@ -1095,6 +1101,11 @@ public:
     void publishDdcBrightness();
     static void ddcBrightnessFire(thread_call_param_t, thread_call_param_t);
     IOReturn writeDdcBrightness();
+    void armDdcBrightnessCheck(UInt64 serial);
+    static void ddcCheckFire(thread_call_param_t, thread_call_param_t);
+    void checkDdcBrightness();
+    IOReturn reconcileBrightnessGated(void *serial, void *actual, void *, void *);
+    bool currentDdcBrightnessCheck(UInt64 serial) const;
     static void ddcProbeFire(thread_call_param_t, thread_call_param_t);
     IOReturn ddcProbeGated(void *, void *, void *, void *);
     void scheduleDdcProbe(unsigned delayMs);
@@ -3992,6 +4003,7 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
         if (fDdcBrightness) { fDdcBrightness->detach(this); OSSafeReleaseNULL(fDdcBrightness); }
         if (fDdcBrightnessCall) { thread_call_free(fDdcBrightnessCall); fDdcBrightnessCall = nullptr; }
         if (fDdcProbeCall) { thread_call_free(fDdcProbeCall); fDdcProbeCall = nullptr; }
+        if (fDdcCheckCall) { thread_call_free(fDdcCheckCall); fDdcCheckCall = nullptr; }
         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
         {
             NVRMDisplayGate gate;
@@ -4134,7 +4146,7 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
         thread_call_free(fCursorCall);
         fCursorCall = nullptr;
     }
-    thread_call_t *calls[] = {&fCopyPresentCall, &fHwVblCall, &fReflip, &fGpuWake, &fBars, &fVblTimer, &fSampler, &fHeadProbe, &fConnectNotify, &fAudioCall, &fDdcBrightnessCall, &fDdcProbeCall};
+    thread_call_t *calls[] = {&fCopyPresentCall, &fHwVblCall, &fReflip, &fGpuWake, &fBars, &fVblTimer, &fSampler, &fHeadProbe, &fConnectNotify, &fAudioCall, &fDdcBrightnessCall, &fDdcProbeCall, &fDdcCheckCall};
     for (unsigned i = 0; i < sizeof calls / sizeof calls[0]; ++i) {
         thread_call_t call = *calls[i];
         if (!call) continue;
@@ -6935,6 +6947,7 @@ void NVRMExternalBrightness::free()
 
 bool NVRMExternalBrightness::setDisplay(IODisplay *display)
 {
+    fBrightnessDisplayID = 0;
     OSSafeReleaseNULL(fRetryDisplay);
     OSSafeReleaseNULL(fParameters);
     fGeneration = fVolumeGeneration = 0;
@@ -7064,6 +7077,7 @@ bool NVRMExternalBrightness::publishParameters(IODisplay *display, bool probeVol
         if (addBrightness) {
             fMaximum = brightnessMax;
             fGeneration = brightnessGeneration;
+            fBrightnessDisplayID = display->getRegistryEntryID();
             BLLOG("external brightness: published for %s at %u/%u", display->getName(), brightness, brightnessMax);
         }
         if (addVolume) {
@@ -7080,6 +7094,27 @@ bool NVRMExternalBrightness::publishParameters(IODisplay *display, bool probeVol
     params->release();
     retry |= addVolume || addBrightness;
     return false;
+}
+
+void NVRMExternalBrightness::reconcileBrightness(UInt64 serial, UInt32 actual)
+{
+    if (!fParameters || !fBrightnessDisplayID || actual > fMaximum) return;
+    OSDictionary *range = OSDynamicCast(OSDictionary, fParameters->getObject(gIODisplayBrightnessKey));
+    OSNumber *level = range ? OSDynamicCast(OSNumber, range->getObject(gIODisplayValueKey)) : nullptr;
+    if (!level) return;
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFramebuffer->fFlipCacheLock);
+    const auto &check = fFramebuffer->fDdcCheck;
+    const bool update = fFramebuffer->currentDdcBrightnessCheck(serial) && fGeneration == (check.request >> 32) &&
+                        level->unsigned32BitValue() == static_cast<UInt32>(check.request) - 1;
+    if (update) level->setValue(actual);
+    IOSimpleLockUnlockEnableInterrupt(fFramebuffer->fFlipCacheLock, state);
+    if (update) {
+        OSDictionary *matching = IOService::registryEntryIDMatching(fBrightnessDisplayID);
+        IOService *display = matching ? IOService::copyMatchingService(matching) : nullptr;
+        OSSafeReleaseNULL(matching);
+        if (display) display->messageClients(kIOMessageServicePropertyChange);
+        OSSafeReleaseNULL(display);
+    }
 }
 
 bool NVRMExternalBrightness::doIntegerSet(OSDictionary *params, const OSSymbol *key, UInt32 value)
@@ -7106,9 +7141,11 @@ void NVRMNVDAFramebuffer::publishDdcBrightness()
     fDdcBrightness->setFramebuffer(this);
     fDdcBrightnessCall = nvrmfbCall(ddcBrightnessFire, this);
     fDdcProbeCall = nvrmfbCall(ddcProbeFire, this);
-    if (!fDdcBrightnessCall || !fDdcProbeCall) {
+    fDdcCheckCall = nvrmfbCall(ddcCheckFire, this);
+    if (!fDdcBrightnessCall || !fDdcProbeCall || !fDdcCheckCall) {
         if (fDdcBrightnessCall) { thread_call_free(fDdcBrightnessCall); fDdcBrightnessCall = nullptr; }
         if (fDdcProbeCall) { thread_call_free(fDdcProbeCall); fDdcProbeCall = nullptr; }
+        if (fDdcCheckCall) { thread_call_free(fDdcCheckCall); fDdcCheckCall = nullptr; }
         fDdcBrightness->detach(this);
         OSSafeReleaseNULL(fDdcBrightness);
         return;
@@ -7175,11 +7212,18 @@ bool NVRMNVDAFramebuffer::queueDdcControl(uint8_t code, UInt32 value, UInt32 gen
     const bool volume = code == kNvrmVcpSpeakerVolume;
     const UInt64 request = (UInt64(generation) << 32) | (UInt64(value) + 1);
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+    UInt64 deadline = 0;
+    if (!volume) {
+        if (!__atomic_load_n(&fDdcPending, __ATOMIC_RELAXED))
+            clock_interval_to_deadline(kNvrmBrightnessBurstMs, kMillisecondScale, &fDdcBatchUntil);
+        if (!__atomic_load_n(&fDdcVolumePending, __ATOMIC_RELAXED)) deadline = fDdcBatchUntil;
+        fDdcCheck.begin(request, __atomic_load_n(&fDdcGeneration, __ATOMIC_ACQUIRE));
+    }
     (volume ? fDdcVolumePendingAt : fDdcPendingAt) = mach_absolute_time();
     __atomic_store_n(volume ? &fDdcVolumePending : &fDdcPending, request, __ATOMIC_RELEASE);
     IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
     setProperty(volume ? "NVRMExternalSpeakerVolumeRequested" : "NVRMExternalBrightnessRequested", value, 32);
-    scheduleCall(fDdcBrightnessCall, 0);
+    scheduleCall(fDdcBrightnessCall, deadline);
     return true;
 }
 
@@ -7218,7 +7262,16 @@ IOReturn NVRMNVDAFramebuffer::writeDdcBrightness()
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
     const bool brightnessPending = __atomic_load_n(&fDdcPending, __ATOMIC_ACQUIRE) != 0;
     const bool volumePending = __atomic_load_n(&fDdcVolumePending, __ATOMIC_ACQUIRE) != 0;
-    const bool volume = volumePending && (!brightnessPending || fDdcVolumePendingAt < fDdcPendingAt);
+    const bool brightnessWaiting = brightnessPending && mach_absolute_time() < fDdcBatchUntil;
+    const bool volume = volumePending && (!brightnessPending || brightnessWaiting || fDdcVolumePendingAt < fDdcPendingAt);
+    if (!volume && brightnessWaiting) {
+        const UInt64 deadline = fDdcBatchUntil;
+        IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+        scheduleCall(fDdcBrightnessCall, deadline);
+        return kIOReturnSuccess;
+    }
+    const UInt64 serial = fDdcCheck.serial;
+    const UInt64 link = fDdcCheck.link;
     const UInt64 request = __atomic_exchange_n(volume ? &fDdcVolumePending : &fDdcPending, 0, __ATOMIC_ACQ_REL);
     const UInt64 queuedAt = volume ? fDdcVolumePendingAt : fDdcPendingAt;
     IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
@@ -7226,6 +7279,7 @@ IOReturn NVRMNVDAFramebuffer::writeDdcBrightness()
     const UInt32 busyRetries = fDdcBusyRetries;
     fDdcBusyRetries = 0;
     if (!sink.valid() || !request || OSAddAtomic(0, &fStopping) ||
+        (!volume && link != __atomic_load_n(&fDdcGeneration, __ATOMIC_ACQUIRE)) ||
         (request >> 32) != __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED) ||
         fDpyLost || fEdidSwapped || !__atomic_load_n(&fDdcPowered, __ATOMIC_ACQUIRE) || !rmGpuReady())
         return kIOReturnOffline;
@@ -7248,7 +7302,89 @@ IOReturn NVRMNVDAFramebuffer::writeDdcBrightness()
     if (r == kIOReturnSuccess)
         setProperty(volume ? "NVRMExternalSpeakerVolumeWritten" : "NVRMExternalBrightnessWritten", value, 32);
     clock_interval_to_deadline(40, kMillisecondScale, &fDdcWriteAfter);
+    if (!volume) armDdcBrightnessCheck(serial);
     return r;
+}
+
+bool NVRMNVDAFramebuffer::currentDdcBrightnessCheck(UInt64 serial) const
+{
+    return !fStopping && __atomic_load_n(&fDdcPowered, __ATOMIC_ACQUIRE) &&
+           fDdcCheck.current(serial, __atomic_load_n(&fDdcGeneration, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_ACQUIRE));
+}
+
+void NVRMNVDAFramebuffer::armDdcBrightnessCheck(UInt64 serial)
+{
+    UInt64 deadline = 0;
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+    if (currentDdcBrightnessCheck(serial)) {
+        clock_interval_to_deadline(kNvrmBrightnessCheckMs, kMillisecondScale, &deadline);
+        fDdcCheck.deadline = deadline;
+    }
+    IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+    if (deadline) scheduleCall(fDdcCheckCall, deadline);
+}
+
+void NVRMNVDAFramebuffer::ddcCheckFire(thread_call_param_t p0, thread_call_param_t)
+{
+    auto *fb = static_cast<NVRMNVDAFramebuffer *>(p0);
+    NVRMCallReference callReference(fb);
+    if (!OSAddAtomic(0, &fb->fStopping)) fb->checkDdcBrightness();
+}
+
+IOReturn NVRMNVDAFramebuffer::reconcileBrightnessGated(void *serial, void *actual, void *, void *)
+{
+    if (fDdcBrightness && !OSAddAtomic(0, &fStopping))
+        fDdcBrightness->reconcileBrightness(*static_cast<UInt64 *>(serial), *static_cast<UInt32 *>(actual));
+    return kIOReturnSuccess;
+}
+
+void NVRMNVDAFramebuffer::checkDdcBrightness()
+{
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+    UInt64 serial = fDdcCheck.serial;
+    const UInt64 deadline = currentDdcBrightnessCheck(serial) ? fDdcCheck.deadline : 0;
+    IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+    if (!deadline) return;
+    if (mach_absolute_time() < deadline) {
+        scheduleCall(fDdcCheckCall, deadline);
+        return;
+    }
+
+    UInt32 actual = 0, maximum = 0, generation = 0;
+    const bool valid = readDdcControl(kNvrmVcpBrightness, actual, maximum, generation, kNVRMDdcProbeReplyMs) == NVRMVcpReply::valid;
+    state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+    if (!currentDdcBrightnessCheck(serial) || fDdcCheck.deadline != deadline) {
+        IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+        return;
+    }
+    const auto result = fDdcCheck.observe(valid && generation == (fDdcCheck.request >> 32), actual, maximum);
+    fDdcCheck.deadline = 0;
+    if (result == NVRMBrightnessCheck::resend) {
+        fDdcPendingAt = mach_absolute_time();
+        fDdcBatchUntil = 0;
+        __atomic_store_n(&fDdcPending, fDdcCheck.request, __ATOMIC_RELEASE);
+    }
+    IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+
+    if (valid) setProperty("NVRMExternalBrightnessReadback", actual, 32);
+    if (result == NVRMBrightnessCheck::resend) {
+        scheduleCall(fDdcBrightnessCall, 0);
+    } else if (result == NVRMBrightnessCheck::readAgain) {
+        armDdcBrightnessCheck(serial);
+    } else {
+        const IOReturn status = result == NVRMBrightnessCheck::complete ? kIOReturnSuccess :
+                                result == NVRMBrightnessCheck::mismatch ? kIOReturnIOError : kIOReturnNotResponding;
+        setProperty("NVRMExternalBrightnessVerifyStatus", (UInt32)status, 32);
+        if (result == NVRMBrightnessCheck::mismatch && fDdcBrightnessGate &&
+            fDdcBrightnessGate->attemptAction(OSMemberFunctionCast(IOCommandGate::Action, this,
+                &NVRMNVDAFramebuffer::reconcileBrightnessGated), &serial, &actual) == kIOReturnCannotLock) {
+            state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+            const bool retry = currentDdcBrightnessCheck(serial) && ++fDdcCheck.failedReads < 3;
+            IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+            if (retry) armDdcBrightnessCheck(serial);
+        }
+    }
 }
 
 // IOFramebufferI2CInterface::startIO refuses a request while !isPowered() (pendingPowerState == 0). This class replaces
@@ -7328,7 +7464,23 @@ IOReturn NVRMNVDAFramebuffer::ddcRequest(UInt32 bus, struct IOI2CRequest &rq)
     };
 
     if (send) {
+        const bool rawBrightness = fFlipCacheLock && sendAddress == 0x37 &&
+            nvrmDdcSetsBrightness((const uint8_t *)(uintptr_t)rq.sendBuffer, rq.sendBytes);
+        UInt64 serial = 0;
+        if (rawBrightness) {
+            IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+            serial = fDdcCheck.serial;
+            IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+        }
         const IOReturn result = transfer(kNvrmDdcWrite, sendAddress, (uintptr_t)rq.sendBuffer, rq.sendBytes);
+        if (rawBrightness && result == kIOReturnSuccess) {
+            IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+            if (serial == fDdcCheck.serial) {
+                fDdcCheck.begin(0, 0);
+                __atomic_store_n(&fDdcPending, 0, __ATOMIC_RELEASE);
+            }
+            IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+        }
         if (result != kIOReturnSuccess || !reply) return result;
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(rq.minReplyDelay, &ns);
