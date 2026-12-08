@@ -1883,12 +1883,16 @@ int nvmtl_vk_init(void) {
 }
 const char *nvmtl_vk_device_name(void) { return g_state == 1 ? g_name : "(vulkan down)"; }
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm) {
-    int up = g_state == 1;
-    if (layers) *layers = up ? g_lim.maxImageArrayLayers : 0;
-    if (shared_bytes) *shared_bytes = up ? g_lim.maxComputeSharedMemorySize : 0;
-    if (wg) { wg[0] = up ? g_lim.maxComputeWorkGroupSize[0] : 0; wg[1] = up ? g_lim.maxComputeWorkGroupSize[1] : 0; wg[2] = up ? g_lim.maxComputeWorkGroupSize[2] : 0; }
-    if (wg_inv) *wg_inv = up ? g_lim.maxComputeWorkGroupInvocations : 0;
-    if (sm) *sm = up ? g_sm_count : 0;
+    const bool initialized = atomic_load(&g_up_ns) != 0;
+    if (layers) *layers = initialized ? g_lim.maxImageArrayLayers : 0;
+    if (shared_bytes) *shared_bytes = initialized ? g_lim.maxComputeSharedMemorySize : 0;
+    if (wg) {
+        wg[0] = initialized ? g_lim.maxComputeWorkGroupSize[0] : 0;
+        wg[1] = initialized ? g_lim.maxComputeWorkGroupSize[1] : 0;
+        wg[2] = initialized ? g_lim.maxComputeWorkGroupSize[2] : 0;
+    }
+    if (wg_inv) *wg_inv = initialized ? g_lim.maxComputeWorkGroupInvocations : 0;
+    if (sm) *sm = initialized ? g_sm_count : 0;
 }
 
 void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align) {
@@ -3353,7 +3357,7 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                  uint32_t lastdyn[2]; void *lasttab[2];
                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
-                 uint32_t lastgl[2], last_storage16_bias[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
+                 uint32_t lastgl[2]; uint32_t last_storage_bias[2][3]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
                  void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP];
@@ -4685,7 +4689,7 @@ static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint3
 }
 #define NVMTL_E78_HAS(m, i) (!(m) || (((m)[(i) >> 6] >> ((i) & 63)) & 1))
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, uint32_t storage16_bias);
+                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, const uint32_t *storage_bias);
 static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb)
 { return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL, 0); }
 #define NVMTL_COPY_HAS(m, i) ((m) && (((m)[(i) >> 6] >> ((i) & 63)) & 1))
@@ -4701,7 +4705,7 @@ static int nvmtl_snap_walk_on(void)
     return g_snap_walk;
 }
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, uint32_t storage16_bias)
+                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, const uint32_t *storage_bias)
 {
     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
     VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -4807,9 +4811,13 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
         const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
         if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+            const uint32_t slot_bit = i < NVMTL_NBUF ? 1u << i : 0;
+            const bool rebased = storage_bias && sl &&
+                ((storage_bias[0] & slot_bit) ||
+                 ((storage_bias[1] & slot_bit) && !(sl->off & 1)) ||
+                 ((storage_bias[2] & slot_bit) && !(sl->off & 3)));
             if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
-            else if (sl && sl->kind == NVMTL_SLOT_BUF && ((sl->off % NVMTL_SSBO_ALIGN) == 0 ||
-                     (i < NVMTL_NBUF && (storage16_bias & (1u << i)) && !(sl->off & 1)))) {
+            else if (sl && sl->kind == NVMTL_SLOT_BUF && ((sl->off % NVMTL_SSBO_ALIGN) == 0 || rebased)) {
                 bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off & ~(size_t)(NVMTL_SSBO_ALIGN - 1), VK_WHOLE_SIZE };
                 pb = &bi[i];
             } else {
@@ -4897,10 +4905,11 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         }
         uniform = &uniformInfo;
     }
-    const uint32_t storage16_bias = which == 0 ? p->storage16_bias : 0;
+    const uint32_t no_bias[3] = {0};
+    const uint32_t *storage_bias = which == 0 ? p->storage_bias : no_bias;
     if (!t || !nvmtl_enc78_on(NVMTL_E78_H3))
         return nvmtl_snapshot_set_md(c, which, p->stex_hi[which], p->gmask_ok ? p->gmask[which] : NULL,
-            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform, storage16_bias);
+            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform, storage_bias);
     const uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
     // The masks without the framebuffer-fetch set when they exist; otherwise the masks that count it, which are a
     // superset and so always safe. Falling straight to "all" would write every descriptor on every draw of a pipeline
@@ -4916,7 +4925,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     static const uint64_t notb[4] = { 0, 0, 0, 0 };
     const uint64_t *tb = p->tbany ? p->tbm[which] : notb;
     const int sametb = !memcmp(t->lasttb[which], tb, sizeof notb)
-        && t->lastgl[which] == p->gl_uniform_layout && t->last_storage16_bias[which] == storage16_bias
+        && t->lastgl[which] == p->gl_uniform_layout && !memcmp(t->last_storage_bias[which], storage_bias, sizeof no_bias)
         && (!uniform || (t->lastubuf[which] == uniform->buffer && t->lasturange[which] == uniform->range));
     int live = sametb && t->last[which] && !t->dirty[which] && t->last_idx[which] < c->nsets
                && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
@@ -4965,12 +4974,12 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         }
         for (unsigned k = 0; k < NVMTL_BINDING_WORDS; k++) cm[k] &= ~t->chg[which][k];
     }
-    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform, storage16_bias);
+    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform, storage_bias);
     if (!s) return s;
     t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
     memcpy(t->lasttb[which], tb, sizeof notb);
     t->lastgl[which] = p->gl_uniform_layout;
-    t->last_storage16_bias[which] = storage16_bias;
+    memcpy(t->last_storage_bias[which], storage_bias, sizeof no_bias);
     t->lastubuf[which] = uniform ? uniform->buffer : VK_NULL_HANDLE;
     t->lasturange[which] = uniform ? uniform->range : 0;
     t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which];
@@ -6886,11 +6895,20 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
         ag[0] = 0;
     }
     if (nvmtl_vk_init()) return -1;
-    uint32_t storage16_bias = 0;
-    if (xlate_rebase_storage16 && g_robust_buffer && g_lim.minStorageBufferOffsetAlignment == NVMTL_SSBO_ALIGN) {
+    uint32_t storage_bias[3] = {0};
+    if (g_robust_buffer && g_lim.minStorageBufferOffsetAlignment == NVMTL_SSBO_ALIGN &&
+        (xlate_rebase_storage || xlate_rebase_storage16)) {
+        static BOOL include_image_formats;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            include_image_formats = [[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.adobe.Photoshop"];
+        });
         uint8_t *rebased = NULL;
         size_t rebased_size = 0;
-        if (!xlate_rebase_storage16(data.bytes, data.length, &rebased, &rebased_size, &storage16_bias)) {
+        int result = xlate_rebase_storage
+            ? xlate_rebase_storage(data.bytes, data.length, &rebased, &rebased_size, storage_bias, include_image_formats)
+            : xlate_rebase_storage16(data.bytes, data.length, &rebased, &rebased_size, &storage_bias[1]);
+        if (!result) {
             data = [NSData dataWithBytes:rebased length:rebased_size];
             xlate_free(rebased, rebased_size);
         }
@@ -6901,7 +6919,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
     memset(out, 0, sizeof *out);
     out->compute_readonly_slots = nvmtl_spirv_compute_readonly(ag_src, ag_srcn);
-    out->storage16_bias = storage16_bias;
+    memcpy(out->storage_bias, storage_bias, sizeof storage_bias);
     if (!(flags & 1) && ag[0]) {
         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
         memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8;
@@ -6936,7 +6954,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
         out->layout, VK_NULL_HANDLE, -1 };
-    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe, out->storage16_bias != 0), "vkCreateComputePipelines");
+    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe, nvmtl_compute_has_storage_bias(out)), "vkCreateComputePipelines");
     out->mod = mod;
     return 0;
 }
@@ -7017,7 +7035,7 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
         VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
             (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
-        VkResult r = nvmtl_create_compute_pipeline(g_dev, VK_NULL_HANDLE, &cpi, NULL, &found, p->storage16_bias != 0);
+        VkResult r = nvmtl_create_compute_pipeline(g_dev, VK_NULL_HANDLE, &cpi, NULL, &found, nvmtl_compute_has_storage_bias(p));
         if (r != VK_SUCCESS) {
             if (found) pvkDestroyPipeline(g_dev, found, NULL);
             nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
@@ -8019,7 +8037,7 @@ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t
 {
     c->host_copy_untracked = 1;
     nvmtl_bind_compute_pipeline(c, (VkPipeline)p->pipe);
-    VkDescriptorSet s[3] = { p->storage16_bias ? nvmtl_snapshot_set_c(c, 0, p) : nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
+    VkDescriptorSet s[3] = { nvmtl_compute_has_storage_bias(p) ? nvmtl_snapshot_set_c(c, 0, p) : nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
                              p->compute_no_set1 ? g_emptySet : nvmtl_snapshot_set_t(c, 1, p->stex_hi[1], p->tbany ? p->tbm[1] : NULL), g_heapSet };
     const uint32_t scount = p->compute_no_set1 ? (g_heapSet ? 3u : 1u) : (g_heapSet ? 3u : 2u);
     const uint32_t doff = nvmtl_table_ubo() ? (p->compute_no_set1 ? 1u : 2u) : 0u;

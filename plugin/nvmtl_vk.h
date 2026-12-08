@@ -62,7 +62,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint64_t gmask[2][4]; uint32_t gmask_ok;
     uint32_t compute_readonly_slots; /* direct compute slots marked NonWritable before address lowering */
     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
-    uint32_t storage16_bias;
+    uint32_t storage_bias[3];
     uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
     uint64_t shape_identity;
     uint32_t lin;
@@ -78,6 +78,10 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t view_mask;   /* multiview: the views this pipeline's render pass runs (vertex amplification), 0 for an ordinary pass */
     uint8_t layout_shared, compute_no_set1;
 } nvk_pipeline;
+static inline int nvmtl_compute_has_storage_bias(const nvk_pipeline *p)
+{
+    return p->storage_bias[0] || p->storage_bias[1] || p->storage_bias[2];
+}
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
 #include "nvmtl_sampler_desc.h"
