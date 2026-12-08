@@ -503,8 +503,8 @@ public:
 static constexpr unsigned kNVRMDdcProbeFirstDelayMs = 350;
 static constexpr unsigned kNVRMDdcProbeMaxDelayMs = 2000;
 static constexpr unsigned kNVRMDdcProbeMaxRetries = 12;
-static constexpr unsigned kNVRMDdcProbeFirstReplyMs = 40;
 static constexpr unsigned kNVRMDdcProbeReplyMs = 80;
+static constexpr unsigned kNVRMDdcProbeAttachReplyMs = 350;
 static constexpr unsigned kNVRMDdcProbeMaxReplyMs = 500;
 
 class NVRMExternalBrightness : public IODisplayParameterHandler {
@@ -519,10 +519,16 @@ class NVRMExternalBrightness : public IODisplayParameterHandler {
     bool fVolumeUnsupported = false;
     IODisplay *fRetryDisplay = nullptr;
     UInt32 fRetryGeneration = 0;
+    UInt32 fAttachBrightness = 0;
+    UInt32 fAttachMaximum = 0;
+    UInt32 fAttachGeneration = 0;
+    UInt64 fAttachDeadline = 0;
     unsigned fRetriesLeft = 0;
     unsigned fRetryDelayMs = 0;
+    bool readBrightness(UInt32 &value, UInt32 &maximum, UInt32 &generation, unsigned delayMs);
     bool publishParameters(IODisplay *display, bool probeVolume, bool &retry);
 public:
+    void probeBeforeDisplayMatch();
     void retryProbe();
     void cancelProbe() { OSSafeReleaseNULL(fRetryDisplay); }
     void setFramebuffer(NVRMNVDAFramebuffer *framebuffer);
@@ -6971,6 +6977,32 @@ void NVRMExternalBrightness::retryProbe()
     fFramebuffer->scheduleDdcProbe(fRetryDelayMs);
 }
 
+void NVRMExternalBrightness::probeBeforeDisplayMatch()
+{
+    UInt32 generation = 0;
+    if (fFramebuffer->readDdcControl(kNvrmVcpBrightness, fAttachBrightness, fAttachMaximum,
+                                     generation, kNVRMDdcProbeReplyMs) == NVRMVcpReply::valid) {
+        clock_interval_to_deadline(5, kSecondScale, &fAttachDeadline);
+        fAttachGeneration = generation;
+        BLLOG("fb%u: external brightness sampled before display match at %u/%u",
+              fFramebuffer->fIndex, fAttachBrightness, fAttachMaximum);
+    }
+}
+
+bool NVRMExternalBrightness::readBrightness(UInt32 &value, UInt32 &maximum, UInt32 &generation, unsigned delayMs)
+{
+    const UInt32 cached = fAttachGeneration;
+    fAttachGeneration = 0;
+    if (cached && cached == __atomic_load_n(&fFramebuffer->fDdcSinkGeneration, __ATOMIC_ACQUIRE) &&
+        mach_absolute_time() <= fAttachDeadline) {
+        value = fAttachBrightness;
+        maximum = fAttachMaximum;
+        generation = cached;
+        return true;
+    }
+    return fFramebuffer->readDdcControl(kNvrmVcpBrightness, value, maximum, generation, delayMs) == NVRMVcpReply::valid;
+}
+
 bool NVRMExternalBrightness::publishParameters(IODisplay *display, bool probeVolume, bool &retry)
 {
     retry = false;
@@ -6984,7 +7016,7 @@ bool NVRMExternalBrightness::publishParameters(IODisplay *display, bool probeVol
     if (fParameters && fVolumeKey && params->getObject(fVolumeKey) != fParameters->getObject(fVolumeKey))
         fVolumeGeneration = 0;
     // A sink that is still coming up answers late, so the retry window grows with the retry delay.
-    unsigned replyMs = kNVRMDdcProbeFirstReplyMs;
+    unsigned replyMs = kNVRMDdcProbeAttachReplyMs;
     if (fRetryDisplay) {
         replyMs = fRetryDelayMs > kNVRMDdcProbeReplyMs ? fRetryDelayMs : kNVRMDdcProbeReplyMs;
         if (replyMs > kNVRMDdcProbeMaxReplyMs) replyMs = kNVRMDdcProbeMaxReplyMs;
@@ -6992,8 +7024,7 @@ bool NVRMExternalBrightness::publishParameters(IODisplay *display, bool probeVol
     UInt32 brightness = 0, brightnessMax = 0, brightnessGeneration = 0;
     const bool missingBrightness = !params->getObject(gIODisplayBrightnessKey);
     const bool addBrightness = missingBrightness &&
-        fFramebuffer->readDdcControl(kNvrmVcpBrightness, brightness, brightnessMax, brightnessGeneration, replyMs) ==
-            NVRMVcpReply::valid &&
+        readBrightness(brightness, brightnessMax, brightnessGeneration, replyMs) &&
         IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, static_cast<SInt32>(brightnessMax)) &&
         IODisplay::setParameter(params, gIODisplayBrightnessKey, static_cast<SInt32>(brightness));
     retry = missingBrightness && !addBrightness;
@@ -7082,6 +7113,8 @@ void NVRMNVDAFramebuffer::publishDdcBrightness()
         OSSafeReleaseNULL(fDdcBrightness);
         return;
     }
+    if (fDisplay && !fDpyLost && !fHidden && fEdidSize >= 128)
+        fDdcBrightness->probeBeforeDisplayMatch();
     fDdcBrightness->registerService(kIOServiceSynchronous);
 }
 
@@ -7112,7 +7145,7 @@ IOReturn NVRMNVDAFramebuffer::ddcProbeGated(void *, void *, void *, void *)
 NVRMVcpReply NVRMNVDAFramebuffer::readDdcControl(uint8_t code, UInt32 &value, UInt32 &maximum,
                                                 UInt32 &generation, unsigned delayMs)
 {
-    if (!fDdcBrightnessGate || OSAddAtomic(0, &fStopping)) return NVRMVcpReply::retry;
+    if (OSAddAtomic(0, &fStopping)) return NVRMVcpReply::retry;
     generation = __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED);
     unsigned char query[5];
     nvrmVcpGet(code, query);
@@ -7128,7 +7161,7 @@ NVRMVcpReply NVRMNVDAFramebuffer::readDdcControl(uint8_t code, UInt32 &value, UI
     rq.replyBuffer = (uintptr_t)reply;
     nanoseconds_to_absolutetime(uint64_t(delayMs) * 1000000, &rq.minReplyDelay);
     const IOReturn result = doI2CRequest(0, nullptr, &rq);
-    if (result != kIOReturnSuccess ||
+    if (result != kIOReturnSuccess || rq.result != kIOReturnSuccess ||
         generation != __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED))
         return NVRMVcpReply::retry;
     return nvrmVcpParse(code, reply, rq.replyBytes, value, maximum);

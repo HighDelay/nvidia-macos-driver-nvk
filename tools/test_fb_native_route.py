@@ -8,6 +8,12 @@ def function(signature):
     start = source.index(signature)
     return source[start:source.index('\n}\n', start) + 3]
 
+start = function('bool NVRMNVDAFramebuffer::start(IOService *provider)')
+assert start.index('publishDdcBrightness();') < start.index('if (!super::start(provider))')
+registration = function('void NVRMNVDAFramebuffer::publishDdcBrightness()')
+assert registration.index('probeBeforeDisplayMatch();') < registration.index('registerService(kIOServiceSynchronous)')
+assert 'fDdcBrightnessGate' not in function('NVRMVcpReply NVRMNVDAFramebuffer::readDdcControl(')
+
 fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -16,6 +22,11 @@ fixture = r'''
 #include "nvrm_ddc_vcp.h"
 using UInt32 = uint32_t;
 using SInt32 = int32_t;
+using UInt64 = uint64_t;
+static UInt64 now = 1000;
+static constexpr unsigned kSecondScale = 1000;
+static UInt64 mach_absolute_time() { return now; }
+static void clock_interval_to_deadline(unsigned n, unsigned scale, UInt64 *end) { *end = now + n * scale; }
 struct OSSymbol {};
 static OSSymbol brightness, volume, parametersKey, other;
 static const OSSymbol *gIODisplayBrightnessKey = &brightness;
@@ -78,13 +89,16 @@ struct IODisplay {
     void removeProperty(const char *key) { if (std::strcmp(key, kIODisplayCapabilityStringKey) == 0) capability = nullptr; }
 };
 struct FB {
+    UInt32 fDdcSinkGeneration = 3;
+    unsigned reads = 0;
     bool fDdcSinkHasAudio = true;
     NVRMVcpReply brightnessReply = NVRMVcpReply::valid;
     NVRMVcpReply volumeReply = NVRMVcpReply::valid;
     unsigned brightnessWrites = 0, volumeWrites = 0;
     NVRMVcpReply readDdcControl(uint8_t code, UInt32 &value, UInt32 &max, UInt32 &gen, unsigned) {
         if (code == kNvrmVcpBrightness) {
-            value = 30; max = 100; gen = 3;
+            ++reads;
+            value = 30; max = 100; gen = fDdcSinkGeneration;
             return brightnessReply;
         }
         assert(code == kNvrmVcpSpeakerVolume);
@@ -113,12 +127,45 @@ struct NVRMExternalBrightness {
     IODisplay *fRetryDisplay = nullptr;
     UInt32 fRetryGeneration = 0;
     unsigned fRetriesLeft = 0, fRetryDelayMs = 0;
+    UInt32 fAttachBrightness = 0, fAttachMaximum = 0, fAttachGeneration = 0;
+    UInt64 fAttachDeadline = 0;
+    void probeBeforeDisplayMatch();
+    bool readBrightness(UInt32 &, UInt32 &, UInt32 &, unsigned);
     bool publishParameters(IODisplay *, bool, bool &);
     bool doIntegerSet(OSDictionary *, const OSSymbol *, UInt32);
 };
 '''
 checks = r'''
+static void checkDisplayMatch()
+{
+    FB fb;
+    NVRMExternalBrightness handler{&fb};
+    IODisplay display;
+    bool retry = false;
+    handler.probeBeforeDisplayMatch();
+    fb.brightnessReply = NVRMVcpReply::retry;
+    assert(handler.publishParameters(&display, false, retry) && display.params && display.capability);
+    assert(fb.reads == 1);
+    UInt32 value = 0, maximum = 0, generation = 0;
+    assert(!handler.readBrightness(value, maximum, generation, 80));
+    assert(fb.reads == 2);
+    fb.brightnessReply = NVRMVcpReply::valid;
+    handler.probeBeforeDisplayMatch();
+    ++fb.fDdcSinkGeneration;
+    fb.brightnessReply = NVRMVcpReply::retry;
+    assert(!handler.readBrightness(value, maximum, generation, 80));
+    fb.brightnessReply = NVRMVcpReply::valid;
+    handler.probeBeforeDisplayMatch();
+    now += 6000;
+    fb.brightnessReply = NVRMVcpReply::retry;
+    assert(!handler.readBrightness(value, maximum, generation, 80));
+    handler.probeBeforeDisplayMatch();
+    fb.brightnessReply = NVRMVcpReply::valid;
+    assert(handler.readBrightness(value, maximum, generation, 80) && generation == fb.fDdcSinkGeneration);
+}
+
 int main() {
+    checkDisplayMatch();
     FB fb;
     NVRMExternalBrightness handler{&fb};
     IODisplay display;
@@ -171,7 +218,8 @@ with tempfile.TemporaryDirectory() as name:
     cpp = Path(name) / 'route.cpp'
     exe = Path(name) / 'route'
     constants = '\n'.join(line for line in source.splitlines() if line.startswith('static constexpr unsigned kNVRMDdcProbe') and 'ReplyMs' in line)
-    cpp.write_text(fixture + constants + function('bool NVRMExternalBrightness::publishParameters') +
+    cpp.write_text(fixture + constants + function('void NVRMExternalBrightness::probeBeforeDisplayMatch') +
+        function('bool NVRMExternalBrightness::readBrightness') + function('bool NVRMExternalBrightness::publishParameters') +
         function('bool NVRMExternalBrightness::doIntegerSet') + checks)
     subprocess.run(['clang++', '-std=c++17', f'-I{root / "kexts/NVRMFB"}', '-Wall', '-Werror', str(cpp), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
