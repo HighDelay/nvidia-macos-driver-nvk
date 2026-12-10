@@ -1,13 +1,11 @@
 # Ray queries on the RT cores
 
-Status in 2.9: written, tested offline, **off by default**. Software traversal on the shader cores is what runs until the
-measurements at the end of this document pass on a card.
+Hardware traversal is **off by default**. On an RTX 5070 running macOS 15.7.7, the generation-1 encoder
+produced a miss for the P0 triangle. Software traversal and the CPU reference both hit at `t = 1`.
+NVIDIA's Windows driver 621.47 also hit the same triangle and passed all 23 reference cases.
 
-What is proven and what is not: the lowering's algorithm (flags, candidates, boxes) is checked against a brute-force reference
-on the CPU; the machine code of the query and of the lowering is checked on the CPU; the encode pass compiles and its index
-mapping is checked by a C port. **The node and leaf contents the encoder writes (layout generation 1) have never been run on a
-card**: the header rows R01..R13 are measured, the rest are our own rule. A structure the card cannot read faults the GPU
-channel, so the first run follows the P0 ladder below and nothing else turns the switch on.
+The CPU tests check the lowering against a brute-force reference, the query instruction encoding, and the
+encoder's index mapping. Hardware validation of the node and leaf encoding and the guarded instance lookup is pending.
 
 - `NVK_HWRT_QUERY=1` in the process environment (or in the user's block of `nvrm610.conf`) switches the hardware part on for
   that process: acceleration structures then carry a second part for the RT cores, and ray queries use it.
@@ -80,7 +78,7 @@ it, mode 1 rewrites the structure's own address after a copy or deserialize.
 
 Status is **MEASURED** (read from structures the vendor driver built on the card, recorded in our own dumps, and judged by
 `hwrt_layout_check.py` row by row) or **PROVISIONAL** (our own rule in layout generation 1: the encoder writes something
-self-consistent, the walk in `hwrt_ref.c` agrees with it, and nobody has run it on the card). The lowering refuses any
+self-consistent and the walk in `hwrt_ref.c` agrees with it, but P0 missed on the RTX 5070). The lowering refuses any
 generation it does not know, so replacing a provisional row never leaves two layouts in the same build.
 
 | id | field | status | evidence or procedure |
@@ -156,9 +154,14 @@ Cases `A`, `nNN` (NN triangles in a strip) and `big` run the full grid. Compile 
 `glslangValidator -V --target-env vulkan1.2 hwrt_probe.comp -o hwrt_probe.spv`, then
 `NVK_HWRT_QUERY=1 ./hwrt_probe <loader dylib> hwrt_probe.spv p0`.
 
-**P0 safety ladder.** One compute dispatch, one lane, `NVK_HWRT_QUERY=1`, a structure built by `encode_ttu.comp` for one
-triangle (`hwrt_probe ... p0`). Pass: no fault, and a miss or a hit is returned. A fault stops the session: record the first faulting address
-against the structure (it names the field the hardware read) and fix the layout row, not the lowering.
+**P0 safety ladder.** Run one active lane and one opaque ray with `NVK_HWRT_QUERY=1` on a single triangle
+built by `encode_ttu.comp` (`hwrt_probe ... p0`). A completed dispatch checks channel liveness. The probe
+passes when the ray hits primitive 0 front-facing at `t = 1`. A miss fails the comparison. On a fault,
+stop the session and record the GPU fault address and device result before interpreting the geometry.
+
+A separate macOS replay using relocated Windows reference structures ended in `VK_ERROR_DEVICE_LOST`
+with `FAULT_PDE` before the ray result was available. The page matched the address the previous lowering
+would read for a zero hardware instance number. The raw instance number was unavailable after the fault.
 
 **P1 fit the measured rows.** Capture bottom-level structures for the cases `A`, `B`, `n02` .. `n64` and the nine `poke_*`
 cases (definitions in the header of `hwrt_layout_check.py`) with the vendor driver on the Linux boot, copy the dumps into
