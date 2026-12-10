@@ -5,7 +5,7 @@ produced a miss for the P0 triangle. Software traversal and the CPU reference bo
 NVIDIA's Windows driver 621.47 also hit the same triangle and passed all 23 reference cases.
 
 The CPU tests check the lowering against a brute-force reference, the query instruction encoding, and the
-encoder's index mapping. Validation of the NVK node and leaf encoding is pending. The guarded lookup has a one-ray reference replay below.
+encoder's index mapping. With the guarded lookup, P0 still misses on NVK-built structures. The matched comparison is recorded below.
 
 - `NVK_HWRT_QUERY=1` in the process environment (or in the user's block of `nvrm610.conf`) switches the hardware part on for
   that process: acceleration structures then carry a second part for the RT cores, and ray queries use it.
@@ -163,7 +163,17 @@ A separate macOS replay using relocated Windows reference structures ended in `V
 with `FAULT_PDE` before the ray result was available. The page matched the address the previous lowering
 would read for a zero hardware instance number. The raw instance number was unavailable after the fault.
 
-Patched reference replay (RTX 5070, macOS 15.7.7, driver PR head `4c1396bc`, relocated Windows reference geometry). The ray hit primitive 0, instance 0, front-facing at exactly t=1. The probe exited 0. No GPU fault or WindowServer restart was observed during the monitored run.
+With the patched renderer at `4c1396bc`, two monitored P0 runs on the same RTX 5070 and macOS 15.7.7 boot
+used the same shader, opaque ray and GPU buffer addresses. The CPU expected a front-facing hit on primitive 0
+of instance 0 at `t = 1`.
+
+| Acceleration structures used for the query | GPU result words | Comparison |
+| --- | --- | --- |
+| Relocated Windows-built BLAS and TLAS | `3f800000 00000000 00000000 00000101` | Exact hit, exit 0 |
+| NVK generation-1 BLAS and TLAS | `ffffffff 00000000 00000000 00000000` | Miss, exit 1 |
+
+Both dispatches completed. The monitor recorded no GPU fault or WindowServer restart in either run.
+The pair isolates the discrepancy to the choice of acceleration structures. Which level or field causes the miss remains open.
 
 **P1 fit the measured rows.** Capture bottom-level structures for the cases `A`, `B`, `n02` .. `n64` and the nine `poke_*`
 cases (definitions in the header of `hwrt_layout_check.py`) with the vendor driver on the Linux boot, copy the dumps into
