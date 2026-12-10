@@ -31,6 +31,8 @@
  * measured yet is written by our own rule, and the lowering refuses to use a structure of a generation it does not know.
  * The measurement procedure in docs/HWRT.md replaces a generation only after every row of its table passes. */
 #define NVK_HWRT_LAYOUT_PROVISIONAL 1u
+#define NVK_HWRT_LAYOUT_GB205_SINGLE 2u
+#define NVK_HWRT_ENCODE_GB205_SINGLE 3u
 
 struct nvk_hwrt_appendix {
    uint32_t magic;

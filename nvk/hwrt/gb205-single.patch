@@ -1,0 +1,227 @@
+--- a/src/nouveau/vulkan/bvh/encode_ttu.comp
++++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
+@@ -59,6 +59,162 @@
+    put32(base, off, floatBitsToUint(v));
+ }
+ 
++const uint gb205_root = NVK_HWL_HEADER_SIZE;
++const uint gb205_triangle = gb205_root + 128u;
++const uint gb205_instance = gb205_root - 256u;
++
++bool
++gb205_node(uint64_t hw, vk_aabb bounds, bool top, uint mask)
++{
++   vec3 lo = bounds.min, hi = bounds.max;
++   if (any(isnan(lo)) || any(isinf(lo)) || any(isnan(hi)) || any(isinf(hi)) || any(greaterThan(lo, hi)))
++      return false;
++   if (top) {
++      vec3 magnitude = max(abs(lo), abs(hi));
++      float pad = max(max(magnitude.x, magnitude.y), max(magnitude.z, 1.0)) * (3.0 * exp2(-23.0));
++      lo -= vec3(pad);
++      hi += vec3(pad);
++   }
++   uvec3 exponent, upper;
++   for (int i = 0; i < 3; i++) {
++      float span = hi[i] - lo[i];
++      if (isinf(span) || isnan(span))
++         return false;
++      uint bits = floatBitsToUint(span);
++      exponent[i] = max(8u, (bits >> 23) + uint((bits & 0x7fffffu) != 0u));
++      if (exponent[i] >= 254u)
++         return false;
++      upper[i] = min(255u, uint(ceil((span / uintBitsToFloat(exponent[i] << 23)) * 256.0)));
++   }
++   uint64_t node = hw + gb205_root;
++   put32(node, 0, (top ? 0xa0u : 0x60u) | (exponent.x << 8) | (exponent.y << 16) | (exponent.z << 24));
++   for (uint i = 0; i < 3; i++)
++      putf(node, 4u + i * 4u, lo[i]);
++   put32(node, 16, top ? gb205_instance - gb205_root : gb205_triangle - gb205_root);
++   put32(node, 20, top ? 0xf001ffffu : 0xf0000000u);
++   put32(node, 24, 0);
++   put32(node, 28, 1);
++   put32(node, 32, (upper.x << 8) | (upper.y << 24));
++   put32(node, 36, (upper.z << 8) | (mask << 16) | (top ? 0x41000000u : 0x01000000u));
++   for (uint i = 40; i < 128; i += 8) {
++      put32(node, i, 0);
++      put32(node, i + 4, 255);
++   }
++   return true;
++}
++
++bool
++gb205_triangle_leaf(uint64_t hw, uint64_t leaf, uint64_t table)
++{
++   nvk_bvh_triangle_node tri = DEREF(REF(nvk_bvh_triangle_node)(leaf));
++   if (tri.primitive_id != 0 || (tri.geometry_id_and_flags & 0xffffffu) != 0)
++      return false;
++   uvec3 v[3];
++   for (int i = 0; i < 3; i++) {
++      vec3 vertex = vec3(tri.coords[i][0], tri.coords[i][1], tri.coords[i][2]);
++      if (any(isnan(vertex)) || any(isinf(vertex)))
++         return false;
++      v[i] = floatBitsToUint(vertex);
++   }
++   uvec3 differences = (v[0] ^ v[1]) | (v[0] ^ v[2]);
++   uint changed = differences.x | differences.y | differences.z;
++   if (changed == 0u)
++      return false;
++   uint shift = uint(findLSB(changed));
++   uvec3 width = uvec3(max(ivec3(1), findMSB(differences >> shift) + 1));
++   uint payload[6] = uint[6](0, 0, 0, 0, 0, 0);
++   uint bit = 0;
++   for (uint vertex = 1; vertex < 3; vertex++) {
++      for (uint axis = 0; axis < 3; axis++) {
++         uint count = width[axis];
++         uint value = (v[vertex][axis] >> shift) & (0xffffffffu >> (32u - count));
++         uint word = bit / 32u, offset = bit % 32u;
++         payload[word] |= value << offset;
++         if (offset + count > 32u)
++            payload[word + 1u] |= value >> (32u - offset);
++         bit += count;
++      }
++   }
++   uint64_t dst = hw + gb205_triangle;
++   for (uint i = 0; i < 3; i++)
++      put32(dst, i * 4u, v[0][i]);
++   for (uint i = 0; i < 6; i++)
++      put32(dst, 12u + i * 4u, payload[i]);
++   for (uint off = 36u; off < 120u; off += 4u)
++      put32(dst, off, 0);
++   put32(dst, 120, 0x80000000u);
++   uvec3 w = width - 1u;
++   put32(dst, 124, w.x | (w.y << 5) | (w.z << 10) | ((32u + shift) << 24));
++   put32(table, 0, tri.geometry_id_and_flags);
++   put32(table, 4, 0);
++   return true;
++}
++
++bool
++gb205_instance_leaf(uint64_t hw, uint64_t leaf, out uint mask)
++{
++   nvk_bvh_instance_node inst = DEREF(REF(nvk_bvh_instance_node)(leaf));
++   if (inst.bvh_ptr == 0ul || inst.instance_id != 0u)
++      return false;
++   uint off = DEREF(REF(nvk_bvh_header)(inst.bvh_ptr)).hw_offset;
++   if (off == 0u)
++      return false;
++   uint64_t app = inst.bvh_ptr + off;
++   if (DEREF(REF(nvk_hwrt_appendix)(app)).magic != NVK_HWRT_APPENDIX_MAGIC ||
++       DEREF(REF(nvk_hwrt_appendix)(app)).generation != NVK_HWRT_LAYOUT_GB205_SINGLE)
++      return false;
++   uint64_t root = app + NVK_HWRT_STRUCT_OFFSET + gb205_root;
++   if ((root >> 48) != 0ul || (root & 127ul) != 0ul)
++      return false;
++   for (uint row = 0; row < 3; row++)
++      if (any(isnan(inst.wto_matrix[row])) || any(isinf(inst.wto_matrix[row])))
++         return false;
++   uint64_t dst = hw + gb205_instance;
++   put32(dst, 0, 1);
++   put32(dst, 4, 0);
++   put64(dst, 8, root | 0x07fe000000000000ul);
++   for (uint i = 0; i < 3; i++)
++      for (uint j = 0; j < 4; j++)
++         putf(dst, 16u + i * 16u + j * 4u, inst.wto_matrix[i][j]);
++   mask = inst.custom_instance_and_mask >> 24;
++   return true;
++}
++
++void
++gb205_encode_single(uint64_t app_addr, uint64_t hw)
++{
++   REF(nvk_hwrt_appendix) app = REF(nvk_hwrt_appendix)(app_addr);
++   REF(nvk_bvh_header) header = REF(nvk_bvh_header)(args.output_bvh);
++   DEREF(header).hw_offset = args.hw_offset;
++   DEREF(app).magic = NVK_HWRT_APPENDIX_MAGIC;
++   if (args.leaf_node_count != 1u || (hw & 127ul) != 0ul)
++      return;
++   bool top = args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
++   if (!top && (args.geometry_type != VK_GEOMETRY_TYPE_TRIANGLES_KHR || args.geometry_count != 1u))
++      return;
++   uint offset = DEREF(header).leaf_nodes_offset;
++   REF(nvk_bvh_box_node) box = REF(nvk_bvh_box_node)(args.output_bvh + NVK_BVH_ROOT_NODE_OFFSET);
++   uint expected = offset | (top ? nvk_bvh_node_instance : nvk_bvh_node_triangle);
++   if (DEREF(box).children[0] != expected && DEREF(box).children[1] != expected)
++      return;
++   uint64_t leaf = args.output_bvh + offset;
++   uint mask = 255u;
++   if (top) {
++      if (!gb205_instance_leaf(hw, leaf, mask))
++         return;
++   } else if (!gb205_triangle_leaf(hw, leaf, app_addr + args.geometry_table_offset)) {
++      return;
++   }
++   if (!gb205_node(hw, DEREF(header).bounds, top, mask))
++      return;
++   put64(hw, NVK_HWL_OFF_ROOT, uint64_t(gb205_root));
++   put64(hw, NVK_HWL_OFF_SELF, hw);
++   DEREF(app).structure_size = args.hw_size;
++   DEREF(app).geometry_count = args.geometry_count;
++   DEREF(app).geometry_table_offset = top ? 0u : args.geometry_table_offset;
++   DEREF(app).generation = NVK_HWRT_LAYOUT_GB205_SINGLE;
++}
++
+ void
+ main()
+ {
+@@ -86,6 +242,12 @@
+          DEREF(a).curve_table_offset = 0u;
+          DEREF(a).curve_geometry_count = 0u;
+       }
++      return;
++   }
++
++   if (args.mode == NVK_HWRT_ENCODE_GB205_SINGLE) {
++      if (gid == 0u)
++         gb205_encode_single(app_addr, hw);
+       return;
+    }
+ 
+@@ -155,8 +317,8 @@
+          uint32_t missing = 0u;
+          if (s.base_ptr != 0ul) {
+             uint32_t blas_hw_off = DEREF(REF(nvk_bvh_header)(s.base_ptr)).hw_offset;
+-            if (blas_hw_off != 0u) {
+-               uint64_t blas_app = OFFSET(s.base_ptr, blas_hw_off);
++            uint64_t blas_app = OFFSET(s.base_ptr, blas_hw_off);
++            if (blas_hw_off != 0u && DEREF(REF(nvk_hwrt_appendix)(blas_app)).generation == NVK_HWRT_LAYOUT_PROVISIONAL) {
+                uint64_t blas_hw = OFFSET(blas_app, NVK_HWRT_STRUCT_OFFSET);
+                root = blas_hw;
+                atomicOr(DEREF(REF(nvk_hwrt_appendix)(app_addr)).has_procedural,
+--- a/src/nouveau/vulkan/nvk_acceleration_structure.c
++++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
+@@ -407,6 +407,7 @@
+    /* the software encode wrote hw_offset = 0 into the header; the hardware pass sets it, so it must come after */
+    vk_bvh_build_barrier_compute_to_compute(commandBuffer, true);
+ 
++   const bool gb205_single = nvk_device_physical(dev)->info.device_id == 0x2f04 && !nvk_hwrt_wide_enabled();
+    for (uint32_t pass = 0; pass < 2; pass++) {
+       for (uint32_t i = 0; i < build_count; i++) {
+          const struct vk_acceleration_structure_build_state *state = &states[i];
+@@ -423,10 +424,10 @@
+             .hw_size = place.hw_size,
+             .geometry_count = place.geometry_count,
+             .geometry_table_offset = place.geometry_table_offset,
+-            .mode = pass == 0 ? 2 : 0,
++            .mode = pass == 0 ? 2 : (gb205_single ? NVK_HWRT_ENCODE_GB205_SINGLE : 0),
+          };
+          dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
+-         const uint32_t groups_x = pass == 0 ? 1 : DIV_ROUND_UP(MAX2(state->leaf_node_count, 1), 64);
++         const uint32_t groups_x = pass == 0 || gb205_single ? 1 : DIV_ROUND_UP(MAX2(state->leaf_node_count, 1), 64);
+          dev->vk.dispatch_table.CmdDispatchBase(commandBuffer, 0, 0, 0, groups_x, 1, 1);
+       }
+       if (pass == 0)
+--- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+@@ -428,8 +428,10 @@
+       {
+          nir_def *off = hw_load_u32(b, accel_struct, offsetof(struct nvk_bvh_header, hw_offset));
+          nir_def *app = nir_iadd(b, accel_struct, nir_u2u64(b, off));
+-         nir_def *ok = nir_iand(b, nir_ieq_imm(b, hw_load_u32(b, app, offsetof(struct nvk_hwrt_appendix, magic)), NVK_HWRT_APPENDIX_MAGIC),
+-                                nir_ieq_imm(b, hw_load_u32(b, app, offsetof(struct nvk_hwrt_appendix, generation)), NVK_HWRT_LAYOUT_PROVISIONAL));
++         nir_def *generation = hw_load_u32(b, app, offsetof(struct nvk_hwrt_appendix, generation));
++         nir_def *known = nir_ior(b, nir_ieq_imm(b, generation, NVK_HWRT_LAYOUT_PROVISIONAL),
++                                  nir_ieq_imm(b, generation, NVK_HWRT_LAYOUT_GB205_SINGLE));
++         nir_def *ok = nir_iand(b, known, nir_ieq_imm(b, hw_load_u32(b, app, offsetof(struct nvk_hwrt_appendix, magic)), NVK_HWRT_APPENDIX_MAGIC));
+          /* bit 1 of has_procedural on a top level: an instance has no hardware part, the hardware cannot see the whole scene */
+          ok = nir_iand(b, ok, nir_ieq_imm(b, nir_iand_imm(b, hw_load_u32(b, app, offsetof(struct nvk_hwrt_appendix, has_procedural)), 2), 0));
+          nir_store_var(b, off_var, nir_bcsel(b, ok, off, nir_imm_int(b, 0)), 0x1);

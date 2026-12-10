@@ -7,7 +7,7 @@
  *   cc -O1 -o hwrt_probe hwrt_probe.c -lm            (x86_64 on the target)
  *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>]
  *
- * <case>: p0 (one ray at one triangle), A (one triangle), nNN (NN triangles in a strip),
+ * <case>: p0 / p0-miss (one ray at or outside one triangle), A (one triangle), nNN (NN triangles in a strip),
  *         big (one triangle 100 times the others plus seven small).
  * Exit 0 only when every ray matches the CPU reference. */
 #include <dlfcn.h>
@@ -98,7 +98,8 @@ int main(int argc, char **argv)
 {
    if (argc < 4) { fprintf(stderr, "usage: hwrt_probe <vulkan loader> <spv> <case> [--dump <dir>]\n"); return 2; }
    const char *dumpdir = argc >= 6 && !strcmp(argv[4], "--dump") ? argv[5] : NULL;
-   int p0 = !strcmp(argv[3], "p0");
+   int p0_miss = !strcmp(argv[3], "p0-miss");
+   int p0 = !strcmp(argv[3], "p0") || p0_miss;
    scene(p0 ? "A" : argv[3]);
    void *h = dlopen(argv[1], RTLD_NOW); if (!h) { fprintf(stderr, "FAIL dlopen %s: %s\n", argv[1], dlerror()); return 2; }
    gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
@@ -126,7 +127,7 @@ int main(int argc, char **argv)
    D(vkQueueWaitIdle); D(vkCreateAccelerationStructureKHR); D(vkGetAccelerationStructureBuildSizesKHR); D(vkCmdBuildAccelerationStructuresKHR);
    D(vkGetAccelerationStructureDeviceAddressKHR); D(vkCreateShaderModule); D(vkCreateDescriptorSetLayout); D(vkCreatePipelineLayout);
    D(vkCreateComputePipelines); D(vkCreateDescriptorPool); D(vkAllocateDescriptorSets); D(vkUpdateDescriptorSets); D(vkCmdBindPipeline);
-   D(vkCmdBindDescriptorSets); D(vkCmdPushConstants); D(vkCmdDispatch);
+   D(vkCmdBindDescriptorSets); D(vkCmdPushConstants); D(vkCmdDispatch); D(vkCmdPipelineBarrier);
    vkGetDeviceQueue(dev, qfam, 0, &queue);
    VkCommandPool pool; VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam };
    CK(vkCreateCommandPool(dev, &pci, NULL, &pool));
@@ -157,7 +158,12 @@ int main(int argc, char **argv)
    CK(vkCreateAccelerationStructureKHR(dev, &ci, NULL, &blas));
    bgi.dstAccelerationStructure = blas; bgi.scratchData.deviceAddress = (bscratch.addr + 255) & ~255ull;
    VkAccelerationStructureBuildRangeInfoKHR range = { cnt, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR *pr = &range;
-   SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, &pr));
+   VkMemoryBarrier built = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                             VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_HOST_READ_BIT };
+   SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, &pr);
+          vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                               VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_HOST_BIT,
+                               0, 1, &built, 0, NULL, 0, NULL));
    VkAccelerationStructureDeviceAddressInfoKHR dai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, NULL, blas };
    VkDeviceAddress blas_addr = vkGetAccelerationStructureDeviceAddressKHR(dev, &dai);
    if (dumpdir) {
@@ -184,7 +190,10 @@ int main(int argc, char **argv)
    CK(vkCreateAccelerationStructureKHR(dev, &tci, NULL, &tlas));
    tbi.dstAccelerationStructure = tlas; tbi.scratchData.deviceAddress = (tscratch.addr + 255) & ~255ull;
    VkAccelerationStructureBuildRangeInfoKHR trange = { 1, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR *tpr = &trange;
-   SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &tbi, &tpr));
+   SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &tbi, &tpr);
+          vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                               0, 1, &built, 0, NULL, 0, NULL));
 
    /* rays: a grid straight down onto the strip, plus oblique rays; each ray set is run under four flag settings */
    const int ray_count = p0 ? 1 : 256;
@@ -193,7 +202,7 @@ int main(int argc, char **argv)
    for (int i = 0; i < ray_count; i++) {
       seed = seed * 1664525u + 1013904223u; float fx = (seed >> 8 & 0xffff) / 65535.f;
       seed = seed * 1664525u + 1013904223u; float fy = (seed >> 8 & 0xffff) / 65535.f;
-      float x = p0 ? 0.25f : fx * (2.f * ntri + 1.f) - 0.5f;
+      float x = p0 ? (p0_miss ? 2.25f : 0.25f) : fx * (2.f * ntri + 1.f) - 0.5f;
       float y = p0 ? 0.25f : fy * 1.4f - 0.2f;
       float side = (i & 1) ? -1.f : 1.f;                         /* from above and from below: both faces */
       float ox = x + (i % 4 == 3 ? 0.3f : 0.f);
@@ -231,19 +240,27 @@ int main(int argc, char **argv)
    vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
 
    const uint32_t flagsets[4] = { 0x01 /* opaque */, 0x01 | 0x10 /* cull back */, 0x01 | 0x20 /* cull front */, 0x02 /* no-opaque, every candidate confirmed */ };
+   VkMemoryBarrier readback = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
    int bad = 0, hits = 0;
    const int flag_count = p0 ? 1 : 4;
    for (int fs = 0; fs < flag_count; fs++) {
       uint32_t pc[3] = { flagsets[fs], 0xff, ray_count };
-      memset(ob.map, 0, ray_count * 16);
+      memset(ob.map, 0xa5, ray_count * 16);
       SUBMIT(vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
-             vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc); vkCmdDispatch(cb, (ray_count + 63) / 64, 1, 1));
+             vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc); vkCmdDispatch(cb, (ray_count + 63) / 64, 1, 1);
+             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &readback, 0, NULL, 0, NULL));
       uint32_t (*o)[4] = ob.map; int badf = 0;
       for (int i = 0; i < ray_count; i++) {
          float t = 0; uint32_t prim = 0; int front = 0;
          int rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &front);
          int gh = o[i][0] != 0xffffffffu; float gt; memcpy(&gt, &o[i][0], 4);
          int ok = rh == gh && (!rh || (fabsf(gt - t) <= 4e-6f * fmaxf(1.f, fabsf(t)) && o[i][1] == prim && (int)((o[i][3] >> 8) & 1) == front));
+         if (p0) {
+            uint32_t expected_t = p0_miss ? 0xffffffffu : 0x3f800000u;
+            ok = ok && o[i][0] == expected_t && o[i][1] == 0 && o[i][2] == 0 &&
+                 o[i][3] == (p0_miss ? 0u : 0x101u);
+            printf("Result words %08x %08x %08x %08x\n", o[i][0], o[i][1], o[i][2], o[i][3]);
+         }
          hits += rh; badf += !ok;
          if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u front=%d, device %s t=%g prim=%u front=%u\n", i, rh ? "hit" : "miss", t, prim, front, gh ? "hit" : "miss", gt, o[i][1], (o[i][3] >> 8) & 1);
       }
