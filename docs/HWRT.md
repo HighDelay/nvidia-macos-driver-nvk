@@ -5,7 +5,7 @@ produced a miss for the P0 triangle. Software traversal and the CPU reference bo
 NVIDIA's Windows driver 621.47 also hit the same triangle and passed all 23 reference cases.
 
 The CPU tests check the lowering against a brute-force reference, the query instruction encoding, and the
-encoder's index mapping. Hardware validation of the node and leaf encoding and the guarded instance lookup is pending.
+encoder's index mapping. Validation of the NVK node and leaf encoding is pending. The guarded lookup has a one-ray reference replay below.
 
 - `NVK_HWRT_QUERY=1` in the process environment (or in the user's block of `nvrm610.conf`) switches the hardware part on for
   that process: acceleration structures then carry a second part for the RT cores, and ray queries use it.
@@ -162,6 +162,8 @@ stop the session and record the GPU fault address and device result before inter
 A separate macOS replay using relocated Windows reference structures ended in `VK_ERROR_DEVICE_LOST`
 with `FAULT_PDE` before the ray result was available. The page matched the address the previous lowering
 would read for a zero hardware instance number. The raw instance number was unavailable after the fault.
+
+Patched reference replay (RTX 5070, macOS 15.7.7, driver PR head `4c1396bc`, relocated Windows reference geometry). The ray hit primitive 0, instance 0, front-facing at exactly t=1. The probe exited 0. No GPU fault or WindowServer restart was observed during the monitored run.
 
 **P1 fit the measured rows.** Capture bottom-level structures for the cases `A`, `B`, `n02` .. `n64` and the nine `poke_*`
 cases (definitions in the header of `hwrt_layout_check.py`) with the vendor driver on the Linux boot, copy the dumps into
