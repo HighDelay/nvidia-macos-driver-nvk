@@ -1,5 +1,22 @@
 # Retained fork changes for upstream merges
 
+## Upstream main 20a4e0be sync
+
+The integration merges HighDelay main at 20a4e0be into the GeekAudio 3.3
+Revision 3 release branch at 2b04a960. Keep the one-idle-import dual-pool P010
+mapping cache, per-head writer-group and deferred-publication tracing, the HEVC
+parser fix, the brightness helper and the single-Ampere QuickTime route.
+
+Taken from upstream:
+- NVMTL hazard model and tracked order barrier after compute dispatches.
+- host-page key and copy-batch ABI (nvmtl_host_pages_key / nvmtl_copy_op).
+- NVRM security and queue fixes, NVK/DLSS/HWRT/translator/Zink updates.
+
+The vram-keep cache stays on the GeekAudio implementation, so
+test_surface_import_reuse.py remains the GeekAudio fixture. The shared VRAM
+gating and WindowServer opt-outs are adopted with upstream defaults but are not
+runtime-validated on the RTX 3080 dual-screen aerial setup.
+
 ## GeekAudio 3.3 Revision 3
 
 Revision 3 builds on the published Revision 2 commit `679b042c`. The external-display and HEVC fixes originated on task branches based on HighDelay `55c61ff1`.
