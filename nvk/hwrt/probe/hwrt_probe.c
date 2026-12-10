@@ -7,7 +7,7 @@
  *   cc -O1 -o hwrt_probe hwrt_probe.c -lm            (x86_64 on the target)
  *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>]
  *
- * <case>: p0 / p0-miss (one ray at or outside one triangle), pair (two GB205 hardware triangles and a gap),
+ * <case>: p0 / p0-miss (one ray at or outside one triangle), pair or strip-nNN (GB205 hardware hits and gaps),
  *         A (one triangle), nNN (NN triangles in a strip),
  *         big (one triangle 100 times the others plus seven small).
  * Exit 0 only when every ray matches the CPU reference. */
@@ -79,7 +79,10 @@ static void scene(const char *c)
       ntri = 8;
       for (int i = 0; i < 8; i++) { float s = i == 0 ? 100.f : 1.f, x = i * 3.f; float t[9] = { x, 0, 0, x + s, 0, 0, x, s, 0 }; memcpy(tris + 9 * i, t, sizeof t); }
    } else if (c[0] == 'n') {
-      ntri = atoi(c + 1); if (ntri < 1 || ntri > 64) { fprintf(stderr, "case n1..n64\n"); exit(2); }
+      char *end;
+      long count = strtol(c + 1, &end, 10);
+      if (*end || count < 1 || count > 64) { fprintf(stderr, "case n1..n64\n"); exit(2); }
+      ntri = (int)count;
       for (int i = 0; i < ntri; i++) { float x = 2.f * i; float t[9] = { x, 0, 0, x + 1, 0, 0, x, 1, 0 }; memcpy(tris + 9 * i, t, sizeof t); }
    } else { fprintf(stderr, "unknown case %s\n", c); exit(2); }
 }
@@ -117,12 +120,15 @@ int main(int argc, char **argv)
    int p0_miss = !strcmp(argv[3], "p0-miss");
    int p0 = !strcmp(argv[3], "p0") || p0_miss;
    int pair = !strcmp(argv[3], "pair");
+   int strip = !strncmp(argv[3], "strip-n", 7);
+   int hardware_strip = pair || strip;
    const char *hwrt = getenv("NVK_HWRT_QUERY");
-   if (pair && (!hwrt || strcmp(hwrt, "1"))) {
-      fprintf(stderr, "The pair case requires NVK_HWRT_QUERY=1 on the RTX 5070.\n");
+   if (hardware_strip && (!hwrt || strcmp(hwrt, "1"))) {
+      fprintf(stderr, "Hardware strip checks require NVK_HWRT_QUERY=1 on the RTX 5070.\n");
       return 2;
    }
-   scene(pair ? "n02" : (p0 ? "A" : argv[3]));
+   const char *shape = strip ? argv[3] + 6 : argv[3];
+   scene(pair ? "n02" : (p0 ? "A" : shape));
    void *h = dlopen(argv[1], RTLD_NOW); if (!h) { fprintf(stderr, "FAIL dlopen %s: %s\n", argv[1], dlerror()); return 2; }
    gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
    PFN_vkCreateInstance cre = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
@@ -217,19 +223,19 @@ int main(int argc, char **argv)
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                                0, 1, &built, 0, NULL, 0, NULL));
 
-   if (pair && (!has_gb205_triangle_layout(&bstore, "BLAS") || !has_gb205_triangle_layout(&tstore, "TLAS"))) {
-      fprintf(stderr, "FAIL pair: both structures must select generation-2 hardware traversal.\n");
+   if (hardware_strip && (!has_gb205_triangle_layout(&bstore, "BLAS") || !has_gb205_triangle_layout(&tstore, "TLAS"))) {
+      fprintf(stderr, "FAIL hardware strip: both structures must select generation-2 hardware traversal.\n");
       return 1;
    }
 
    /* rays: a grid straight down onto the strip, plus oblique rays; each ray set is run under four flag settings */
-   const int ray_count = pair ? 3 : (p0 ? 1 : 256);
+   const int ray_count = hardware_strip ? 2 * ntri - 1 : (p0 ? 1 : 256);
    struct buf rb = mkbuf(ray_count * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), ob = mkbuf(ray_count * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
    float (*rays)[8] = rb.map; uint32_t seed = 7;
    for (int i = 0; i < ray_count; i++) {
-      if (pair) {
-         const float x[3] = {0.25f, 2.25f, 1.5f};
-         const float ray[8] = {x[i], 0.25f, 5.0f, 0.0f, 0.0f, 0.0f, -5.0f, 100.0f};
+      if (hardware_strip) {
+         float x = i < ntri ? 2.f * i + 0.25f : 2.f * (i - ntri) + 1.5f;
+         const float ray[8] = {x, 0.25f, 5.0f, 0.0f, 0.0f, 0.0f, -5.0f, 100.0f};
          memcpy(rays[i], ray, sizeof(ray));
          continue;
       }
@@ -275,7 +281,7 @@ int main(int argc, char **argv)
    const uint32_t flagsets[4] = { 0x01 /* opaque */, 0x01 | 0x10 /* cull back */, 0x01 | 0x20 /* cull front */, 0x02 /* no-opaque, every candidate confirmed */ };
    VkMemoryBarrier readback = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
    int bad = 0, hits = 0;
-   const int flag_count = (p0 || pair) ? 1 : 4;
+   const int flag_count = (p0 || hardware_strip) ? 1 : 4;
    for (int fs = 0; fs < flag_count; fs++) {
       uint32_t pc[3] = { flagsets[fs], 0xff, ray_count };
       memset(ob.map, 0xa5, ray_count * 16);
@@ -288,10 +294,10 @@ int main(int argc, char **argv)
          int rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &front);
          int gh = o[i][0] != 0xffffffffu; float gt; memcpy(&gt, &o[i][0], 4);
          int ok = rh == gh && (!rh || (fabsf(gt - t) <= 4e-6f * fmaxf(1.f, fabsf(t)) && o[i][1] == prim && (int)((o[i][3] >> 8) & 1) == front));
-         if (p0 || pair) {
-            int expect_miss = p0_miss || (pair && i == 2);
+         if (p0 || hardware_strip) {
+            int expect_miss = p0_miss || (hardware_strip && i >= ntri);
             uint32_t expected_t = expect_miss ? 0xffffffffu : 0x3f800000u;
-            uint32_t expected_prim = (uint32_t)(pair && i == 1);
+            uint32_t expected_prim = hardware_strip && !expect_miss ? (uint32_t)i : 0u;
             ok = ok && o[i][0] == expected_t && o[i][1] == expected_prim && o[i][2] == 0 &&
                  o[i][3] == (expect_miss ? 0u : 0x101u);
             printf("Result words %08x %08x %08x %08x\n", o[i][0], o[i][1], o[i][2], o[i][3]);
