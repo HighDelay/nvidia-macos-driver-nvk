@@ -22,6 +22,7 @@ while [ "$#" != 0 ]; do
     --payload)
       [ "$#" -ge 2 ] && [ -d "$2" ] || { echo "STOP: --payload 后必须是已存在的软件包目录" >&2; exit 2; }
       HERE=$(cd "$2" && pwd) || exit 2; shift 2;;
+    --dlss=wine) DLSS_CHOICE=wine; shift;;
     --dlss=yes) DLSS_CHOICE=yes; shift;;
     --dlss=no) DLSS_CHOICE=no; shift;;
     --local-ai=yes) LOCAL_AI_CHOICE=yes; shift;;
@@ -36,7 +37,7 @@ while [ "$#" != 0 ]; do
     --efi-target)
       [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "STOP: --efi-target 后必须是 diskXsY 或已挂载的 EFI/OC 路径" >&2; exit 2; }
       EFI_TARGET=$2; shift 2;;
-    *) echo "STOP: invalid arguments. Use --payload DIR, --intel-panel=yes|no, --amd-panel=yes|no, --audio=yes|no, --dlss=yes|no, --local-ai=yes|no, --webkit-fixup=manual|auto|skip or --efi-target TARGET. 参数无效，可用 --payload 目录、--intel-panel=yes|no、--amd-panel=yes|no、--audio=yes|no、--dlss=yes|no、--local-ai=yes|no、--webkit-fixup=manual|auto|skip 或 --efi-target 目标。" >&2; exit 2;;
+    *) echo "STOP: invalid arguments. Use --payload DIR, --intel-panel=yes|no, --amd-panel=yes|no, --audio=yes|no, --dlss=yes|no|wine, --local-ai=yes|no, --webkit-fixup=manual|auto|skip or --efi-target TARGET. 参数无效，可用 --payload 目录、--intel-panel=yes|no、--amd-panel=yes|no、--audio=yes|no、--dlss=yes|no|wine、--local-ai=yes|no、--webkit-fixup=manual|auto|skip 或 --efi-target 目标。" >&2; exit 2;;
   esac
 done
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
@@ -972,7 +973,7 @@ choose_native_dlss() {
       DLSS_CHOICE=no
     fi
   fi
-  [ "$DLSS_CHOICE" = yes ]
+  [ "$DLSS_CHOICE" = yes ] || [ "$DLSS_CHOICE" = wine ]
 }
 
 # Optional DLSS 4 / 4.5 files: downloaded from NVIDIA on this Mac and checked against pinned hashes. A failure here
@@ -991,7 +992,9 @@ if [ -f "$HERE/dlss_fetch.sh" ] && ! dlss_step_covered; then
 elif [ -f "$HERE/dlss_fetch.sh" ]; then
   if choose_native_dlss; then
     step "原生 MetalFX DLSS 4 / 4.5 文件"
-    /bin/bash "$HERE/dlss_fetch.sh" --yes || echo "   NOTE: DLSS 文件未能安装，但驱动已安装。稍后可重新运行：sudo ./install.sh --dlss=yes"
+    dlss_args=(--yes)
+    if [ "$DLSS_CHOICE" = wine ]; then dlss_args+=(--wine); fi
+    /bin/bash "$HERE/dlss_fetch.sh" "${dlss_args[@]}" || echo "   NOTE: DLSS 文件未能安装，但驱动已安装。稍后可重新运行：sudo ./install.sh --dlss=$DLSS_CHOICE"
   else
     echo "   已跳过原生 MetalFX DLSS 的下载或更新；保留现有 DLSS 文件。Wine/CrossOver 配置不受影响。"
   fi

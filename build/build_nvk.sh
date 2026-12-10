@@ -32,17 +32,17 @@ JOBS=${NVK_JOBS:-6}
 [ -n "${NVK_PATH:-}" ] && export PATH="$NVK_PATH:$PATH"
 
 case $REL in
-  3.1) FIXES=$NVK/nvk-fixes-after-def16.patch   # the fork's 3.0 set plus the late memory-access split (nvk-nak-late-split, nvk-nak-split-narrow) and the opt-in NVRM_610_BOOST=apps (nvk-boost-apps)
-       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-hub-lifetime nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached nvk-nak-late-split nvk-nak-split-narrow nvk-boost-apps nvk-bind-reuse-va nvk-event-wait-gate" ;;
+  3.1) FIXES=$NVK/nvk-fixes-after-def16.patch   # the fork's 3.0 set plus the late memory-access split (nvk-nak-late-split, nvk-nak-split-narrow) the opt-in NVRM_610_BOOST=apps (nvk-boost-apps), and upstream NAK fixes with NIR/NAK optimizations (nvk-upstream-nak-nov2026, nvk-nir-nak-opt)
+       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide hwrt/cache-key nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-hub-lifetime nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached nvk-nak-late-split nvk-nak-split-narrow nvk-boost-apps nvk-bind-reuse-va nvk-sparse-rebind nvk-event-wait-gate nvk-upstream-nak-nov2026 nvk-nir-nak-opt nvk-vram-reclaim nvk-zcull nvk-depth-compression nvk-transfer-queue nvk-local-map-apps nvk-gdq-ada nvk-process-heap-budget nvk-owned-cpu-mappings nvk-nvrm-texel-va nvk-queue-finish-barrier" ;;
   3.0) FIXES=$NVK/nvk-fixes-after-def16.patch
-       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-hub-lifetime nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached" ;;
+       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide hwrt/cache-key nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-hub-lifetime nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached" ;;
   2.8) FIXES=$NVK/release-2.8/nvk-fixes-after-def16.patch
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-warnings nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached" ;;
   *) echo "STOP: release must be 3.1, 3.0 or 2.8"; exit 2 ;;
 esac
 
-# NVK_EXTRA_PATCHES="nvk-upstream-nak" appends patch files from nvk/ to the chain (upstream NAK/NVK fixes newer than
-# MESA_BASE; off by default until measured on the target card).
+# NVK_EXTRA_PATCHES="nvk-upstream-nak" appends patch files from nvk/ to the chain (upstream SM120 latency fixes newer
+# than MESA_BASE; off by default until measured on the target card).
 CHAIN="$CHAIN ${NVK_EXTRA_PATCHES:-}"
 
 git -C "$MESA_GIT" cat-file -e "$BASE^{commit}" || { echo "STOP: $MESA_GIT has no commit $BASE"; exit 2; }
@@ -72,12 +72,12 @@ git -C "$MESA_GIT" archive "$BASE" | tar -x -C "$S"
 
 # Headers: NVK compiles against the 610 open kernel module headers with the 620 nvos.h change applied.
 cp -R "$OGKM" "$OUT/ogkm"
-patch -p1 -s --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
-patch -p1 -s --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
+patch -p1 -s --batch -N --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
+patch -p1 -s --batch -N --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
 
 for p in $CHAIN; do
   f=$NVK/$p.patch; [ "$p" = "@FIXES" ] && f=$FIXES
-  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -d "$S" < "$f" || { echo "STOP: $f does not apply"; exit 3; }
+  patch -p1 -s --batch -N --fuzz=0 --no-backup-if-mismatch -d "$S" < "$f" || { echo "STOP: $f does not apply"; exit 3; }
   echo "applied $(basename "$f")"
 done
 # the shared layout headers of the hardware ray-traversal part live in nvk/hwrt (the host tests include them too)

@@ -25,6 +25,43 @@ reports this interrupt method unsupported and retains its timer fallback.
 Hardware interrupt restoration, mixed-refresh and remote playback validation
 are still pending.
 
+## Channel-group cleanup after a failed construction
+
+`620-kchangrp-rpc-free-on-fail.patch` backports NVIDIA
+[open-gpu-kernel-modules#1398](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1398)
+(issues #1379 and #1408). When `kchangrpapiConstruct_IMPL` fails after its
+allocation RPC, for example when `ctxBufPoolReserve` finds no free VRAM, the
+constructor's cleanup returned the channel-group ID on the CPU while GSP-RM
+kept the TSG. A later client given the same ID was refused with
+`NV_ERR_STATE_IN_USE`, so new Metal, Vulkan and OpenGL devices failed until the
+leaking client exited or the Mac restarted. The failure path now frees the
+object on GSP-RM first, as `kchannelConstruct_IMPL` already does. NVIDIA has
+not merged the upstream change yet.
+
+## Lockless display ISR event notification
+
+`620-kdisp-notify-no-sharemap-race.patch` stops `kdispNotifyEvent_IMPL` from
+walking the global Resource Server `shareMap` via `serverutilShareIter` without
+holding `pShareMapLock` or the RM API lock. On display architectures that route
+RG-semaphore vblank interrupts through `kheadHandleRgSemIntr_v04_01` (Ampere
+and newer), `_osIsrIntrMask_GpusUnlocked` invokes `kdispNotifyEvent_IMPL` from
+the top-half ISR under only `pKernelDisplay->lowLatencyLock`. Concurrent
+`serverAllocShare` / `serverFreeShare` activity from client creation or teardown
+can remove and `objDelete` an `RsShared` node while `serverShareIterNext` casts
+it, causing a NULL-RTTI page fault in `objDynamicCastById_IMPL`.
+
+`kdispNotifyEvent_IMPL` now walks a per-GPU table of live `NvDispApi` objects
+maintained by `nvdispapiConstructHal_IMPL`, `dispapiDestruct_IMPL`,
+`dispapiCtrlCmdEventSetNotification_IMPL`, `eventapiConstruct_IMPL`,
+`notifyUnregisterEvent_IMPL`, `notifyGetOrAllocNotifShare_IMPL`, and
+`kdispDestruct_IMPL` under `pKernelDisplay->lowLatencyLock`.
+
+`tools/test_kdisp_notify_race.py --ogkm <pristine-620-checkout>` verifies the
+`--fuzz=0` apply, confirms the unpatched negative control iterates `shareMap`,
+and compiles the production helpers and `kdispNotifyEvent_IMPL` under both
+AddressSanitizer/UBSan and ThreadSanitizer with concurrent ISR and display
+lifecycle threads.
+
 ## Archived display and RM repairs
 
 The framebuffer and accelerator allocation interface changes must be built and installed together. Use the NVRMFB framebuffer source and the matching NVRM headers from this revision.

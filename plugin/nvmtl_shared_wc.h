@@ -36,11 +36,40 @@ typedef struct nvmtl_swc_range { size_t lo, hi; } nvmtl_swc_range;
 
 static inline uint64_t nvmtl_swc_hash(const void *p, size_t n)
 {
-    /* 64-bit multiply-xorshift over 8-byte lanes (the tail zero-padded): not cryptographic, but a changed page
-       leaves the hash unchanged only with probability 2^-64 for data that is not adversarial to this function */
-    const uint8_t *b = (const uint8_t *)p; uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
-    while (n >= 8) { uint64_t v; memcpy(&v, b, 8); h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; b += 8; n -= 8; }
-    if (n) { uint64_t v = 0; memcpy(&v, b, n); h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
+    /* 64-bit multiply-xorshift over four interleaved 8-byte lanes, folded, then the remaining 8-byte lanes and the
+       zero-padded tail: not cryptographic, but a changed page leaves the hash unchanged only with probability about
+       2^-64 for data that is not adversarial to this function */
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
+    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (uint64_t)n;
+    uint64_t h2 = 0x94D049BB133111EBull ^ (uint64_t)n;
+    uint64_t h3 = 0xD6E8FEB86659FD93ull ^ (uint64_t)n;
+    while (n >= 32) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, b, 8);
+        memcpy(&v1, b + 8, 8);
+        memcpy(&v2, b + 16, 8);
+        memcpy(&v3, b + 24, 8);
+        h0 = (h0 ^ v0) * 0xFF51AFD7ED558CCDull; h0 ^= h0 >> 32;
+        h1 = (h1 ^ v1) * 0xC4CEB9FE1A85EC53ull; h1 ^= h1 >> 32;
+        h2 = (h2 ^ v2) * 0x9E3779B97F4A7C15ull; h2 ^= h2 >> 32;
+        h3 = (h3 ^ v3) * 0xBF58476D1CE4E5B9ull; h3 ^= h3 >> 32;
+        b += 32;
+        n -= 32;
+    }
+    uint64_t h = h0 ^ ((h1 << 13) | (h1 >> 51)) ^ ((h2 << 29) | (h2 >> 35)) ^ ((h3 << 47) | (h3 >> 17));
+    while (n >= 8) {
+        uint64_t v;
+        memcpy(&v, b, 8);
+        h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32;
+        b += 8;
+        n -= 8;
+    }
+    if (n) {
+        uint64_t v = 0;
+        memcpy(&v, b, n);
+        h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32;
+    }
     h *= 0xC4CEB9FE1A85EC53ull; h ^= h >> 29;
     return h;
 }
@@ -105,5 +134,18 @@ static inline void nvmtl_swc_after_complete(nvmtl_swc *s, const void *host)
 static inline int nvmtl_swc_wants(int enabled, int storage_is_shared, size_t len, size_t lo, size_t hi)
 {
     return enabled && storage_is_shared && len >= lo && len <= hi;
+}
+static inline int nvmtl_shared_vram_enabled(const char *env, const char *ws_env, const char *proc)
+{
+    if (!env || !*env)
+        return 0;
+    const int is_ws = proc && !strcmp(proc, "WindowServer");
+    if (env[0] == 'a' || env[0] == 'A')
+        return !is_ws;
+    if (env[0] != '1')
+        return 0;
+    if (is_ws)
+        return ws_env && ws_env[0] == '1';
+    return 1;
 }
 #endif

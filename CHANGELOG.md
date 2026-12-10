@@ -1,3 +1,100 @@
+## Fork changes after 3.3 (unreleased)
+
+- Zink's `GL_VERSION` carries a build identifier, so Chromium and CEF apps discard GPU caches from an earlier
+  driver build instead of showing a white window after an update, by GeekAudio
+  ([#22](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/22)).
+- The optional `nvk-upstream-nak.patch` applies again on Mesa 26.3.1, and NVK patches apply non-interactively
+  ([#23](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/23)).
+- The shader translator specializes `pow`/`powr` with constant exponents and routes more float math to native
+  instructions ([#24](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/24)).
+- Sparse (tiled) texture binding no longer ends in a GPU error. NVK's NVRM back end now records what is mapped
+  where in each virtual address range: a bind over an existing mapping unmaps it first, and an unbind unmaps
+  the memory that was actually mapped there. Games that stream textures through tiled resources, such as CONTROL
+  Resonant through vkd3d-proton, failed with `nvRes: 0x1f` and "device lost" before. New patch
+  `nvk/nvk-sparse-rebind.patch` ([#25](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/25)).
+- Zink copies VSync-off frames to the window on a background thread and submits skipped frames in batches.
+  Mesa glthread is available as an opt-in (`mesa_glthread=1`). See
+  [Zink OpenGL](docs/ZINK-OPENGL.md) ([#26](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/26)).
+- NVK carries upstream Mesa NAK fixes and NIR optimizations from November 2026 plus constant-exponent `pow`
+  and matrix-product reassociation (`nvk/nvk-upstream-nak-nov2026.patch`, `nvk/nvk-nir-nak-opt.patch`;
+  `NAK_NO_OPT_FPOW=1` disables the `pow` lowering)
+  ([#27](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/27)).
+- When VRAM is full, NVK first reclaims memory freed behind in-flight GPU work. Native Minecraft, Wine and Zink
+  then place further allocations in system memory instead of failing (`NVK_VRAM_SPILL=0` opts out), and their
+  swapchains recover from low-VRAM presentation errors (`nvk/nvk-vram-reclaim.patch`)
+  ([#28](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/28)). `tools/test_nvk_vram_pressure.py` fills
+  the VRAM heap through a built renderer and checks the refusal, reclaim and spill paths on the GPU.
+- NVRM frees a channel group on the GSP when its construction fails after the allocation call, so later
+  Metal, Vulkan and OpenGL devices are no longer refused with `NV_ERR_STATE_IN_USE`, backporting NVIDIA
+  open-gpu-kernel-modules#1398 ([#29](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/29)).
+- Opt-in render-target compression for Metal: `NVMTL_COLOR_COMPRESSION=1` gives private colour, MSAA and depth
+  targets dedicated VRAM that NVK can map compressed (`NVMTL_MSAA_COMPRESSION=0` and `NVMTL_DEPTH_COMPRESSION=0`
+  exclude a kind; WindowServer only with `NVMTL_WS_COLOR_COMPRESSION=1`)
+  ([#31](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/31)). NVK on NVRM now accepts the compressed
+  depth and stencil PTE kinds and falls back to uncompressed VRAM when RM declines (`nvk/nvk-depth-compression.patch`,
+  `NVK_NVRM_DEPTH_COMPR=0` opts out) ([#34](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/34)).
+- NVRM caps kernel-wired system memory from `nv_alloc_pages` at a third of physical RAM (at least 1 GiB). Ordinary
+  apps stop at three quarters of the cap, so a runaway client cannot wire the Mac's memory once VRAM is full.
+  `nvrmsyscap=<MiB>` overrides the cap and `nvrmsyscap=0` disables it
+  ([#32](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/32)).
+- NVK enables hierarchical early-Z culling (ZCULL) from NVRM's ZCULL information (`nvk/nvk-zcull.patch`,
+  `NVK_NVRM_ZCULL=0` opts out) ([#33](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/33)).
+- NVK exposes a dedicated transfer queue family on the GPU's async copy engines and spreads copy-only channels
+  across them (`nvk/nvk-transfer-queue.patch`, `NVK_NVRM_TRANSFER_QUEUE=0` opts out)
+  ([#35](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/35)). When an app claims every queue of that
+  family, Wine's asynchronous presentation takes its private copy queue from another transfer-capable family the
+  app requested, instead of presenting synchronously
+  ([#45](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/45)).
+- NVRM releases its user-client gate before surface-mark and surface-VRAM escapes, removing a three-way deadlock
+  between screen capture, WindowServer's completion thread and its main thread
+  ([#36](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/36)).
+- Metal shares one VRAM import between `IOSurfaceLookup` wrappers of the same surface, and WindowServer
+  publishes settled VRAM surfaces without blocking ([#37](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/37)).
+- `NVK_LOCAL_MAP_SYSMEM=apps` places mapped NVK heaps in BAR1 VRAM for apps on full-BAR1 GPUs while WindowServer
+  keeps them in system memory ([#38](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/38)).
+- Metal pools the per-command-buffer binding tables instead of a 65 KiB allocation each (`NVMTL_BINDTABLE_POOL=0`
+  opts out) ([#39](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/39)).
+- `NVMTL_SHARED_VRAM=1` and `NVMTL_PRETRANSLATE` skip WindowServer unless `NVMTL_WS_SHARED_VRAM=1` or
+  `NVMTL_WS_PRETRANSLATE=1` is set, and `=apps` always skips it
+  ([#40](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/40)). Shared-VRAM working copies skip the
+  copy-back after read-only submissions, batch their transfers and hash pages faster
+  ([#42](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/42)).
+- Dependent compute dispatches chain in hardware on Turing, Ampere and Ada (QMD v2.03 and v3.00), not only on
+  Blackwell ([#41](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/41)).
+- `NVMTL_HAZARD=apps` enables Metal hazard tracking for apps but not WindowServer (`NVMTL_WS_HAZARD=1` includes
+  it). The model now catches render-target to sampled-texture hazards and repeated same-slot dispatches, and it
+  replaces the ordering barrier after tracked dispatches and render passes, so with `NVMTL_HAZARD_DISPATCH=1`
+  Metal compute dispatches chain in hardware ([#43](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/43)).
+- Metal caches pixel-sampler serialization keys across render encoders
+  ([#44](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/44)).
+- The Metal residency-set argument check no longer calls `objc_getClassList`, which crashed Messages and other
+  Swift apps at launch on macOS 26 ([#50](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/50)).
+- NVRM's display interrupt path notifies display clients from a per-GPU table instead of walking the global
+  share map without its lock, fixing a page fault under concurrent client creation and teardown on Ampere and
+  newer (`kexts/NVRM/patches/620-kdisp-notify-no-sharemap-race.patch`)
+  ([#51](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/51)).
+- NVK reports a process's GPU heap usage across all of its Vulkan instances on the same GPU, so DXGI no longer
+  shows 0 MB in use while another instance holds gigabytes (`nvk/nvk-process-heap-budget.patch`)
+  ([#46](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/46)).
+- NVK keeps each allocation's CPU mapping records on the allocation instead of in an unsynchronized device-wide
+  table, so threads mapping different allocations no longer lose each other's records
+  (`nvk/nvk-owned-cpu-mappings.patch`) ([#47](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/47)).
+- NVK on NVRM requests a bounded 512 GiB GPU address space and passes it to the descriptor-buffer texel-view
+  cache, which encoded a null image for every texel buffer before (`nvk/nvk-nvrm-texel-va.patch`)
+  ([#48](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/48)).
+- Mesa's queue drain destroys its barrier only after every worker has left it, fixing a use after destroy on macOS
+  (`nvk/nvk-queue-finish-barrier.patch`) ([#49](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/49)).
+- `sudo ./install.sh --dlss=wine` also compiles the pinned Windows DLSS super-resolution model's kernels, which
+  SM 12.0 cards need for Wine. Later installs keep the choice
+  ([#52](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/52)).
+- NVK's pipeline-cache UUID and disk-cache key include `NVK_HWRT_QUERY`, so hardware and software ray-query
+  shaders are never served from each other's caches (`nvk/hwrt/cache-key.patch`)
+  ([#53](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/53)).
+- Metal shaders that take an acceleration structure directly as a `[[buffer(n)]]` argument are no longer
+  refused. The translator reads the structure's GPU address from the buffer-address table instead of declaring
+  an acceleration-structure descriptor that the plugin's storage-buffer layout cannot hold, and the plugin's
+  descriptor scan accepts `OpTypeAccelerationStructureKHR`.
+
 ## Fork integration of upstream 3.3 (unreleased)
 
 - Integrate upstream 3.3's CUDA-over-NVK fixes, kernel security limits, SIP preflight, HDMI audio pin and NVRM

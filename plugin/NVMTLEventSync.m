@@ -555,12 +555,14 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
     BOOL ok = YES;
     NSMutableSet<NVMTLWSWriterGroup *> *groups = nil;
     for (NVMTLDeferredPublication *d in settled) {
+        NVMTLTexture *r = d->texture->_parent ?: d->texture;
+        const BOOL tryDirty = d->dirtied || (r->_vramOn && r->_surfaceLinear.img != NULL);
         NVMTLWSWriterGroup *group = d->groupMember ? d->groupMember->group : nil;
         if (group) { if (!groups) groups = [NSMutableSet new]; [groups addObject:group]; }
         BOOL confirmed = NO;
         const BOOL published = group
             ? [d->texture nvmtlSurfaceOutDirtied:d->dirtied confirmedVRAM:&confirmed]
-            : d->dirtied ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut];
+            : tryDirty ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut];
         if (published) {
             // The last holder may be a different command buffer from the writer. Publish trace evidence under the
             // original writer and part, and only when that owner is still live and no competing owner names the same
@@ -1105,21 +1107,22 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL wr
     return copies.allObjects;
 }
 static uint32_t nvmtl_submission_readonly_slots(NVMTLSubmissionPart *part) {
-    // With one compute pipeline we can classify every binding in this part.
-    // A sampler or threadgroup-memory variant retains its own pipeline.
     if (!part->copyBindings.count) return 0;
     uint32_t readonly = 0;
+    BOOL seen = NO;
     for (id resource in part->resources) {
         if (![resource isKindOfClass:[NVMTLComputePipelineState class]]) continue;
-        if (readonly) return 0;
-        readonly = ((NVMTLComputePipelineState *)resource)->_p.compute_readonly_slots;
+        uint32_t slots = ((NVMTLComputePipelineState *)resource)->_p.compute_readonly_slots;
+        if (!slots) return 0;
+        readonly = seen ? (readonly & slots) : slots;
+        seen = YES;
         if (!readonly) return 0;
     }
     return readonly;
 }
 static BOOL nvmtl_submission_needs_copyback(const nvmtl_host_copy_bindings *access, NVMTLBuffer *buffer,
                                             uint32_t readonly) {
-    if (!readonly || !nvmtl_shared_host_copy(buffer) || __atomic_load_n(&buffer->_texSeen, __ATOMIC_ACQUIRE)) return YES;
+    if (!readonly || !nvmtl_shared_tracked_copy(buffer) || __atomic_load_n(&buffer->_texSeen, __ATOMIC_ACQUIRE)) return YES;
     for (unsigned i = 0; i < access->count; i++)
         if (access->buffers[i] == buffer->_b.buf) return (access->slots[i] & ~readonly) != 0;
     return YES;
@@ -1170,7 +1173,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         }
         nvmtl_inflight *f = nvmtl_vk_inflight_new();
         if (!f) return NO;
-        for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+        nvmtl_buffers_sync_in(part->copyInputs);
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         const int r = nvmtl_compositor_wait_trace_enabled()
             ? nvmtl_vk_submit_begin_observed_at(&part->commands, f, __func__,
@@ -1256,7 +1259,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         else if (part->aheadFailed) result = part->aheadFailed;
         else {
             nvmtl_prepare_submission_copies(part);
-            for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+            nvmtl_buffers_sync_in(part->copyInputs);
             nvmtl_inflight *f = nvmtl_vk_inflight_new();
             result = -1;
             if (f) {
@@ -1307,9 +1310,13 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // the written copy-backed buffers are a subset of the part's copy inputs, prepared before every submission
             if (part->copyInputs.count) {
                 const uint32_t readonly = nvmtl_submission_readonly_slots(part);
+                NSMutableArray<NVMTLBuffer *> *syncOut = nil;
                 for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES))
-                    if (nvmtl_submission_needs_copyback(&part->copyBindings, buffer, readonly))
-                        nvmtl_buffer_sync_out(buffer);
+                    if (nvmtl_submission_needs_copyback(&part->copyBindings, buffer, readonly)) {
+                        if (!syncOut) syncOut = [NSMutableArray array];
+                        [syncOut addObject:buffer];
+                    }
+                if (syncOut.count) nvmtl_buffer_sync_out_batch(syncOut);
             }
         }
         nvmtl_frame_trace_gpu_done(self, _nextPart, result, part->queueSubmitted, submitSeq, published, gpuDoneTick);
@@ -1343,6 +1350,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     return YES;
 }
 - (void)nvmtlSubmitWithEvents {
+    nvmtl_flush_surfin_batch(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         [self nvmtlReserveQueue];

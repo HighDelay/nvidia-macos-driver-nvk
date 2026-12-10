@@ -459,6 +459,8 @@ static void nvmtl_frame_trace_blit_write(NVMTLCommandBuffer *cb, NSUInteger part
     else
         nvmtl_frame_private_invalidate(cb, part, draw, destination, "untracked_blit_write");
 }
+#include <mach/mach.h>
+
 static int nvmtl_trace_on(void);
 // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
 // be split into: not yet committed (app), committed but not started (driver submit), done but not reported (completion).
@@ -562,10 +564,16 @@ static MTLDataType nvmtl_air_fc_type(NSString *t) {
 
 @class NVMTLBuffer;
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
+static void nvmtl_buffers_sync_in(NSArray<NVMTLBuffer *> *inputs);
 @class NVMTLCommandBuffer;
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
+static void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers);
 static inline BOOL nvmtl_shared_host_copy(NVMTLBuffer *buffer) {
     return buffer->_hostPtr && buffer->_storage == MTLStorageModeShared && !buffer->_shadow.map;
+}
+static inline BOOL nvmtl_shared_tracked_copy(NVMTLBuffer *buffer) {
+    return buffer->_storage == MTLStorageModeShared &&
+           ((buffer->_hostPtr && !buffer->_shadow.map) || (buffer->_swc && buffer->_shadow.map));
 }
 static void nvbt(const char *tag, int *count, int max) {
     if (*count >= max) return; (*count)++;
@@ -994,32 +1002,37 @@ static inline void nvmtl_resref(id o, int d) {
 // catch the scribbled or unmapped ones. The caller is the return address, reported as the nearest symbol.
 // Takes the raw pointer: an id parameter would be retained by ARC before the checks run, which faults on the very
 // objects being tested for.
-// The class test is a pointer compare against the runtime's own class list (objc_getClassList, plus each class's metaclass),
-// never a dereference of the candidate and never dladdr: dladdr does not answer for every real class address (the oracle
-// on a Rosetta x86_64 build refused NSObject), and a guard that refuses live objects would break every draw. A class not
-// in the list is looked for again once (the list is rebuilt) before the argument is refused, so a class registered after
-// the first build is accepted.
-static os_unfair_lock gClsLk = OS_UNFAIR_LOCK_INIT;
-static uintptr_t *gClsList; static unsigned gClsN;
-static int nvmtl_cls_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
-static BOOL nvmtl_cls_find(uintptr_t cp) {
-    os_unfair_lock_lock(&gClsLk);
-    BOOL f = gClsList && bsearch(&cp, gClsList, gClsN, sizeof(uintptr_t), nvmtl_cls_cmp) != NULL;
-    os_unfair_lock_unlock(&gClsLk); return f;
+#if defined(__x86_64__)
+#define NVMTL_OBJC_ISA_MASK 0x00007ffffffffff8ULL
+#elif defined(__arm64__)
+#define NVMTL_OBJC_ISA_MASK 0x0000000ffffffff8ULL
+#else
+#define NVMTL_OBJC_ISA_MASK (~(uintptr_t)7)
+#endif
+static BOOL nvmtl_cls_read2(uintptr_t addr, uintptr_t out[2]) {
+    if (!addr || (addr & 7)) return NO;
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, 2 * sizeof(uintptr_t),
+                             (vm_address_t)out, &got) == KERN_SUCCESS && got == 2 * sizeof(uintptr_t);
 }
-static void nvmtl_cls_rebuild(void) {
-    int n = objc_getClassList(NULL, 0); if (n <= 0) return;
-    int cap = n + 256;
-    uintptr_t *raw = malloc(sizeof(uintptr_t) * cap), *all = malloc(sizeof(uintptr_t) * cap * 2);
-    if (!raw || !all) { free(raw); free(all); return; }
-    n = objc_getClassList((__unsafe_unretained Class *)(void *)raw, cap); if (n > cap) n = cap;
-    unsigned m = 0;
-    for (int i = 0; i < n; i++) { all[m++] = raw[i]; all[m++] = (uintptr_t)(__bridge void *)object_getClass((__bridge id)(void *)raw[i]); }
-    qsort(all, m, sizeof(uintptr_t), nvmtl_cls_cmp);
-    os_unfair_lock_lock(&gClsLk); uintptr_t *old = gClsList; gClsList = all; gClsN = m; os_unfair_lock_unlock(&gClsLk);
-    free(old); free(raw);
+static BOOL nvmtl_cls_is_root_meta(uintptr_t m) {
+    uintptr_t mp[2], rp[2];
+    if (!nvmtl_cls_read2(m, mp)) return NO;
+    if ((mp[0] & NVMTL_OBJC_ISA_MASK) != m) return NO;
+    uintptr_t r = mp[1];
+    if (!r || !nvmtl_cls_read2(r, rp)) return NO;
+    return (rp[0] & NVMTL_OBJC_ISA_MASK) == m && rp[1] == 0;
 }
-static BOOL nvmtl_cls_known(uintptr_t cp) { if (nvmtl_cls_find(cp)) return YES; nvmtl_cls_rebuild(); return nvmtl_cls_find(cp); }
+static BOOL nvmtl_cls_known(uintptr_t cp) {
+    uintptr_t p1[2], p2[2];
+    if (!nvmtl_cls_read2(cp, p1)) return NO;
+    uintptr_t isa1 = p1[0] & NVMTL_OBJC_ISA_MASK;
+    if (!isa1) return NO;
+    if (nvmtl_cls_is_root_meta(isa1)) return YES;
+    if (!nvmtl_cls_read2(isa1, p2)) return NO;
+    uintptr_t isa2 = p2[0] & NVMTL_OBJC_ISA_MASK;
+    return isa2 && nvmtl_cls_is_root_meta(isa2);
+}
 static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
     const uintptr_t p = (uintptr_t)op;
     const char *why = NULL; uintptr_t cp = 0;
@@ -5439,14 +5452,20 @@ static inline int nvmtl_hz_untracked_tex(__unsafe_unretained NVMTLTexture *t) {
 // reflection. A buffer is a write unless the reflection proves it read-only; a slot with no reflection entry is a read
 // (only fixed-function vertex fetch reaches it). An unknown binding kind is a write of both. A function with no
 // reflection writes everything. Argument-buffer contents are declared by useResource:usage:.
-typedef struct { uint32_t buf; uint64_t tex[2]; } nvmtl_hz_writes;
-static const nvmtl_hz_writes kNVMTLHzAll = { 0xffffffffu, { ~0ull, ~0ull } };
+typedef struct { uint32_t buf; uint64_t tex[2]; uint64_t rtex[2]; } nvmtl_hz_writes;
+static const nvmtl_hz_writes kNVMTLHzAll = { 0xffffffffu, { ~0ull, ~0ull }, { ~0ull, ~0ull } };
+static inline void nvmtl_hz_merge_tmask(uint64_t dst[4], const uint64_t src[4], const uint64_t rtex[2]) {
+    memcpy(dst, src, 4 * sizeof(uint64_t));
+    dst[0] |= rtex[0] << 32;
+    dst[1] |= (rtex[0] >> 32) | (rtex[1] << 32);
+    dst[2] |= rtex[1] >> 32;
+}
 static nvmtl_hz_writes nvmtl_hz_fn_writes(id f) {
     if (![f isKindOfClass:[NVMTLFunction class]]) return kNVMTLHzAll;
     NVMTLFunction *fn = (NVMTLFunction *)f;
     static char kKey;
     NSData *cached = objc_getAssociatedObject(fn, &kKey);
-    nvmtl_hz_writes w = { 0, { 0, 0 } };
+    nvmtl_hz_writes w = { 0, { 0, 0 }, { 0, 0 } };
     if (cached.length == sizeof w) { memcpy(&w, cached.bytes, sizeof w); return w; }
     NSArray *bindings = nvmtl_function_reflection(fn)[@"bindings"];
     if (![bindings isKindOfClass:[NSArray class]]) w = kNVMTLHzAll;
@@ -5459,9 +5478,20 @@ static nvmtl_hz_writes nvmtl_hz_fn_writes(id f) {
         if ([kind isEqualToString:@"Sampler"] || [kind isEqualToString:@"StaticSampler"] || [kind hasPrefix:@"Embedded"]) continue;
         const BOOL buf = [kind isEqualToString:@"Buffer"];
         const BOOL tex = [kind isEqualToString:@"Texture"] || [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImage"];
+        NSUInteger cnt = 1;
+        if ([kind isEqualToString:@"TextureArray"]) {
+            NSDictionary *desc = [b[@"descriptor"] isKindOfClass:[NSDictionary class]] ? b[@"descriptor"] : nil;
+            NSNumber *cn = [desc[@"count"] isKindOfClass:[NSNumber class]] ? desc[@"count"] : nil;
+            cnt = cn && cn.unsignedLongValue > 0 ? cn.unsignedLongValue : 128;
+        }
+        if (tex || !buf) {
+            for (NSUInteger k = i; k < 128 && k < i + cnt; k++) w.rtex[k >> 6] |= 1ull << (k & 63);
+        }
         if (ro && !(tex && [kind isEqualToString:@"StorageImage"])) continue;
         if ((buf || !tex) && i < 32) w.buf |= 1u << i;
-        if ((tex || !buf) && i < 128) w.tex[i >> 6] |= 1ull << (i & 63);
+        if (tex || !buf) {
+            for (NSUInteger k = i; k < 128 && k < i + cnt; k++) w.tex[k >> 6] |= 1ull << (k & 63);
+        }
     }
     objc_setAssociatedObject(fn, &kKey, [NSData dataWithBytes:&w length:sizeof w], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return w;
@@ -5470,20 +5500,27 @@ static void nvmtl_hz_render_writes(NVMTLCommandBuffer *cb, NVMTLRenderPipelineSt
     nvk_cmdbuf *c = &cb->_c;
     if (!__atomic_load_n(&p->_hzReady, __ATOMIC_ACQUIRE)) {   // once per pipeline; two threads computing it agree
         MTLRenderPipelineDescriptor *d = [p->_descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]] ? p->_descriptor : nil;
-        const nvmtl_hz_writes none = { 0, { 0, 0 } };
+        const nvmtl_hz_writes none = { 0, { 0, 0 }, { 0, 0 } };
         const nvmtl_hz_writes v = d ? nvmtl_hz_fn_writes(d.vertexFunction) : kNVMTLHzAll;
         const nvmtl_hz_writes f = !d ? kNVMTLHzAll : d.fragmentFunction ? nvmtl_hz_fn_writes(d.fragmentFunction) : none;
-        p->_hzBuf[0] = v.buf; p->_hzBuf[1] = f.buf; memcpy(p->_hzTex[0], v.tex, sizeof v.tex); memcpy(p->_hzTex[1], f.tex, sizeof f.tex);
+        p->_hzBuf[0] = v.buf; p->_hzBuf[1] = f.buf;
+        memcpy(p->_hzTex[0], v.tex, sizeof v.tex); memcpy(p->_hzTex[1], f.tex, sizeof f.tex);
+        memcpy(p->_hzRTex[0], v.rtex, sizeof v.rtex); memcpy(p->_hzRTex[1], f.rtex, sizeof f.rtex);
         __atomic_store_n(&p->_hzReady, 1, __ATOMIC_RELEASE);
     }
     // a full rescan only when what the pipeline writes or samples differs from the last one's (pipelines switch per draw)
     const uint8_t ok = p->_p.gmask_ok ? 1 : 0;
+    uint64_t tm[2][4];
+    if (ok) {
+        nvmtl_hz_merge_tmask(tm[0], p->_p.gmask[0], p->_hzRTex[0]);
+        nvmtl_hz_merge_tmask(tm[1], p->_p.gmask[1], p->_hzRTex[1]);
+    }
     if (c->hz_bufw[0] == p->_hzBuf[0] && c->hz_bufw[1] == p->_hzBuf[1] && !memcmp(c->hz_texw, p->_hzTex, sizeof c->hz_texw) &&
-        c->hz_tmask_ok[0] == ok && c->hz_tmask_ok[1] == ok && (!ok || !memcmp(c->hz_tmask, p->_p.gmask, sizeof c->hz_tmask))) return;
+        c->hz_tmask_ok[0] == ok && c->hz_tmask_ok[1] == ok && (!ok || !memcmp(c->hz_tmask, tm, sizeof c->hz_tmask))) return;
     c->hz_bufw[0] = p->_hzBuf[0]; c->hz_bufw[1] = p->_hzBuf[1];
     memcpy(c->hz_texw, p->_hzTex, sizeof c->hz_texw);
     c->hz_tmask_ok[0] = c->hz_tmask_ok[1] = ok;
-    if (ok) memcpy(c->hz_tmask, p->_p.gmask, sizeof c->hz_tmask);
+    if (ok) memcpy(c->hz_tmask, tm, sizeof c->hz_tmask);
     c->hz_wm_dirty = 1;
 }
 static void nvmtl_hz_compute_writes(NVMTLCommandBuffer *cb, NVMTLComputePipelineState *ps) {
@@ -5492,14 +5529,15 @@ static void nvmtl_hz_compute_writes(NVMTLCommandBuffer *cb, NVMTLComputePipeline
     if (ps) {
         if (!__atomic_load_n(&ps->_hzReady, __ATOMIC_ACQUIRE)) {
             const nvmtl_hz_writes f = nvmtl_hz_fn_writes(ps->_function);
-            ps->_hzBuf = f.buf; memcpy(ps->_hzTex, f.tex, sizeof f.tex); __atomic_store_n(&ps->_hzReady, 1, __ATOMIC_RELEASE);
+            ps->_hzBuf = f.buf; memcpy(ps->_hzTex, f.tex, sizeof f.tex); memcpy(ps->_hzRTex, f.rtex, sizeof f.rtex);
+            __atomic_store_n(&ps->_hzReady, 1, __ATOMIC_RELEASE);
         }
-        w.buf = ps->_hzBuf; memcpy(w.tex, ps->_hzTex, sizeof w.tex);
+        w.buf = ps->_hzBuf; memcpy(w.tex, ps->_hzTex, sizeof w.tex); memcpy(w.rtex, ps->_hzRTex, sizeof w.rtex);
     }
     c->hz_bufw[0] = w.buf; c->hz_bufw[1] = 0;
     memcpy(c->hz_texw[0], w.tex, sizeof w.tex); memset(c->hz_texw[1], 0, sizeof c->hz_texw[1]);
     c->hz_tmask_ok[0] = ps && ps->_p.bmask_ok ? 1 : 0; c->hz_tmask_ok[1] = 0;
-    if (c->hz_tmask_ok[0]) memcpy(c->hz_tmask[0], ps->_p.bmask, sizeof c->hz_tmask[0]);
+    if (c->hz_tmask_ok[0]) nvmtl_hz_merge_tmask(c->hz_tmask[0], ps->_p.bmask, w.rtex);
     c->hz_wm_dirty = 1;
 }
 static void nvmtl_hz_use(NVMTLCommandBuffer *cb, id r, MTLResourceUsage u) {
@@ -5768,6 +5806,29 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     if (state) states[index] = state; else [states removeObjectForKey:index];
     return YES;
 }
+static os_unfair_lock gSamplerKeyLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray *gSamplerKeyCache;
+static NSData *nvmtl_sampler_key_cached(NSDictionary *vertex, NSDictionary *fragment) {
+    NSData *hit = nil;
+    os_unfair_lock_lock(&gSamplerKeyLock);
+    for (NSArray *entry in gSamplerKeyCache) {
+        if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { hit = entry[2]; break; }
+    }
+    os_unfair_lock_unlock(&gSamplerKeyLock);
+    return hit;
+}
+static void nvmtl_sampler_key_store(NSDictionary *vertex, NSDictionary *fragment, NSData *key) {
+    if (!key) return;
+    NSArray *rec = @[[vertex copy], [fragment copy], key];
+    os_unfair_lock_lock(&gSamplerKeyLock);
+    if (!gSamplerKeyCache) gSamplerKeyCache = [NSMutableArray arrayWithCapacity:32];
+    for (NSArray *entry in gSamplerKeyCache) {
+        if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { os_unfair_lock_unlock(&gSamplerKeyLock); return; }
+    }
+    if (gSamplerKeyCache.count >= 32) [gSamplerKeyCache removeObjectAtIndex:0];
+    [gSamplerKeyCache addObject:rec];
+    os_unfair_lock_unlock(&gSamplerKeyLock);
+}
 - (NVMTLRenderPipelineState *)nvmtlSamplerPipeline {
     NVMTLRenderPipelineState *selected=_ps;
     {
@@ -5778,11 +5839,17 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { _pixelSamplerKey=entry[2]; break; }
             }
             if (!_pixelSamplerKey) {
-                vS=nvmtl_pixel_sampler_norm(vertex); fS=nvmtl_pixel_sampler_norm(fragment);
-                _pixelSamplerKey=[NSJSONSerialization dataWithJSONObject:@[vS,fS] options:NSJSONWritingSortedKeys error:NULL];
-                if (!_pixelSamplerKeys) _pixelSamplerKeys=[NSMutableArray new];
-                if (_pixelSamplerKeys.count == 8) [_pixelSamplerKeys removeObjectAtIndex:0];
-                [_pixelSamplerKeys addObject:@[[vertex copy],[fragment copy],_pixelSamplerKey]];
+                _pixelSamplerKey = nvmtl_sampler_key_cached(vertex, fragment);
+                if (!_pixelSamplerKey) {
+                    vS=nvmtl_pixel_sampler_norm(vertex); fS=nvmtl_pixel_sampler_norm(fragment);
+                    _pixelSamplerKey=[NSJSONSerialization dataWithJSONObject:@[vS,fS] options:NSJSONWritingSortedKeys error:NULL];
+                    nvmtl_sampler_key_store(vertex, fragment, _pixelSamplerKey);
+                }
+                if (_pixelSamplerKey) {
+                    if (!_pixelSamplerKeys) _pixelSamplerKeys=[NSMutableArray new];
+                    if (_pixelSamplerKeys.count == 8) [_pixelSamplerKeys removeObjectAtIndex:0];
+                    [_pixelSamplerKeys addObject:@[[vertex copy],[fragment copy],_pixelSamplerKey]];
+                }
             }
         }
         NSData *key=_pixelSamplerKey;
@@ -8697,7 +8764,7 @@ static int nvmtl_zprobe_on(void);
     if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2; }
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off))
         nvlog("compute setBuffer: bind FAILED");
-    else if (i < NVMTL_NBUFAT && nvmtl_shared_host_copy(nb))
+    else if (i < NVMTL_NBUFAT && nvmtl_shared_tracked_copy(nb))
         nvmtl_vk_note_host_copy_binding(&_cb->_c, nb->_b.buf, (uint32_t)i);
     if (nvmtl_zprobe_on()) {
         static const char *ZH = "0123456789abcdef";
@@ -10968,22 +11035,49 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 // Shared buffers with a VRAM working copy (NVMTL_SHARED_VRAM=1, see nvmtl_shared_wc.h). One lock: the diff and the copy
 // for a buffer must not interleave with another command buffer's, and the copies are synchronous and ordered.
 static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;
+static void nvmtl_swc_diff_locked(NVMTLBuffer *b, nvmtl_copy_op *ops, unsigned *count)
+{
+    nvmtl_swc_range r[16];
+    // the host side is the caller's pages when there are any (then _shadow is staging for the transfer), else _shadow itself
+    const uint8_t *host = b->_hostPtr ? (const uint8_t *)b->_hostPtr : (const uint8_t *)b->_shadow.map;
+    const int n = nvmtl_swc_before_submit((nvmtl_swc *)b->_swc, host, r, 16);
+    if (b->_hostPtr) for (int i = 0; i < n; i++) memcpy((uint8_t *)b->_shadow.map + r[i].lo, host + r[i].lo, r[i].hi - r[i].lo);
+    for (int i = 0; i < n; i++) ops[(*count)++] = (nvmtl_copy_op){ &b->_shadow, r[i].lo, &b->_b, r[i].lo, r[i].hi - r[i].lo };
+}
 static void nvmtl_swc_sync_in(NVMTLBuffer *b)
 {
     nvmtl_buf_settle(b);
-    nvmtl_swc_range r[16]; int n;
+    nvmtl_copy_op ops[16]; unsigned n = 0;
     os_unfair_lock_lock(&gSwcLock);
-    // the host side is the caller's pages when there are any (then _shadow is staging for the transfer), else _shadow itself
-    const uint8_t *host = b->_hostPtr ? (const uint8_t *)b->_hostPtr : (const uint8_t *)b->_shadow.map;
-    n = nvmtl_swc_before_submit((nvmtl_swc *)b->_swc, host, r, 16);
-    if (b->_hostPtr) for (int i = 0; i < n; i++) memcpy((uint8_t *)b->_shadow.map + r[i].lo, host + r[i].lo, r[i].hi - r[i].lo);
-    for (int i = 0; i < n; i++)
-        if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_shadow, r[i].lo, &b->_b, r[i].lo, r[i].hi - r[i].lo)) {
-            // the GPU keeps the old bytes: force a full upload at the next submit rather than trust the hashes
-            ((nvmtl_swc *)b->_swc)->vram_valid = 0;
-            nvlog("shared VRAM copy: upload of %zu bytes at %zu FAILED - the next submit uploads everything", r[i].hi - r[i].lo, r[i].lo);
-            break; }
+    nvmtl_swc_diff_locked(b, ops, &n);
+    if (n && nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
+        // the GPU keeps the old bytes: force a full upload at the next submit rather than trust the hashes
+        ((nvmtl_swc *)b->_swc)->vram_valid = 0;
+        nvlog("shared VRAM copy: upload of %u range(s) FAILED - the next submit uploads everything", n);
+    }
     os_unfair_lock_unlock(&gSwcLock);
+}
+static void nvmtl_buffers_sync_in(NSArray<NVMTLBuffer *> *inputs)
+{
+    NSMutableArray<NVMTLBuffer *> *swc = nil;
+    for (NVMTLBuffer *b in inputs) {
+        if (!b || !b->_swc || !b->_shadow.map) { nvmtl_buffer_sync_in(b); continue; }
+        if (!swc) swc = [NSMutableArray arrayWithCapacity:inputs.count];
+        [swc addObject:b];
+    }
+    if (swc.count < 2) { if (swc.count) nvmtl_swc_sync_in(swc[0]); return; }
+    nvmtl_copy_op *ops = (nvmtl_copy_op *)malloc(swc.count * 16 * sizeof *ops);
+    if (!ops) { for (NVMTLBuffer *b in swc) nvmtl_swc_sync_in(b); return; }
+    for (NVMTLBuffer *b in swc) nvmtl_buf_settle(b);
+    unsigned n = 0;
+    os_unfair_lock_lock(&gSwcLock);
+    for (NVMTLBuffer *b in swc) nvmtl_swc_diff_locked(b, ops, &n);
+    if (n && nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
+        for (NVMTLBuffer *b in swc) ((nvmtl_swc *)b->_swc)->vram_valid = 0;
+        nvlog("shared VRAM copy: batched upload of %u range(s) FAILED - the next submit uploads everything", n);
+    }
+    os_unfair_lock_unlock(&gSwcLock);
+    free(ops);
 }
 static void nvmtl_swc_sync_out(NVMTLBuffer *b)
 {
@@ -10995,6 +11089,44 @@ static void nvmtl_swc_sync_out(NVMTLBuffer *b)
         nvmtl_swc_after_complete((nvmtl_swc *)b->_swc, b->_hostPtr ? b->_hostPtr : b->_shadow.map);
     }
     os_unfair_lock_unlock(&gSwcLock);
+}
+static void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers)
+{
+    if (!buffers.count) return;
+    NSMutableArray<NVMTLBuffer *> *swcList = nil;
+    for (NVMTLBuffer *b in buffers) {
+        if (b && b->_swc && b->_shadow.map) {
+            if (!swcList) swcList = [NSMutableArray arrayWithCapacity:buffers.count];
+            [swcList addObject:b];
+        } else {
+            nvmtl_buffer_sync_out(b);
+        }
+    }
+    if (!swcList.count) return;
+    if (swcList.count == 1) { nvmtl_swc_sync_out(swcList[0]); return; }
+    const unsigned n = (unsigned)swcList.count;
+    nvmtl_copy_op *ops = (nvmtl_copy_op *)malloc(n * sizeof *ops);
+    if (!ops) {
+        for (NVMTLBuffer *b in swcList) nvmtl_swc_sync_out(b);
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        NVMTLBuffer *b = swcList[i];
+        size_t sz = b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size;
+        ops[i] = (nvmtl_copy_op){ &b->_b, 0, &b->_shadow, 0, sz };
+    }
+    os_unfair_lock_lock(&gSwcLock);
+    if (!nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
+        for (unsigned i = 0; i < n; i++) {
+            NVMTLBuffer *b = swcList[i];
+            if (b->_hostPtr) memcpy(b->_hostPtr, b->_shadow.map, b->_hostLen < b->_shadow.size ? b->_hostLen : b->_shadow.size);
+            nvmtl_swc_after_complete((nvmtl_swc *)b->_swc, b->_hostPtr ? b->_hostPtr : b->_shadow.map);
+        }
+    } else {
+        nvlog("shared VRAM copy: batched copy-back of %u buffer(s) FAILED - contents keep the CPU's last bytes", n);
+    }
+    os_unfair_lock_unlock(&gSwcLock);
+    free(ops);
 }
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 {

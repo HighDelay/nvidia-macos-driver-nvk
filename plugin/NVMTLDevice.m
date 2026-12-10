@@ -1284,7 +1284,7 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     static int on = -1; static size_t lo = 4096, hi = (size_t)64 << 20;
     if (on < 0) {
         const char *e = getenv("NVMTL_SHARED_VRAM"), *a = getenv("NVMTL_SHARED_VRAM_MIN"), *z = getenv("NVMTL_SHARED_VRAM_MAX");
-        on = e && e[0] == '1';
+        on = nvmtl_shared_vram_enabled(e, getenv("NVMTL_WS_SHARED_VRAM"), getprogname());
         if (a && *a) lo = (size_t)strtoull(a, NULL, 0);
         if (z && *z) hi = (size_t)strtoull(z, NULL, 0);
         nvlog("buffers: Shared buffers of %zu..%zu bytes %s (NVMTL_SHARED_VRAM=%s)", lo, hi, on ? "get a VRAM working copy" : "stay in system memory", e ? e : "unset");
@@ -1629,8 +1629,9 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     if (nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0) {
         t->_q = nvmtl_device_queue();
         const uint32_t dtt = (uint32_t)d.textureType, dms = (d.textureType == MTLTextureType2DMultisample || dtt == 8) ? (uint32_t)d.sampleCount : 1u;
-        if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt,
-                                       nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
+        const int depthTarget = d.storageMode == MTLStorageModePrivate && (d.usage & MTLTextureUsageRenderTarget) != 0;
+        if (nvmtl_vk_depth_create_target((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt,
+                                         nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), depthTarget, &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
         t->_usage = d.usage;
         nvlog("newTextureWithDescriptor: %lux%lu DEPTH32F type %lu layers %u mips %u -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, t->_i.layers, t->_i.mips, (__bridge void *)t);
         return t;
@@ -1644,9 +1645,15 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
-        if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
-    } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+        const int msTarget = d.storageMode == MTLStorageModePrivate && !wantStex && (d.usage & MTLTextureUsageRenderTarget) != 0;
+        if (nvmtl_vk_image_create_ms_target((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, msTarget, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+    } else {
+        const int colorTarget = d.storageMode == MTLStorageModePrivate && !wantStex && !a8 &&
+            (d.usage & MTLTextureUsageRenderTarget) != 0 &&
+            (d.textureType == MTLTextureType2D || d.textureType == MTLTextureType2DArray ||
+             d.textureType == MTLTextureTypeCube || d.textureType == MTLTextureTypeCubeArray);
+        if (nvmtl_vk_image_create_typed_target((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), colorTarget, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage == 1;
@@ -1882,7 +1889,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                         nvlog("item 7: surface %u linear VkFormat %u lacks required render-target support - private image",
                               (unsigned)IOSurfaceGetID(surf), vkf);
                         nvmtl_vk_image_destroy(&t->_i);
-                        nvmtl_vk_buffer_destroy(&vb);
+                        nvmtl_vram_keep_put(0, surf, 0, &vb, born);
                         goto private_image;
                     }
                     // A shader-writable Managed surface needs one tiled GPU image across
@@ -1899,11 +1906,11 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                     if (stex && (!t->_i.storage || ((t->_ropt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModeManaged)) {
                         nvk_image optimal = { 0 };
                         if (nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &optimal)) {
-                            nvmtl_vk_image_destroy(&t->_i); nvmtl_vk_buffer_destroy(&vb); goto private_image;
+                            nvmtl_vk_image_destroy(&t->_i); nvmtl_vram_keep_put(0, surf, 0, &vb, born); goto private_image;
                         }
                         if (!optimal.storage) {
                             nvmtl_vk_image_destroy(&optimal);
-                            nvmtl_vk_image_destroy(&t->_i); nvmtl_vk_buffer_destroy(&vb); goto private_image;
+                            nvmtl_vk_image_destroy(&t->_i); nvmtl_vram_keep_put(0, surf, 0, &vb, born); goto private_image;
                         }
                         t->_surfaceLinear = t->_i; t->_i = optimal;
                     }

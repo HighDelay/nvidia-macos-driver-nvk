@@ -105,6 +105,7 @@ static void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t sid, uint32_
     tracedMarks++;
 }
 @interface NVMTLTexture:NSObject{@public IOSurfaceRef _surf; BOOL _vramOn;NSUInteger _plane;NVMTLTexture *_parent;struct {void *img;} _surfaceLinear;struct {void *mem;} _vramBuf;}@end
+
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceOut{ assert(!groupedHolds); surfaceOuts++; return !refuseSurfaceOut; }
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied{ (void)dirtied; return [self nvmtlSurfaceOut]; }
