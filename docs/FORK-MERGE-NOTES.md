@@ -1,5 +1,16 @@
 # Retained fork changes for upstream merges
 
+## Upstream main 354123f2 sync
+
+HighDelay 354123f2 adds nvconv convolution candidates: vectorized FP32
+(`bv`, `bv128`, `bv64`, `c4k1`) and cooperative-matrix Tensor-Core 64x64
+candidates, wired into `nvmtl_nvconv_try()`. The FP16-input candidates
+(`f32v`, `f32vf`, `f64v`, `f64vf`) stay opt-in because they round inputs and
+weights to half once per layer, so later inputs outside the FP16 range could
+differ from MPS. Candidates compile independently with nil fallback, are
+verified against MPS output, and are selected only when they finish within
+95% of MPS GPU time. The GeekAudio plugin build and its frame-trace additions
+are unchanged.
 ## Upstream main ae20c80d sync
 
 HighDelay ae20c80d follows the 20a4e0be sync. The CGL bridge reads the
