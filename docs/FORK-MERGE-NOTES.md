@@ -1,5 +1,14 @@
 # Retained fork changes for upstream merges
 
+## Upstream main ae20c80d sync
+
+HighDelay ae20c80d follows the 20a4e0be sync. The CGL bridge reads the
+generation NVRM publishes in the GPU's nvrm-gpu-profile and, on Turing
+(including GTX 16), presents Zink frames on the swap thread and submits every
+skipped VSync-off swap. `NVKZINK_ASYNC_PRESENT` and `NVKZINK_SKIP_FLUSH_EVERY`
+keep their explicit choices. Ampere and newer behavior is unchanged. The
+GeekAudio application shader-cache keying by driver build remains in place.
+
 ## Upstream 3.4 and 3.4.1 integration
 
 Upstream 3.4 (`e819c66e`) and 3.4.1 (`f2ca179b`) are merged on top of the fork after 3.3.
