@@ -1,6 +1,6 @@
 --- a/src/nouveau/vulkan/bvh/encode_ttu.comp
 +++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
-@@ -59,6 +59,162 @@
+@@ -59,6 +59,203 @@
     put32(base, off, floatBitsToUint(v));
  }
  
@@ -9,7 +9,7 @@
 +const uint gb205_instance = gb205_root - 256u;
 +
 +bool
-+gb205_node(uint64_t hw, vk_aabb bounds, bool top, uint mask)
++gb205_node(uint64_t hw, vk_aabb bounds, bool top, uint mask, out uvec3 exponent)
 +{
 +   vec3 lo = bounds.min, hi = bounds.max;
 +   if (any(isnan(lo)) || any(isinf(lo)) || any(isnan(hi)) || any(isinf(hi)) || any(greaterThan(lo, hi)))
@@ -20,7 +20,7 @@
 +      lo -= vec3(pad);
 +      hi += vec3(pad);
 +   }
-+   uvec3 exponent, upper;
++   uvec3 upper;
 +   for (int i = 0; i < 3; i++) {
 +      float span = hi[i] - lo[i];
 +      if (isinf(span) || isnan(span))
@@ -48,49 +48,75 @@
 +   return true;
 +}
 +
-+bool
-+gb205_triangle_leaf(uint64_t hw, uint64_t leaf, uint64_t table)
++void
++gb205_triangle_child(uint64_t node, uint slot, vk_aabb bounds, vec3 origin, uvec3 exponent)
 +{
-+   nvk_bvh_triangle_node tri = DEREF(REF(nvk_bvh_triangle_node)(leaf));
-+   if (tri.primitive_id != 0 || (tri.geometry_id_and_flags & 0xffffffu) != 0)
-+      return false;
-+   uvec3 v[3];
-+   for (int i = 0; i < 3; i++) {
-+      vec3 vertex = vec3(tri.coords[i][0], tri.coords[i][1], tri.coords[i][2]);
-+      if (any(isnan(vertex)) || any(isinf(vertex)))
++   vec3 unit = uintBitsToFloat(exponent << 23);
++   vec3 min_q = floor(((bounds.min - origin) / unit) * 256.0);
++   vec3 max_q = ceil(((bounds.max - origin) / unit) * 256.0) - 1.0;
++   uvec3 lo = uvec3(clamp(min_q, vec3(0), vec3(255)));
++   uvec3 hi = max(lo, uvec3(clamp(max_q, vec3(0), vec3(255))));
++   uint offset = 32u + 8u * slot;
++   put32(node, offset, lo.x | (hi.x << 8) | (lo.y << 16) | (hi.y << 24));
++   uint descriptor = slot == 0u ? 0x08ff0000u : 0x01ff0000u;
++   put32(node, offset + 4, lo.z | (hi.z << 8) | descriptor);
++}
++
++bool
++gb205_triangle_leaf(uint64_t hw, uint64_t leaf, uint64_t table, uint count, out vk_aabb bounds[2])
++{
++   uvec3 v[6];
++   uvec3 differences = uvec3(0);
++   uint geometry = 0;
++   for (uint i = 0; i < count; i++) {
++      nvk_bvh_triangle_node tri = DEREF(REF(nvk_bvh_triangle_node)(leaf + i * SIZEOF(nvk_bvh_triangle_node)));
++      if (i == 0u)
++         geometry = tri.geometry_id_and_flags;
++      if (tri.primitive_id != i || tri.geometry_id_and_flags != geometry || (geometry & 0xffffffu) != 0u)
 +         return false;
-+      v[i] = floatBitsToUint(vertex);
++      for (uint j = 0; j < 3; j++) {
++         vec3 vertex = vec3(tri.coords[j][0], tri.coords[j][1], tri.coords[j][2]);
++         if (any(isnan(vertex)) || any(isinf(vertex)))
++            return false;
++         bounds[i].min = j == 0u ? vertex : min(bounds[i].min, vertex);
++         bounds[i].max = j == 0u ? vertex : max(bounds[i].max, vertex);
++         uint k = 3u * i + j;
++         v[k] = floatBitsToUint(vertex);
++         differences |= v[k] ^ v[0];
++      }
 +   }
-+   uvec3 differences = (v[0] ^ v[1]) | (v[0] ^ v[2]);
 +   uint changed = differences.x | differences.y | differences.z;
 +   if (changed == 0u)
 +      return false;
 +   uint shift = uint(findLSB(changed));
 +   uvec3 width = uvec3(max(ivec3(1), findMSB(differences >> shift) + 1));
-+   uint payload[6] = uint[6](0, 0, 0, 0, 0, 0);
++   uint payload[15];
++   for (uint i = 0; i < 15u; i++)
++      payload[i] = 0;
 +   uint bit = 0;
-+   for (uint vertex = 1; vertex < 3; vertex++) {
++   for (uint vertex = 1; vertex < 3u * count; vertex++) {
 +      for (uint axis = 0; axis < 3; axis++) {
-+         uint count = width[axis];
-+         uint value = (v[vertex][axis] >> shift) & (0xffffffffu >> (32u - count));
++         uint bits = width[axis];
++         uint value = (v[vertex][axis] >> shift) & (0xffffffffu >> (32u - bits));
 +         uint word = bit / 32u, offset = bit % 32u;
 +         payload[word] |= value << offset;
-+         if (offset + count > 32u)
++         if (offset + bits > 32u)
 +            payload[word + 1u] |= value >> (32u - offset);
-+         bit += count;
++         bit += bits;
 +      }
 +   }
 +   uint64_t dst = hw + gb205_triangle;
 +   for (uint i = 0; i < 3; i++)
 +      put32(dst, i * 4u, v[0][i]);
-+   for (uint i = 0; i < 6; i++)
++   for (uint i = 0; i < 15; i++)
 +      put32(dst, 12u + i * 4u, payload[i]);
-+   for (uint off = 36u; off < 120u; off += 4u)
++   for (uint off = 72u; off < 116u; off += 4u)
 +      put32(dst, off, 0);
++   put32(dst, 116, count == 2u ? 0x150c8000u : 0u);
 +   put32(dst, 120, 0x80000000u);
 +   uvec3 w = width - 1u;
-+   put32(dst, 124, w.x | (w.y << 5) | (w.z << 10) | ((32u + shift) << 24));
-+   put32(table, 0, tri.geometry_id_and_flags);
++   put32(dst, 124, w.x | (w.y << 5) | (w.z << 10) | ((count - 1u) << 20) | ((32u + shift) << 24));
++   put32(table, 0, geometry);
 +   put32(table, 4, 0);
 +   return true;
 +}
@@ -132,9 +158,12 @@
 +   REF(nvk_bvh_header) header = REF(nvk_bvh_header)(args.output_bvh);
 +   DEREF(header).hw_offset = args.hw_offset;
 +   DEREF(app).magic = NVK_HWRT_APPENDIX_MAGIC;
-+   if (args.leaf_node_count != 1u || (hw & 127ul) != 0ul)
++   uint count = args.leaf_node_count;
++   if (count == 0u || count > 2u || (hw & 127ul) != 0ul)
 +      return;
 +   bool top = args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
++   if (top && count != 1u)
++      return;
 +   if (!top && (args.geometry_type != VK_GEOMETRY_TYPE_TRIANGLES_KHR || args.geometry_count != 1u))
 +      return;
 +   uint offset = DEREF(header).leaf_nodes_offset;
@@ -142,16 +171,28 @@
 +   uint expected = offset | (top ? nvk_bvh_node_instance : nvk_bvh_node_triangle);
 +   if (DEREF(box).children[0] != expected && DEREF(box).children[1] != expected)
 +      return;
++   if (count == 2u) {
++      uint second = expected + SIZEOF(nvk_bvh_triangle_node);
++      if (DEREF(box).children[0] != second && DEREF(box).children[1] != second)
++         return;
++   }
 +   uint64_t leaf = args.output_bvh + offset;
++   vk_aabb child_bounds[2];
 +   uint mask = 255u;
 +   if (top) {
 +      if (!gb205_instance_leaf(hw, leaf, mask))
 +         return;
-+   } else if (!gb205_triangle_leaf(hw, leaf, app_addr + args.geometry_table_offset)) {
++   } else if (!gb205_triangle_leaf(hw, leaf, app_addr + args.geometry_table_offset, count, child_bounds)) {
 +      return;
 +   }
-+   if (!gb205_node(hw, DEREF(header).bounds, top, mask))
++   vk_aabb bounds = DEREF(header).bounds;
++   uvec3 exponent;
++   if (!gb205_node(hw, bounds, top, mask, exponent))
 +      return;
++   if (count == 2u) {
++      for (uint i = 0; i < 2; i++)
++         gb205_triangle_child(hw + gb205_root, i, child_bounds[i], bounds.min, exponent);
++   }
 +   put64(hw, NVK_HWL_OFF_ROOT, uint64_t(gb205_root));
 +   put64(hw, NVK_HWL_OFF_SELF, hw);
 +   DEREF(app).structure_size = args.hw_size;
@@ -163,7 +204,7 @@
  void
  main()
  {
-@@ -86,6 +242,12 @@
+@@ -86,6 +283,12 @@
           DEREF(a).curve_table_offset = 0u;
           DEREF(a).curve_geometry_count = 0u;
        }
@@ -176,7 +217,7 @@
        return;
     }
  
-@@ -155,8 +317,8 @@
+@@ -155,8 +358,8 @@
           uint32_t missing = 0u;
           if (s.base_ptr != 0ul) {
              uint32_t blas_hw_off = DEREF(REF(nvk_bvh_header)(s.base_ptr)).hw_offset;

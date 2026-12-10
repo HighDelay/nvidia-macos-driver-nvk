@@ -1,9 +1,9 @@
 # Ray queries on the RT cores
 
 Hardware traversal is **off by default**. On the RTX 5070 (device `10de:2f04`), the opt-in generation-2
-encoder supports one active triangle and one active instance. Both structures are built by NVK. The P0 ray
-hit primitive 0, instance 0, front-facing at exactly `t = 1` on macOS 15.7.7. Unsupported builds on this
-path use the software BVH. Other devices and the explicit wide-node experiment retain the provisional encoder.
+encoder supports one or two active triangles in one geometry and one active instance. On macOS 15.7.7,
+NVK built both structures and hardware rays hit each triangle front-facing at exactly `t = 1`.
+Unsupported builds on this path use the software BVH. Other devices and the explicit wide-node experiment retain the provisional encoder.
 
 - `NVK_HWRT_QUERY=1` in the process environment (or in the user's block of `nvrm610.conf`) switches the hardware part on for
   that process: acceleration structures then carry a second part for the RT cores, and ray queries use it.
@@ -76,7 +76,7 @@ it, mode 1 rewrites the structure's own address after a copy or deserialize.
 
 Status is **MEASURED** (read from structures the vendor driver built on the card, recorded in our own dumps, and judged by
 `hwrt_layout_check.py` row by row) or **PROVISIONAL** (our own rule in layout generation 1: the encoder writes something
-self-consistent and the walk in `hwrt_ref.c` agrees with it, but P0 missed on the RTX 5070). The layout checker covers the original header rows. The P0 comparisons below cover the generation-2 single-child records. Its instance encoder requires a generation-2 BLAS.
+self-consistent and the walk in `hwrt_ref.c` agrees with it, but P0 missed on the RTX 5070). The layout checker covers the original header rows. The P0 and two-triangle comparisons below cover the generation-2 records. Its instance encoder requires a generation-2 BLAS.
 
 | id | field | status | evidence or procedure |
 |---|---|---|---|
@@ -93,8 +93,8 @@ self-consistent and the walk in `hwrt_ref.c` agrees with it, but P0 missed on th
 | R11 | u32 at 0x10: geometry section offset 0x400, then 0x800, 0x880, 0xa00 | MEASURED | 8 recorded builds |
 | R12 | vertex 0 verbatim at the section start | MEASURED | the three v0 pokes |
 | R13 | box maximum at section +0x90 | MEASURED | the v0x and v1x pokes |
-| R20 | leaf packing of vertices 1 and 2, shift and widths at leaf +0x7c | MEASURED for one triangle | The payload and descriptor match all 11 distinct one-triangle reference inputs. Multi-triangle packing is open. |
-| R21 | packed child records in a 128-byte root | MEASURED for one child | P0 and the vertex variations exercise a triangle child and an instance child. Multi-child encoding is open. |
+| R20 | packed vertex coordinates, shift and widths at leaf +0x7c | MEASURED for one and two triangles | All 11 distinct single-triangle leaf records and the two-triangle strip leaf match the Windows reference byte for byte. |
+| R21 | packed child records in a 128-byte root | MEASURED for one and two children | P0 exercises a triangle child and an instance child. The two-triangle strip reproduces both child descriptors and bounds in the Windows BLAS root. |
 | R22 | quantisation frame 0x180..0x37f | UNMEASURED | P2 |
 | R23 | top-level instance record | PARTIAL | One active instance uses a tagged BLAS root address and the world-to-object transform. P3 covers multiple instances and other flags. |
 | R24 | ray flags in the request other than the mask | UNMEASURED | P4 (not needed: the lowering classifies in the shader) |
@@ -147,7 +147,7 @@ fault, as for every other GPU run. Only the process that sets `NVK_HWRT_QUERY` i
 driver under test, queries 256 rays under four flag sets (opaque, cull back, cull front, non-opaque with every candidate
 confirmed) and compares each ray with a CPU reference; `--dump <dir>` writes `blas_<case>.bin` for `hwrt_layout_check.py`.
 Use case `p0` for the first check. It sends one opaque ray through the interior of one triangle.
-Case `p0-miss` moves the ray outside that same triangle. Both cases compare all four output words.
+Case `p0-miss` moves the ray outside that same triangle. Case `pair` requires generation-2 BLAS and TLAS records with zero fallback flags, then traces one ray through each triangle and one through the gap. All three cases check all four output words.
 Cases `A`, `nNN` (NN triangles in a strip) and `big` run the full grid. Compile against the Vulkan headers and build the shader with glslang.
 `glslangValidator -V --target-env vulkan1.2 hwrt_probe.comp -o hwrt_probe.spv`, then
 `NVK_HWRT_QUERY=1 ./hwrt_probe <loader dylib> hwrt_probe.spv p0`.
@@ -175,17 +175,36 @@ and the instance reference was relocated to the selected BLAS. The Windows BLAS 
 TLAS missed. The Windows TLAS with the generation-1 NVK BLAS also missed. Each level independently
 prevented the expected hit when paired with the known-good counterpart.
 
-Generation 2 writes a child descriptor and quantized bounds into a 128-byte root node. Its triangle leaf
-stores vertex 0 verbatim. For vertices 1 and 2 it packs the varying float bits by axis, recording three
-widths and a shared shift in the last word of the leaf. Its instance record stores a tagged address of
-the BLAS root and three world-to-object rows. These values come from the current build's geometry,
+Generation 2 writes a child descriptor and quantized bounds for each triangle into a 128-byte root node.
+The 128-byte triangle leaf stores the first vertex verbatim and packs the remaining vertices by axis,
+with three widths and a shared shift. For two triangles it also stores the vertex selection and triangle count.
+The instance record stores a tagged address of the BLAS root and three world-to-object rows. These values come from the current build's geometry,
 transform and device addresses.
 
-With both generation-2 structures built by NVK, P0 returned `3f800000 00000000 00000000 00000101`.
+At `a829592d`, with both generation-2 structures built by NVK, P0 returned `3f800000 00000000 00000000 00000101`.
 The off-triangle control returned `ffffffff 00000000 00000000 00000000`. Both probes exited 0.
 No GPU fault or WindowServer restart was observed. All 23 synthetic queries matched the Windows 621.47
 capture in all four words. Six multi-triangle cases and the masked-out instance used the software path.
 The other 16 used generation-2 hardware traversal.
+
+With the two-triangle encoder, the `pair` probe on the same RTX 5070 reported generation 2 and zero fallback
+flags for both NVK-built structures. Both the 128-byte BLAS root and the 128-byte triangle leaf matched
+the corresponding Windows 621.47 records byte for byte.
+
+| Ray at (x, 0.25, 5), direction (0, 0, −5) | macOS GPU result words | Comparison |
+| --- | --- | --- |
+| x = 0.25 | `3f800000 00000000 00000000 00000101` | Windows `n02` matched in all four words. Primitive 0, instance 0, front-facing at exactly `t = 1`. |
+| x = 2.25 | `3f800000 00000001 00000000 00000101` | CPU reference matched. Primitive 1, instance 0, front-facing at exactly `t = 1`. |
+| x = 1.50 | `ffffffff 00000000 00000000 00000000` | CPU reference matched. Gap between triangles. |
+
+The Windows capture contains the first ray for this geometry. Replaying all 23 captured queries matched
+all four result words in every case. Seventeen used the RT cores. The five larger strips and the zero-mask
+instance used software traversal.
+
+On macOS, the `n02` grid matched the CPU in all 1,024 comparisons across four ray-flag settings. Three more
+two-triangle grids with a shared edge, overlap at different depths, and oblique geometry also matched
+(3,072 comparisons). The monitors recorded no GPU fault, device loss or WindowServer restart. Running
+`pair` against the single-triangle encoder failed before dispatch on its generation-0 BLAS.
 
 **P1 fit the measured rows.** Capture bottom-level structures for the cases `A`, `B`, `n02` .. `n64` and the nine `poke_*`
 cases (definitions in the header of `hwrt_layout_check.py`) with the vendor driver on the Linux boot, copy the dumps into
