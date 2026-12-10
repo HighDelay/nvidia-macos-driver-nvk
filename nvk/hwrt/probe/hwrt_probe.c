@@ -7,8 +7,9 @@
  *   cc -O1 -o hwrt_probe hwrt_probe.c -lm            (x86_64 on the target)
  *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>]
  *
- * <case>: A (one triangle), nNN (NN triangles in a strip), big (one triangle 100 times the others plus seven small).
- * Exit 0 only when every ray matches. Written to compile against the Vulkan headers; it has not been run on a card. */
+ * <case>: p0 (one ray at one triangle), A (one triangle), nNN (NN triangles in a strip),
+ *         big (one triangle 100 times the others plus seven small).
+ * Exit 0 only when every ray matches the CPU reference. */
 #include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
@@ -97,7 +98,8 @@ int main(int argc, char **argv)
 {
    if (argc < 4) { fprintf(stderr, "usage: hwrt_probe <vulkan loader> <spv> <case> [--dump <dir>]\n"); return 2; }
    const char *dumpdir = argc >= 6 && !strcmp(argv[4], "--dump") ? argv[5] : NULL;
-   scene(argv[3]);
+   int p0 = !strcmp(argv[3], "p0");
+   scene(p0 ? "A" : argv[3]);
    void *h = dlopen(argv[1], RTLD_NOW); if (!h) { fprintf(stderr, "FAIL dlopen %s: %s\n", argv[1], dlerror()); return 2; }
    gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
    PFN_vkCreateInstance cre = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
@@ -185,13 +187,14 @@ int main(int argc, char **argv)
    SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &tbi, &tpr));
 
    /* rays: a grid straight down onto the strip, plus oblique rays; each ray set is run under four flag settings */
-   enum { NR = 256 };
-   struct buf rb = mkbuf(NR * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), ob = mkbuf(NR * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   const int ray_count = p0 ? 1 : 256;
+   struct buf rb = mkbuf(ray_count * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), ob = mkbuf(ray_count * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
    float (*rays)[8] = rb.map; uint32_t seed = 7;
-   for (int i = 0; i < NR; i++) {
+   for (int i = 0; i < ray_count; i++) {
       seed = seed * 1664525u + 1013904223u; float fx = (seed >> 8 & 0xffff) / 65535.f;
       seed = seed * 1664525u + 1013904223u; float fy = (seed >> 8 & 0xffff) / 65535.f;
-      float x = fx * (2.f * ntri + 1.f) - 0.5f, y = fy * 1.4f - 0.2f;
+      float x = p0 ? 0.25f : fx * (2.f * ntri + 1.f) - 0.5f;
+      float y = p0 ? 0.25f : fy * 1.4f - 0.2f;
       float side = (i & 1) ? -1.f : 1.f;                         /* from above and from below: both faces */
       float ox = x + (i % 4 == 3 ? 0.3f : 0.f);
       float org[3] = { ox, y, 5.f * side }, dir[3] = { x - ox, 0.f, -5.f * side };
@@ -229,13 +232,14 @@ int main(int argc, char **argv)
 
    const uint32_t flagsets[4] = { 0x01 /* opaque */, 0x01 | 0x10 /* cull back */, 0x01 | 0x20 /* cull front */, 0x02 /* no-opaque, every candidate confirmed */ };
    int bad = 0, hits = 0;
-   for (int fs = 0; fs < 4; fs++) {
-      uint32_t pc[3] = { flagsets[fs], 0xff, NR };
-      memset(ob.map, 0, NR * 16);
+   const int flag_count = p0 ? 1 : 4;
+   for (int fs = 0; fs < flag_count; fs++) {
+      uint32_t pc[3] = { flagsets[fs], 0xff, ray_count };
+      memset(ob.map, 0, ray_count * 16);
       SUBMIT(vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
-             vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc); vkCmdDispatch(cb, NR / 64, 1, 1));
+             vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc); vkCmdDispatch(cb, (ray_count + 63) / 64, 1, 1));
       uint32_t (*o)[4] = ob.map; int badf = 0;
-      for (int i = 0; i < NR; i++) {
+      for (int i = 0; i < ray_count; i++) {
          float t = 0; uint32_t prim = 0; int front = 0;
          int rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &front);
          int gh = o[i][0] != 0xffffffffu; float gt; memcpy(&gt, &o[i][0], 4);
@@ -243,10 +247,10 @@ int main(int argc, char **argv)
          hits += rh; badf += !ok;
          if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u front=%d, device %s t=%g prim=%u front=%u\n", i, rh ? "hit" : "miss", t, prim, front, gh ? "hit" : "miss", gt, o[i][1], (o[i][3] >> 8) & 1);
       }
-      printf("%s flags=0x%02x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, NR);
+      printf("%s flags=0x%02x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, ray_count);
       bad += badf;
    }
-   printf("%s case %s (%d triangles), NVK_HWRT_QUERY=%s, %d reference hits over 4 flag sets\n", bad ? "FAIL" : "PASS", argv[3], ntri,
-          getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits);
+   printf("%s case %s (%d triangles), NVK_HWRT_QUERY=%s, %d reference hits over %d flag set(s)\n", bad ? "FAIL" : "PASS", argv[3], ntri,
+          getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits, flag_count);
    return bad != 0;
 }
