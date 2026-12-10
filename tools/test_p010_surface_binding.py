@@ -49,7 +49,11 @@ stats_end = OBJECTS.index("static int nvmtl_p010_host_budget_reserve", stats_sta
 P010_MAPPING_STATS = OBJECTS[stats_start:stats_end]
 
 binding = extract_function(OBJECTS, "static void nvmtl_surface_in_for_cb(")
-batch_on = extract_function(OBJECTS, "static int nvmtl_surfin_batch_on(")
+# nvmtl_surfin_batch_on reads the once-guard and flag statics declared directly
+# above it, so the compiled fixture needs that prelude beside the function.
+_batch_fn = extract_function(OBJECTS, "static int nvmtl_surfin_batch_on(")
+_batch_start = OBJECTS.index("static pthread_once_t g_surfin_batch_once")
+batch_on = OBJECTS[_batch_start:OBJECTS.index(_batch_fn) + len(_batch_fn)]
 P010_HELPERS = [
     extract_function(OBJECTS, "BOOL nvmtl_p010_windowserver_texture("),
     extract_function(OBJECTS, "static NVMTLTexture *nvmtl_p010_binding_root("),
@@ -88,6 +92,7 @@ fixture = r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <sys/sysctl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -632,7 +637,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     Surface unknown_format_surface=make_surface(); unknown_format_surface.pixel_format=0x62616466u;
     NVMTLTexture *unknown_format=make_texture(&unknown_format_surface,0,MTLPixelFormatR16Unorm,MTLTextureUsageShaderRead);
     reset_counts(); nvmtl_surface_in_for_cb(cb,unknown_format);
-    assert(!nvmtl_p010_windowserver_texture(unknown_format) && direct_uploads==0 && async_uploads==0 && sync_uploads==1);
+    // WindowServer now defaults to surface-in batching: a non-P010 shader-read
+    // surface is queued with its post-upload layout, not synchronously uploaded.
+    assert(!nvmtl_p010_windowserver_texture(unknown_format) && direct_uploads==0 && async_uploads==0 && sync_uploads==0);
+    assert(cb->_surfInPending.count==1 && cb->_surfInPending.firstObject==unknown_format);
+    assert(unknown_format->_i.layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     reset_counts();
     nvmtl_surface_in_for_cb(cb,uv);  // exercise the pair when UV is bound first
@@ -736,7 +745,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     NVMTLTexture *writable=make_texture(&writable_surface,0,MTLPixelFormatR16Unorm,MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget);
     reset_counts();
     nvmtl_surface_in_for_cb(cb,writable);
-    assert(async_uploads==0 && sync_uploads==1);
+    assert(async_uploads==0 && sync_uploads==0 && [cb->_surfInPending containsObject:writable]);
+    assert(writable->_i.layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     puts("P010 surface binding gates: PASS");
 } }
 '''
