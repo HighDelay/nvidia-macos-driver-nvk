@@ -11,16 +11,18 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'build'))
 import stage_package
+sys.path.insert(0,str(ROOT/'tools'))
+from install_lang_harness import prelude
 
 s=(ROOT/'package/install.sh').read_text()
-choices=s[s.index('INTEL_PANEL_CHOICE=ask'):s.index('\nKEXTS=')]
+choices=s[s.index('INTEL_PANEL_CHOICE=ask'):s.index('\nvalid_lang() {')]
 function=re.search(r'^choose_native_dlss\(\) \{\n.*?^\}',s,re.M|re.S).group(0)
 
 class DlssChoiceTests(unittest.TestCase):
     def invoke(self,*args,answer=None,env_opt=None):
         with tempfile.TemporaryDirectory(prefix='dlss-choice-') as temp:
             script=Path(temp)/'choice.sh'
-            script.write_text('#!/bin/bash\nset -u\n'+choices+'\n'+function+'''\n
+            script.write_text('#!/bin/bash\nset -u\n'+prelude()+choices+'\n'+function+'''\n
 if choose_native_dlss; then echo SELECTED=yes; else echo SELECTED=no; fi
 printf 'INTEL=%s AUDIO=%s\\n' "$INTEL_PANEL_CHOICE" "$AUDIO_CHOICE"
 ''')
@@ -74,13 +76,14 @@ printf 'INTEL=%s AUDIO=%s\\n' "$INTEL_PANEL_CHOICE" "$AUDIO_CHOICE"
 
     def test_installer_runs_choice_only_in_covered_private_payload(self):
         step=s.index('if choose_native_dlss; then')
-        self.assertGreater(step,s.index('SHA256SUMS does not cover the DLSS step'))
+        self.assertGreater(step,s.index('msg NOTE_DLSS_NOT_COVERED'))
         self.assertIn('/bin/bash "$HERE/dlss_fetch.sh" "${dlss_args[@]}"',s[step:])
-        self.assertIn('existing DLSS files are kept',s[step:])
+        self.assertIn('msg DLSS_SKIPPED',s[step:])
+        self.assertIn('existing DLSS files are kept',(ROOT/'package/lang/en.sh').read_text())
 
 # Run the real guarded DLSS step with the packager's manifest, without the
 # unrelated driver installation. The helper records a call instead of fetching.
-dlss_step=s[s.index('# Native MetalFX DLSS is independent'):s.index('\necho; echo "Done. Reboot now:')]
+dlss_step=s[s.index('# Native MetalFX DLSS is independent'):s.index('\necho; say DONE_REBOOT')]
 
 class DlssPayloadTests(unittest.TestCase):
     required=('dlss_fetch.sh','dlss/dlss_cache','dlss/nm_unzstd','dlss/assertfail_trap.ptx')
@@ -110,7 +113,7 @@ class DlssPayloadTests(unittest.TestCase):
             else:self.assertEqual(manifest_format,'packager')
             manifest.write_text(text)
             script=folder/'runner.sh'
-            script.write_text('#!/bin/bash\nset -u\nHERE=\n'+choices+'''\n
+            script.write_text('#!/bin/bash\nset -u\nHERE=\n'+prelude()+choices+'''\n
 step() { printf 'STEP %s\\n' "$*"; }
 (cd "$HERE" && /usr/bin/shasum -a 256 --strict -c SHA256SUMS --quiet) || exit 9
 '''+dlss_step)

@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from install_lang_harness import prelude
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 src = (ROOT / "package/install.sh").read_text()
 start = src.index("kmutil_blocker() {")
@@ -28,7 +30,7 @@ def run(log_text):
         (k / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.realtek.driver.RtWlanU1827"}))
         log = pathlib.Path(d) / "kmutil.log"
         log.write_text(log_text)
-        p = subprocess.run(["/bin/bash", "-c", fn + 'kmutil_blocker "$1" "$2"', "x", str(log), str(ext)],
+        p = subprocess.run(["/bin/bash", "-c", prelude() + fn + 'kmutil_blocker "$1" "$2"', "x", str(log), str(ext)],
                            capture_output=True, text=True, timeout=30)
         return p.stdout + p.stderr, str(ext)
 

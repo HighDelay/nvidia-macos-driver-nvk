@@ -82,6 +82,14 @@ while IFS= read -r -d '' k; do
   head -c 4 "$k/Contents/MacOS/$n" 2>/dev/null | od -An -tx1 | tr -d ' \n' | grep -qE '^(cffaedfe|cafebabe)$' || continue   # a test tree's stand-in
   bash "$HERE/../build/check_kext_libraries.sh" "$k" >/dev/null || { bash "$HERE/../build/check_kext_libraries.sh" "$k" | grep STOP; fail=1; }
 done < <(find "$ROOT/Library" -type d -name '*.kext' -print0 2>/dev/null)
+for code in en zh vi; do
+  if [ -f "$ROOT/lang/$code.sh" ] && [ ! -L "$ROOT/lang/$code.sh" ]; then
+    lw=$(shasum -a 256 "$ROOT/lang/$code.sh" | cut -d' ' -f1)
+    grep -qE "^$lw  (\./)?lang/$code\.sh\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for lang/$code.sh"; fail=1; }
+  else
+    echo "STOP: the package lacks lang/$code.sh, which install.sh loads"; fail=1
+  fi
+done
 # Every regular file must be listed: install.sh refuses a package whose SHA256SUMS leaves a file out (sums_complete.sh).
 bash "$HERE/sums_complete.sh" "$ROOT" || fail=1
 [ -f "$ROOT/sums_complete.sh" ] || { echo "STOP: the package lacks sums_complete.sh, which install.sh runs"; fail=1; }

@@ -6,6 +6,8 @@ import pathlib
 import subprocess
 import sys
 
+from install_lang_harness import prelude
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 src = (ROOT / "package/install.sh").read_text()
 fails = 0
@@ -24,7 +26,7 @@ fn = src[start:src.index("\n}\n", start) + 3]
 
 
 def note(ba):
-    p = subprocess.run(["/bin/bash", "-c", fn + 'amfi_note "$1"', "x", ba], capture_output=True, text=True, timeout=30)
+    p = subprocess.run(["/bin/bash", "-c", prelude() + fn + 'amfi_note "$1"', "x", ba], capture_output=True, text=True, timeout=30)
     return p.stdout + p.stderr
 
 

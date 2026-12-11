@@ -16,6 +16,10 @@ Double-click `Install.command`, or run from this folder:
 sudo ./install.sh
 ```
 
+The installer asks for its language first (English, 中文, Tiếng Việt; Enter keeps
+English). Skip the question with `--lang=en|zh|vi` or `NULLMOTH_LANG`; runs without
+a terminal use English. Only `install.sh` is translated.
+
 Follow the approval and reboot instructions. Optional Intel laptop panel
 support defaults to **No**; an existing opt-in is retained. See
 [the Intel panel guide](https://github.com/HighDelay/nvidia-macos-driver-nvk/blob/main/docs/INTEL-PANEL.md).

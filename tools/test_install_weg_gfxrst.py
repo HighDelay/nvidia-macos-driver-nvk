@@ -7,6 +7,8 @@ gfxrst=4 turns the copy off. The installer used to print a note only. The rule i
 function; the uninstaller's removal is run on its own lines against a stand-in nvram."""
 import pathlib, subprocess, sys, tempfile, os
 
+from install_lang_harness import english_messages
+
 R = pathlib.Path(__file__).resolve().parents[1]
 ins = (R / "package/install.sh").read_text()
 unins = (R / "package/uninstall.sh").read_text()
@@ -42,7 +44,7 @@ apply_start = ins.index('weg_gfxrst_apply() {')
 apply_fn = ins[apply_start:ins.index('\n}\n', apply_start)+3]
 arm("the ownership record is published only after the NVRAM write worked",
     apply_fn.index('if ! nvram boot-args="$nb"') < apply_fn.index('mv -f "$temporary" "$record"'))
-arm("the config.plist note is still printed", "OpenCore config.plist" in blk)
+arm("the config.plist note is still printed", "msg NOTE_GFXRST_CONFIG" in blk and "OpenCore config.plist" in english_messages()["NOTE_GFXRST_CONFIG"])
 
 j = unins.index('if grep -qx "gfxrst=4" /Library/NullMoth/added-boot-args'); rm = unins[j:unins.index("\nfi\n", j) + 4]
 with tempfile.TemporaryDirectory() as d:

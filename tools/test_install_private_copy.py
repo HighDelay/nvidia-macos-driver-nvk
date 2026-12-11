@@ -11,9 +11,11 @@ import subprocess
 import sys
 import tempfile
 
+from install_lang_harness import prelude
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = (ROOT / "package/install.sh").read_text()
-start = SRC.index('step "2. package integrity"')
+start = SRC.index('step "$(msg STEP_INTEGRITY)"')
 end = SRC.index("for target in 15 26; do", start)
 BLOCK = SRC[start:end]
 assert "STAGE=$(mktemp -d /var/tmp/" in BLOCK, "the private copy moved: update this test's anchor"
@@ -33,6 +35,9 @@ def package(t, links=()):
     lib = here / "Library/GPUBundles/nvmtl/libvulkan.1.dylib"
     lib.parent.mkdir(parents=True); lib.write_bytes(b"vulkan")
     (here / "sums_complete.sh").write_bytes((ROOT / "package/sums_complete.sh").read_bytes())
+    for language in ("en", "zh", "vi"):
+        (here / "lang").mkdir(exist_ok=True)
+        (here / "lang" / (language + ".sh")).write_bytes((ROOT / "package/lang" / (language + ".sh")).read_bytes())
     for name, target in links:
         (lib.parent / name).symlink_to(target)
     files = sorted(p for p in here.rglob("*") if p.is_file() and not p.is_symlink())
@@ -44,7 +49,7 @@ def run(t, here, after="", payload=False):
     """Run step 2 as install.sh would, then `after` (the attacker's move and the later copy) in the same shell."""
     (t / "tmp").mkdir(exist_ok=True)
     block = BLOCK.replace("/var/tmp/", f"{t}/tmp/")
-    script = ('step() { :; }; ok() { :; }; die() { echo "DIE $*"; exit 1; }; chown() { :; }\n'
+    script = (prelude() + 'step() { :; }; ok() { :; }; die() { echo "DIE $*"; exit 1; }; chown() { :; }\n'
               f'HERE="{here}"\n' + block + f"ORIG='{here}'\n" + after)
     where = t / "elsewhere" if payload else here
     where.mkdir(exist_ok=True)
@@ -64,6 +69,7 @@ with tempfile.TemporaryDirectory() as d:
 printf swapped > "$ORIG/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM"
 echo "COPIED=$(cat "$HERE/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM")"
 echo "HERE=$HERE"; echo "SELF=$SELF"
+for code in en zh vi; do cmp -s "$ORIG/lang/$code.sh" "$HERE/lang/$code.sh" && echo "LANG_IN_COPY=$code"; done
 find "$HERE" -perm -g+w -o -perm -o+w | sed 's/^/WRITABLE=/'
 ''')
     arm("a clean package passes the check", rc == 0, out)
@@ -71,6 +77,7 @@ find "$HERE" -perm -g+w -o -perm -o+w | sed 's/^/WRITABLE=/'
     arm("the install reads from the private copy, not the extracted folder", f"HERE={t}/tmp/nullmoth-package." in out, out)
     arm("the runtime checker beside install.sh is taken from the private copy too", f"SELF={t}/tmp/nullmoth-package." in out, out)
     arm("nothing in the private copy is writable by group or others", "WRITABLE=" not in out, out)
+    arm("the language files are in the private copy, unchanged", all(f"LANG_IN_COPY={c}" in out for c in ("en", "zh", "vi")), out)
     arm("a link that stays inside the package (libvulkan.dylib) is accepted", "DIE" not in out, out)
 
 with tempfile.TemporaryDirectory() as d:

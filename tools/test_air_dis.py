@@ -111,6 +111,7 @@ class Gate(unittest.TestCase):
         (t / "ryzenadj").write_bytes(b"r")
         (self.root / "SHA256SUMS").write_text("")
         shutil.copy(PKG / "sums_complete.sh", self.root / "sums_complete.sh")
+        shutil.copytree(PKG / "lang", self.root / "lang")
         sh("bash", PKG / "stage_nmsmn.sh", t / "NMSMN.kext", t / "ryzenadj", hashlib.sha256(b"r").hexdigest(), self.root)
         self.relist()
 

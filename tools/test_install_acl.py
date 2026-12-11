@@ -5,6 +5,8 @@ import pathlib
 import subprocess
 import sys
 
+from install_lang_harness import prelude
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 src = (ROOT / "package/install.sh").read_text()
 start = src.index("require_install_directory() {")
@@ -15,7 +17,7 @@ fails = 0
 def run(listing):
     # stat and ls are replaced by shell functions; the directory checked is this tools folder, which exists
     script = f"""set -euo pipefail
-die() {{ echo "DIE $*"; exit 3; }}
+{prelude()}die() {{ echo "DIE $*"; exit 3; }}
 stat() {{ echo "0 755"; }}
 ls() {{ printf '%s\\n' {" ".join("'" + l + "'" for l in listing)}; }}
 {fn}

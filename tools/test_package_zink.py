@@ -266,6 +266,9 @@ class PackageZinkTests(unittest.TestCase):
         self.assertFalse((self.out/'Library/Extensions/NMGopFB.kext').exists())
         self.assertIn('--amd-panel=yes', (self.out/'install.sh').read_text())
         self.assertTrue((self.out/'licenses/PrimeBridge-LICENSE.txt').is_file())
+        for language in ('en.sh', 'zh.sh', 'vi.sh'):
+            self.assertEqual((self.out/'lang'/language).read_bytes(), (pkg.ROOT/'package/lang'/language).read_bytes())
+            self.assertIn('./lang/'+language, (self.out/'SHA256SUMS').read_text())
         self.assertTrue(any(cmd[:3] == ('codesign', '--verify', '--strict')
                             and cmd[-1].endswith('/Optional/NMGopFB.kext') for cmd in self.commands))
         compact = json.loads((self.out/'PACKAGE-IDENTITY.json').read_text())

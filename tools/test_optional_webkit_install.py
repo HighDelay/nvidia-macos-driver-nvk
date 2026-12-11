@@ -11,10 +11,12 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'build'))
 import stage_package
+sys.path.insert(0,str(ROOT/'tools'))
+from install_lang_harness import prelude
 
 source=(ROOT/'package/install.sh').read_text()
-options=source[source.index('INTEL_PANEL_CHOICE=ask'):source.index('\nKEXTS=')]
-step=source[source.index('# Optional WebKit helper lives'):source.index('\necho; echo "Done. Reboot now:')]
+options=source[source.index('INTEL_PANEL_CHOICE=ask'):source.index('\nvalid_lang() {')]
+step=source[source.index('# Optional WebKit helper lives'):source.index('\necho; say DONE_REBOOT')]
 
 
 class WebkitInstallerTests(unittest.TestCase):
@@ -32,7 +34,7 @@ class WebkitInstallerTests(unittest.TestCase):
                 manifest.write_text(''.join(line+'\n' for line in manifest.read_text().splitlines()
                                            if not line.endswith('/'+missing)))
             script=root/'runner.sh'
-            script.write_text('#!/bin/bash\nset -u\nHERE=""\n'+options+'''
+            script.write_text('#!/bin/bash\nset -u\nHERE=""\n'+prelude()+options+'''
 SOURCE_PACKAGE="/original extracted package"
 (cd "$HERE" && shasum -a 256 --strict -c SHA256SUMS --quiet) || exit 8
 '''+step)
