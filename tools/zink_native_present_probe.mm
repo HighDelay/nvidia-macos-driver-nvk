@@ -43,6 +43,12 @@ static void check_swap_interval(NSOpenGLView *view, CGLContextObj context, GLint
           native.displaySyncEnabled ? "enabled" : "disabled");
 }
 static void check(VkResult status) { require(status == VK_SUCCESS, "Vulkan diagnostic operation failed"); }
+static NSSize drawable_size(NSOpenGLView *view)
+{
+   return (view.wantsBestResolutionOpenGLSurface ?
+           [view convertRectToBacking:view.bounds] : view.bounds).size;
+}
+
 static void draw_pattern(unsigned width, unsigned height)
 {
    drawn_width = width; drawn_height = height;
@@ -183,7 +189,8 @@ int main(int argc, char **argv)
       require(!CGLSetParameter(cgl,kCGLCPSurfaceOpacity,&opacity), "Opacity");
       GLint initial_interval = 1;
       if (swap_interval) require(!CGLSetParameter(cgl,kCGLCPSwapInterval,&initial_interval), "Initial swap interval");
-      if (!automatic) require(attach(cgl,128,128), error());
+      NSSize primary_size = drawable_size(view);
+      if (!automatic) require(attach(cgl,primary_size.width,primary_size.height), error());
       printf("Native test renderer: %s\n", glGetString(GL_RENDERER));
       auto present = (int(*)(CGLContextObj))dlsym(library,"nvk_cgl_present"); require(present,"Present API");
       std::vector<NSSize> sizes = {NSMakeSize(128,128),NSMakeSize(64,96),NSMakeSize(192,160),NSMakeSize(640,480)};
@@ -196,8 +203,8 @@ int main(int argc, char **argv)
          [window setContentSize:size]; [context update];
          for (unsigned i=0;i<3;++i) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-            NSRect backing = view.wantsBestResolutionOpenGLSurface ? [view convertRectToBacking:view.bounds] : view.bounds;
-            unsigned width=backing.size.width,height=backing.size.height;
+            primary_size = drawable_size(view);
+            unsigned width = primary_size.width, height = primary_size.height;
             /* Automatic mode must pick up AppKit's new size itself. Calling
              * the bridge resize API here would hide a broken update hook. */
             if (!((large_resize || odd_resize) && automatic)) require(resize(cgl,width,height),error());
@@ -213,7 +220,7 @@ int main(int argc, char **argv)
          for (GLint interval : {0,1,0}) {
             unsigned before = verified;
             require(!CGLSetParameter(cgl,kCGLCPSwapInterval,&interval),"Change swap interval");
-            draw_pattern(640,480); require(present(cgl),error());
+            draw_pattern(primary_size.width,primary_size.height); require(present(cgl),error());
             require(verified==before+1,"Swap-interval change must preserve the copied frame");
             check_swap_interval(view,cgl,interval);
          }
@@ -221,15 +228,17 @@ int main(int argc, char **argv)
       if (worker) {
          [NSOpenGLContext clearCurrentContext];
          [window setContentSize:NSMakeSize(80,112)]; [context update];
+         primary_size = drawable_size(view);
+         const unsigned worker_width = primary_size.width, worker_height = primary_size.height;
          dispatch_semaphore_t done = dispatch_semaphore_create(0);
          __block bool passed = false;
          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             @autoreleasepool { try {
                require(!CGLSetCurrentContext(cgl), "Worker current");
-               require(resize(cgl,80,112),error());
+               require(resize(cgl,worker_width,worker_height),error());
                unsigned expected = verified + 3;
                for (unsigned attempts=0; attempts<40 && verified<expected; ++attempts) {
-                  draw_pattern(80,112);
+                  draw_pattern(worker_width,worker_height);
                   require(present(cgl),error());
                   [NSThread sleepForTimeInterval:0.01];
                }
@@ -238,7 +247,7 @@ int main(int argc, char **argv)
                   unsigned before = verified;
                   require(!CGLSetParameter(cgl,kCGLCPSwapInterval,&interval),"Worker swap interval");
                   for (unsigned attempts=0; attempts<40 && verified==before; ++attempts) {
-                     draw_pattern(80,112); require(present(cgl),error());
+                     draw_pattern(worker_width,worker_height); require(present(cgl),error());
                      [NSThread sleepForTimeInterval:0.01];
                   }
                   require(verified==before+1,"Worker interval change must reach the native drawable");
@@ -271,12 +280,17 @@ int main(int argc, char **argv)
          require(!CGLSetParameter(other,kCGLCPSurfaceOpacity,&opacity),"Second window opacity");
          GLint second_interval = 1;
          if (swap_interval) require(!CGLSetParameter(other,kCGLCPSwapInterval,&second_interval),"Second window swap interval");
-         if (!automatic) require(attach(other,48,64),error());
+         const NSSize second_size = drawable_size(second_view);
+         if (!automatic) require(attach(other,second_size.width,second_size.height),error());
          require(glIsTexture(shared_texture),"CGL sharing must preserve the actual GL object");
-         for (unsigned i=0;i<3;++i) { require(resize(other,48,64),error());draw_pattern(48,64);require(present(other),error()); }
+         for (unsigned i = 0; i < 3; ++i) {
+            require(resize(other,second_size.width,second_size.height),error());
+            draw_pattern(second_size.width,second_size.height);
+            require(present(other),error());
+         }
          if (swap_interval) { check_swap_interval(second_view,other,1); check_swap_interval(view,cgl,0); }
          require(detach(other),error()); [second_window orderOut:nil];
-         [context makeCurrentContext]; draw_pattern(worker ? 80 : 640,worker ? 112 : 480);
+         [context makeCurrentContext]; draw_pattern(primary_size.width,primary_size.height);
          require(present(cgl),error()); glDeleteTextures(1,&shared_texture);
          puts("PASS: two native windows retain independent targets and shared GL objects");
       }
@@ -285,7 +299,7 @@ int main(int argc, char **argv)
           * is a report, not a speed assertion: other GPU clients may run. */
          observer(nullptr);
          setenv("NULLMOTH_PRESENT_MAILBOX", mailbox.c_str(), 1);
-         unsigned width = worker ? 80 : 640, height = worker ? 112 : 480;
+         const unsigned width = primary_size.width, height = primary_size.height;
          for (GLint interval : {0,1,0}) {
             require(!CGLSetParameter(cgl,kCGLCPSwapInterval,&interval),"Pacing swap interval");
             draw_pattern(width,height); require(present(cgl),error()); check_swap_interval(view,cgl,interval);
@@ -303,7 +317,7 @@ int main(int argc, char **argv)
          observer(observe);
       }
       if (failure) {
-         draw_pattern(worker ? 80 : 640,worker ? 112 : 480);
+         draw_pattern(primary_size.width,primary_size.height);
          observer(failure<0 ? uncertain : reject);
          require(!present(cgl),"Rejected or uncertain work must never report presentation success");
          require(strcmp(error(),"none"),"Copy failure must be reported");

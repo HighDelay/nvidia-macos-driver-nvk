@@ -148,6 +148,7 @@ int main(int argc, char **argv)
       NSOpenGLView *view = [[NSOpenGLView alloc] initWithFrame:NSMakeRect(0, 0, 128, 128) pixelFormat:format];
       NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 128, 128)
          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+      view.wantsBestResolutionOpenGLSurface = YES;
       [window setTitle:@"Zink native CGL validation"];
       [window setContentView:view]; [window orderFront:nil];
       [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
@@ -159,13 +160,14 @@ int main(int argc, char **argv)
       GLint native_alpha_bits = 0;
       CGLDescribePixelFormat(CGLGetPixelFormat(ctx), 0, kCGLPFAAlphaSize, &native_alpha_bits);
       printf("native_profile=%s alpha_bits=%d surface_opacity=%d\n", legacy ? "legacy" : "core", native_alpha_bits, opacity);
-      if (!system && !attach(ctx, 128, 128)) { fprintf(stderr, "%s\n", error()); return 1; }
+      NSRect backing = [view convertRectToBacking:view.bounds];
+      GLint width = backing.size.width, height = backing.size.height;
+      if (!system && !attach(ctx, width, height)) { fprintf(stderr, "%s\n", error()); return 1; }
       const char *renderer = (const char *)glGetString(GL_RENDERER);
       printf("native_window_renderer=%s\n", renderer ? renderer : "(null)");
       if (!renderer || !strstr(renderer, "zink") || !strstr(renderer, "NVK")) return 1;
       GLint double_buffer = 0; glGetIntegerv(GL_DOUBLEBUFFER, &double_buffer);
       if (!double_buffer) { fprintf(stderr, "Mesa drawable is not double buffered\n"); return 1; }
-      GLint width = 128, height = 128;
       if (render_thread) {
          /* Mirror LWJGL: AppKit resizes on main while this context remains
           * current on the render thread. Check actual backing pixels because
@@ -173,7 +175,7 @@ int main(int argc, char **argv)
          [NSOpenGLContext clearCurrentContext];
          dispatch_semaphore_t ready = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
          __block int good = 1;
-         __block GLint actual_width = 128, actual_height = 128;
+         __block GLint actual_width = width, actual_height = height;
          static const GLint sizes[][2] = {{128,128}, {854,480}, {1920,960}, {854,480}};
          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
@@ -200,20 +202,23 @@ int main(int argc, char **argv)
          width = actual_width; height = actual_height;
          [nsctx makeCurrentContext];
       } else {
-         if (!draw_frame(ctx, 128, 128, error)) return 1;
-         if (!draw_frame(ctx, 128, 128, error) || !draw_frame(ctx, 128, 128, error)) return 1;
+         if (!draw_frame(ctx, width, height, error)) return 1;
+         if (!draw_frame(ctx, width, height, error) || !draw_frame(ctx, width, height, error)) return 1;
       }
       if (system && !render_thread) {
          [window setContentSize:NSMakeSize(64, 96)];
          [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
          [nsctx makeCurrentContext]; [nsctx update];
-         if (!draw_frame(ctx, 64, 96, error)) return 1;
+         backing = [view convertRectToBacking:view.bounds];
+         width = backing.size.width; height = backing.size.height;
+         if (!draw_frame(ctx, width, height, error)) return 1;
          [NSOpenGLContext clearCurrentContext];
          [window setContentSize:NSMakeSize(192, 160)];
          [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
          /* Surface update precedes makeCurrent: no application resize API. */
          [nsctx update]; [nsctx makeCurrentContext];
-         width = 192; height = 160;
+         backing = [view convertRectToBacking:view.bounds];
+         width = backing.size.width; height = backing.size.height;
          if (!draw_frame(ctx, width, height, error)) return 1;
       }
       unsigned expected_alpha = opacity || !native_alpha_bits ? 255 : 0;
