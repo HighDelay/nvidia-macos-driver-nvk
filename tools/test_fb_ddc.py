@@ -84,7 +84,7 @@ struct FB {
     IOReturn ddcPowerGated(void *, void *, void *, void *);
     IOReturn ddcRequest(UInt32 bus, IOI2CRequest &rq);
     uint64_t fDdcWriteAfter = 0;
-    UInt32 fDdcSinkGeneration = 1, fDdcFastReadGeneration = 0;
+    UInt32 fDdcSinkGeneration = 1;
     IOReturn ddcTransfer(unsigned op, unsigned addr, unsigned char *d, unsigned len) {
         assert(gDisplayDepth == 1);
         Call c{op, addr, len, {}};
@@ -155,9 +155,9 @@ static void checkDisplayName()
     char name[14];
     assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 12);
     assert(strcmp(name, "Redmi 215 NF") == 0);
-    memcpy(descriptor + 5, "T2751U\n      ", 13);
-    assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 6);
-    assert(strcmp(name, "T2751U") == 0);
+    memcpy(descriptor + 5, "Example 27\n  ", 13);
+    assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 10);
+    assert(strcmp(name, "Example 27") == 0);
     descriptor[5] = 0x80;
     assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 0 && name[0] == 0);
     assert(nvrm_edid_product_name(edid, sizeof edid - 1, &name) == 0 && name[0] == 0);
@@ -190,25 +190,17 @@ int main() {
     assert(gSlept >= 40);                              // the monitor gets its 40 ms before the reply is read
     assert(q.replyBytes == 11);                        // 0x88 & 0x7f = 8 payload + 3 framing bytes
     assert(fb.fDdcWriteAfter == 140);
-    unsigned char edid[128] = {};
-    edid[8] = 0x21; edid[9] = 0x63; edid[10] = 0x51; edid[11] = 0x27;
-    assert(nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
-    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x800));
-    assert(!nvrmDdcFastBrightnessRead(edid, 12, 0x400));
-    edid[10] = 0x52;
-    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
     unsigned char brightness[] = {0x51, 0x82, 0x01, 0x10, 0xac};
     auto readBrightness = [&] {
         IOI2CRequest get = req(brightness, sizeof brightness, r, sizeof r);
         assert(fb.doI2CRequest(0, nullptr, &get) == kIOReturnSuccess);
         return fb.fDdcWriteAfter;
     };
-    fb.fDdcFastReadGeneration = fb.fDdcSinkGeneration;
-    assert(readBrightness() == 140);                   // a short read cannot cut an outstanding deadline
     fb.fDdcWriteAfter = 0;
-    assert(readBrightness() == 40);
+    assert(readBrightness() == 140);                   // every monitor gets the same settle time after a read
     ++fb.fDdcSinkGeneration;
-    assert(readBrightness() == 140);                   // an unplug invalidates the old display's timing
+    fb.fDdcWriteAfter = 0;
+    assert(readBrightness() == 140);
     // set VCP: write only, no reply, no wait
     gCalls.clear(); gSlept = 0; IOI2CRequest s = req(w, 6, nullptr, 0);
     assert(requestResult(fb, 0, s) == kIOReturnSuccess && gCalls.size() == 1 && gSlept == 0);

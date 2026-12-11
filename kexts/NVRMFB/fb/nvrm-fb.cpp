@@ -100,7 +100,7 @@ extern "C" {
 #define NVRM_SS_KERNEL_ABI 1
 #include "../../NVRM/nvrm_surfshare_abi.h"
 #ifndef NVRM_COPY_GPU_DEFAULT
-#define NVRM_COPY_GPU_DEFAULT 2 // 0 off, 1 forced, 2 validated PCI IDs only
+#define NVRM_COPY_GPU_DEFAULT 0
 #endif
 #include "nvrm-dvi-modes.h"
 #include "nvrm-sdr-depth.h"
@@ -1122,7 +1122,6 @@ public:
     bool fDdcPowered = false;
     bool fDdcSinkHasAudio = false;
     UInt32 fDdcSinkGeneration = 1;
-    UInt32 fDdcFastReadGeneration = 0;
     UInt64 fDdcPending = 0; // generation in high word, requested VCP value + 1 in low word
     UInt64 fDdcPendingAt = 0; // paired with fDdcPending under fFlipCacheLock
     UInt64 fDdcVolumePending = 0;
@@ -2258,10 +2257,6 @@ void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
     nvrm_cea_scan audio;
     nvrm_scan_cea(fEdid, fEdidSize, &audio);
     __atomic_store_n(&fDdcSinkHasAudio, audio.has_audio != 0, __ATOMIC_RELEASE);
-    const bool fastBrightness = fIndex < (unsigned)gNDpy &&
-        nvrmDdcFastBrightnessRead(fEdid, fEdidSize, gDpy[fIndex].hdaConnectorType);
-    const UInt32 generation = fastBrightness ? __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED) : 0;
-    __atomic_store_n(&fDdcFastReadGeneration, generation, __ATOMIC_RELEASE);
     // Re-evaluate on sink replacement. Do not override explicit link policy or HDR.
     fSdrRgbLimited = fTenBitEnabled && size == fEdidSize && !fHdrEnabled && !fOutputBpc && fOutputFormat == kNvrmColorFormatAuto &&
                      nvrmSdrRgbLimited(fEdid, fEdidSize);
@@ -3748,22 +3743,10 @@ static IOPMPowerState kFBPowerStates[2] = {
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 };
-// Only publish the provider for opted-in buffered flips. Preserve explicit
-// build overrides and require a positive PCI match for the generic build.
-static bool nvrmCopyGpuProvider(IOService *provider)
+// Only publish the provider for opted-in buffered flips, and only when the build enables it.
+static bool nvrmCopyGpuProvider(IOService *)
 {
-    if (NVRM_COPY_GPU_DEFAULT != 2) return NVRM_COPY_GPU_DEFAULT == 1;
-    for (IOService *nub = provider; nub; nub = nub->getProvider()) {
-        if (!nub->metaCast("IOPCIDevice")) continue;
-        OSData *vendor = OSDynamicCast(OSData, nub->getProperty("vendor-id"));
-        OSData *device = OSDynamicCast(OSData, nub->getProperty("device-id"));
-        if (!vendor || !device || vendor->getLength() != 4 || device->getLength() != 4) return false;
-        NvU32 vid = 0, did = 0;
-        nvu_copy(&vid, vendor->getBytesNoCopy(), 4);
-        nvu_copy(&did, device->getBytesNoCopy(), 4);
-        return vid == 0x10de && did == 0x2206; // RTX 3080
-    }
-    return false;
+    return NVRM_COPY_GPU_DEFAULT != 0;
 }
 static void nvrmDiscoverBar1(IOService *provider, NvU64 *length, NvU64 *base)
 {
@@ -7830,7 +7813,6 @@ IOReturn NVRMNVDAFramebuffer::ddcRequest(UInt32 bus, struct IOI2CRequest &rq)
     if ((send && (!sendAddress || !nvrmDdcWriteLenAllowed(sendAddress, rq.sendBytes))) ||
         (reply && !replyAddress)) return kIOReturnBadArgument;
 
-    const UInt32 sinkGeneration = __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED);
     UInt64 generation = 0;
     auto transfer = [this, &generation](unsigned op, unsigned address, uintptr_t buffer, unsigned len) -> IOReturn {
         // Keep the sink stable only while accessing RM. The monitor's reply wait must leave the flip gate free.
@@ -7874,13 +7856,8 @@ IOReturn NVRMNVDAFramebuffer::ddcRequest(UInt32 bus, struct IOI2CRequest &rq)
         rq.replyBytes = rq.replyTransactionType == kIOI2CDDCciReplyTransactionType
             ? nvrmDdcReplyLength((const unsigned char *)(uintptr_t)rq.replyBuffer, want) : want;
         if (replyAddress == 0x37) {
-            static const unsigned char getBrightness[] = {0x51, 0x82, 0x01, 0x10, 0xac};
-            const bool fast = sinkGeneration == __atomic_load_n(&fDdcFastReadGeneration, __ATOMIC_ACQUIRE) &&
-                sinkGeneration == __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED) &&
-                send && rq.sendAddress == 0x6e && rq.sendBytes == sizeof getBrightness &&
-                memcmp((const void *)(uintptr_t)rq.sendBuffer, getBrightness, sizeof getBrightness) == 0;
             UInt64 deadline;
-            clock_interval_to_deadline(fast ? 40 : 140, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(140, kMillisecondScale, &deadline);
             if (deadline > fDdcWriteAfter) fDdcWriteAfter = deadline;
         }
     }

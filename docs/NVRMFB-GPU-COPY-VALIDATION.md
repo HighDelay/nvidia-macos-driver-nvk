@@ -1,11 +1,12 @@
 # NVRMFB GPU scanout-copy validation
 
-With `nvrmfbcopyflip=1`, the generic build advertises GPU copy on NVIDIA
-10de:2206 (RTX 3080). Other or unidentified devices retain CPU copy.
-`NVRM_COPY_GPU_DEFAULT=2` selects this policy. Value `0` disables the provider
-and `1` permits it regardless of PCI ID. The runtime switch can disable copy
+The GPU scanout copy is off on every device in the generic build, with or
+without `nvrmfbcopyflip=1`: that boot-arg selects the buffered CPU copy.
+`NVRM_COPY_GPU_DEFAULT=0` is the default and keeps the provider unadvertised.
+Building with `NVRM_COPY_GPU_DEFAULT=1` advertises it on any device, and then
+only a boot with `nvrmfbcopyflip=1` uses it. The runtime switch can disable copy
 only after the provider is advertised. Pitch, allocation and fault checks
-still apply. To force the provider in a test build, run
+still apply. To enable the provider in a test build, run
 
 ```sh
 OGKM=/path/to/open-gpu-kernel-modules-620.70.06 \
@@ -15,8 +16,8 @@ bash build/fb_build.sh kexts out/nvrmfb-gpu-copy
 ```
 
 The release-input builder forwards an optional `NM_FB_DEFS` value to that
-same build. Set `STEPS=fb` to rebuild only this component in an otherwise
-configured release environment:
+same build. Set `STEPS=fb` to rebuild
+only this component in an otherwise configured release environment:
 
 ```sh
 NM_FB_DEFS=-DNVRM_COPY_GPU_DEFAULT=1 \
@@ -24,7 +25,8 @@ STEPS=fb \
 bash build/build_release_inputs.sh /path/to/release-inputs
 ```
 
-With no `NM_FB_DEFS`, the release-input builder retains the generic default.
+With no `NM_FB_DEFS`, the release-input builder builds the generic default,
+which has no GPU copy.
 Keep the package's existing NVRMFB `Info.plist` and signing policy when
 replacing only its executable.
 
