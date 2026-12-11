@@ -2162,7 +2162,7 @@ static void nvmtl_surface_in_for_cb(__unsafe_unretained NVMTLCommandBuffer *cb, 
     if (cb && t->_usage == MTLTextureUsageShaderRead) {
         nvmtl_p010_upload_result upload = nvmtl_upload_p010_binding(cb, t);
         if (upload != NVMTL_P010_UPLOAD_FALLBACK) return;
-        // Keep GeekAudio's traced paired uploader as the safe legacy fallback.
+        // Keep the traced paired uploader as the safe legacy fallback.
         if (r->_biplanarCompanion && nvmtl_upload_biplanar_pair(cb, r)) return;
     }
     if (cb && nvmtl_surfin_batch_on() && nvmtl_surfin_import() && !r->_surfaceLinear.img

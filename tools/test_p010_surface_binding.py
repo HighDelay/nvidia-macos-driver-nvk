@@ -81,9 +81,9 @@ frame_lease_release = extract_function(OBJECTS, "static void nvmtl_p010_source_l
 direct_route_pos = binding.find("nvmtl_upload_p010_binding(cb, t)")
 legacy_route_pos = binding.find("nvmtl_upload_biplanar_pair(cb, r)")
 if direct_route_pos < 0 or legacy_route_pos <= direct_route_pos:
-    raise AssertionError("a safe direct-path refusal must reach the GeekAudio paired fallback")
+    raise AssertionError("a safe direct-path refusal must reach the paired fallback")
 if "nvmtl_vk_image_write_host_pair_traced" not in legacy_pair_upload:
-    raise AssertionError("GeekAudio's existing paired upload must retain its traced host-pair API")
+    raise AssertionError("the existing paired upload must retain its traced host-pair API")
 
 fixture = r'''
 #import <Foundation/Foundation.h>
