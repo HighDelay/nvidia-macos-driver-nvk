@@ -34,15 +34,24 @@ HARNESS = r'''
 #include <cstdio>
 typedef int IOReturn;
 static const IOReturn kIOReturnSuccess = 0, kIOReturnError = (IOReturn)0xe00002bc;
+static constexpr unsigned kNVRMDdcProbeFirstDelayMs = 350;
+#define OSSafeReleaseNULL(p) do { delete p; p = nullptr; } while (0)
+struct IOWorkLoop { int addEventSource(void *) { return 0; } };
+struct IOCommandGate { static IOCommandGate *commandGate(void *) { return new IOCommandGate; } };
 #define FBLOG(...) (printf(__VA_ARGS__), printf("\n"))
 #define FBLOGV(...) (printf(__VA_ARGS__), printf("\n"))
 static unsigned long long mach_absolute_time() { return 1; }
 struct NVRMNVDAFramebuffer {
+    void *fDdcBrightness = nullptr; IOCommandGate *fDdcBrightnessGate = nullptr;
+    IOWorkLoop *getWorkLoop() { return nullptr; }
+    void scheduleDdcProbe(unsigned) {}
     bool modeOk; unsigned long long fEnableAbs = 0; bool fHotplugBorn = true, fConnectFired = false; unsigned fIndex = 0;
     bool fProxy = false;   // an NVIDIA head, not the proxy for another GPU's panel (which returns before the mode set)
     int notified = 0, audio = 0;
     explicit NVRMNVDAFramebuffer(bool ok) : modeOk(ok) {}
-    bool applyMode() { return modeOk; }
+    bool fStandby = false;
+    int modesets = 0;
+    bool applyMode() { ++modesets; return modeOk; }
     void refreshDisplayAudioProperties() { audio++; }
     void notifyConnectionChanged(int) { notified++; }
     IOReturn enableController();
@@ -50,6 +59,11 @@ struct NVRMNVDAFramebuffer {
 IOReturn NVRMNVDAFramebuffer::enableController() BODY
 int main() {
     NVRMNVDAFramebuffer good(true), bad(false);
+    NVRMNVDAFramebuffer reserved(true);
+    reserved.fStandby = true;
+    IOReturn standby = reserved.enableController();
+    printf("offline=%d modesets=%d notify=%d audio=%d enable_abs=%llu\n", standby, reserved.modesets,
+           reserved.notified, reserved.audio, reserved.fEnableAbs);
     IOReturn g = good.enableController(), b = bad.enableController();
     printf("RESULT good=%#x bad=%#x good_notified=%d bad_notified=%d bad_audio=%d\n", (unsigned)g, (unsigned)b,
            good.notified, bad.notified, bad.audio);
@@ -68,7 +82,11 @@ def run(src):
     return subprocess.run([str(d / "t")], capture_output=True, text=True, timeout=30).stdout
 
 
-out = run((ROOT / SRC).read_text())
+source = (ROOT / SRC).read_text()
+out = run(source)
+arm("an offline reserved framebuffer opens without programming or announcing a head",
+    "offline=0 modesets=0 notify=0 audio=0" in out, out)
+arm("a standby framebuffer keeps its delayed-open timestamp clear", "enable_abs=0" in out, out)
 arm("a framebuffer whose boot mode set worked opens", "good=0 " in out, out)
 arm("a framebuffer whose boot mode set failed still opens (no dead framebuffer, no WindowServer abort)", "bad=0 " in out, out)
 arm("  and says so in the log", "the boot mode set failed -- opening anyway" in out, out)

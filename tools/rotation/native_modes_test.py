@@ -52,6 +52,7 @@ struct NVRMNVDAFramebuffer{
  bool fHdrActive=false,fVrrSupported=false,fHidden=false,fConsoleCopied=false;
  bool fTenBitEnabled=false,fDviModeValidation=false;
  IOIndex fModeDepth=0;
+ bool fStandby=false;
  IODetailedTimingInformationV2 fSurTiming{};
  bool surroundActive() const {return false;}
  bool inSurroundMode(IODisplayModeID) const {return false;}

@@ -18,6 +18,7 @@ Optional boot arguments, for troubleshooting:
 | `-nvrmnogo` | the driver idles until `nvrmctl go <pass>` instead of starting the GPU itself. |
 | `-nvrmnobootscreen` | do not snapshot the boot screen. |
 | `-nvrmnopm` | turns off system sleep support: NVRM stays out of the power tree, as before it had one. A Mac that sleeps then comes back without the GPU. See [docs/SLEEP-WAKE.md](SLEEP-WAKE.md). |
+| `nvfbstandby=1` | experimental, Tahoe only: reserves one offline framebuffer at boot so the first monitor connected after startup gets a display pipe without a reboot. Uses about 33 MB more BAR1. Off by default; see [issue #17](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/17). |
 | `nvrmtgp=1` | experimental laptop-only TGP budget on mains power, reset on battery; off by default. Requires battery detection and a mobile NVIDIA GPU. See [setup, telemetry and rollback](NOTEBOOK-TGP.md). |
 | `nvrms3fix=1` | experimental laptop S3 wake recovery for a discrete eDP panel, off by default; `nvrmloqs3=1` is an alias. Active only when Deep Idle is disabled: it retries the GPU's first wake check, restores the firmware's discrete display MUX route and briefly reuses the internal panel's EDID. |
 
