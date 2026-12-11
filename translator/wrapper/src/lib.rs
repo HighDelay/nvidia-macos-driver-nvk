@@ -1377,29 +1377,52 @@ define internal void @_GLOBAL__sub_I_fc.metal() #3 section "air.static_init" {
 }
 
 
-#[no_mangle]
-pub unsafe extern "C" fn nvmtl_rebase_storage16(
-    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
+unsafe fn rebase_storage_impl(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, masks: *mut u32,
+    include_image_formats: u32,
 ) -> i32 {
-    if data.is_null() || out.is_null() || out_len.is_null() || mask.is_null() {
+    if data.is_null() || out.is_null() || out_len.is_null() || masks.is_null() {
         return -1;
     }
     // No error buffer here: a panic in the rewrite returns -1 (the caller keeps the unrebased module) instead of
     // unwinding into the plugin.
-    let rebased = std::panic::catch_unwind(|| storage_offset::rebase(std::slice::from_raw_parts(data, len)));
+    let rebased = std::panic::catch_unwind(|| storage_offset::rebase(std::slice::from_raw_parts(data, len), include_image_formats != 0));
     let Ok(rebased) = rebased else { return -1 };
     match rebased {
         Ok(Some((res, bindings))) => {
             let mut bytes = res.into_boxed_slice();
             *out = bytes.as_mut_ptr();
             *out_len = bytes.len();
-            *mask = bindings;
+            std::ptr::copy_nonoverlapping(bindings.as_ptr(), masks, bindings.len());
             std::mem::forget(bytes);
             0
         }
         Ok(None) => 1,
         Err(_) => -1,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage16(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        if mask.is_null() { return -1; }
+        let mut masks = [0; 3];
+        let result = rebase_storage_impl(data, len, out, out_len, masks.as_mut_ptr(), 0);
+        if result == 0 { *mask = masks[1]; }
+        result
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, masks: *mut u32,
+    include_image_formats: u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        rebase_storage_impl(data, len, out, out_len, masks, include_image_formats)
+    })
 }
 // No Rust source under translator/ may hold a path that begins with the shell variable HOME followed by a slash: Rust does not
 // expand it, and a test reading such a path can only fail. The literal is assembled here so this file does not match itself.
