@@ -173,6 +173,10 @@ boot-args, có sao lưu và hoàn tác trước mỗi thay đổi. Tải về t�
 [trang phát hành](https://github.com/xnpty/NVControl/releases/latest). NVControl là
 một ứng dụng riêng và không thuộc gói driver.
 
+Phiên bản **tiếng Trung giản thể** của GeekAudio, có thêm bài benchmark RTX, có tại
+[GeekAudio/NVControl](https://github.com/GeekAudio/NVControl)
+([trang phát hành](https://github.com/GeekAudio/NVControl/releases/latest)).
+
 <a id="activity-monitor-gpu-usage"></a>
 ## Mức dùng GPU trong Activity Monitor
 

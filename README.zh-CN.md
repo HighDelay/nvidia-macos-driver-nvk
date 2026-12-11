@@ -173,6 +173,10 @@ OBS 兼容性**仅对 OBS 自动启用**：使用 Apple 的 OpenGL
 [发布页](https://github.com/xnpty/NVControl/releases/latest)下载。NVControl 是
 独立的应用，不属于驱动安装包。
 
+GeekAudio 提供了 **简体中文版** [GeekAudio/NVControl](https://github.com/GeekAudio/NVControl)，
+并额外加入了 RTX 基准测试。可从其
+[发布页](https://github.com/GeekAudio/NVControl/releases/latest)下载。
+
 <a id="activity-monitor-gpu-usage"></a>
 ## Activity Monitor 中的 GPU 占用
 

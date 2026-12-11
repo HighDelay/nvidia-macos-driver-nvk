@@ -162,6 +162,10 @@ boot-args, with a backup and rollback before every change. Download it from its
 [releases](https://github.com/xnpty/NVControl/releases/latest). NVControl is a
 separate app and is not part of the driver package.
 
+A **Simplified Chinese** edition by GeekAudio, which also adds an RTX benchmark, is
+available as [GeekAudio/NVControl](https://github.com/GeekAudio/NVControl)
+([releases](https://github.com/GeekAudio/NVControl/releases/latest)).
+
 ## Activity Monitor GPU usage
 
 Per-process **GPU %** and **GPU Time** for Metal applications are optional and
