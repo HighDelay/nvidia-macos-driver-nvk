@@ -14,9 +14,7 @@ R=$BASE/build/plugin-release
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 ARCHIVE=(plugin)
-ACCOUNTING_ABI=kexts/NVRM/nvrm_gpu_accounting_abi.h
-if git -C "$HERE" cat-file -e "$REV:$ACCOUNTING_ABI" 2>/dev/null; then ARCHIVE+=("$ACCOUNTING_ABI"); fi
-for header in tools/rotation/gpu_protocol.h tools/rotation/gpu_shader.h; do
+for header in kexts/NVRM/nvrm_gpu_accounting_abi.h kexts/NVRM/nvrm_surfshare_abi.h tools/rotation/gpu_protocol.h tools/rotation/gpu_shader.h; do
   if git -C "$HERE" cat-file -e "$REV:$header" 2>/dev/null; then ARCHIVE+=("$header"); fi
 done
 git -C "$HERE" archive "$REV" "${ARCHIVE[@]}" | tar x -C "$TMP"
