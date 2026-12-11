@@ -1948,7 +1948,7 @@ static volatile SInt32 gNmFrameTraceLines = 0;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopFlip, 0, "1 = scan the composited IOSurface out of its own VRAM (no copy)");
 static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_nmframe_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
-            &gNmFrameTrace, 0, nvAccelNmFrameTraceSysctl, "I", "1 = emit up to 4096 opt-in NMFRAME swaps; toggle only when GPU marks are quiescent (EBUSY otherwise); overflow/timeout holds block until READY or reboot; writer=0 means unknown/ambiguous/table pressure");
+            &gNmFrameTrace, 0, nvAccelNmFrameTraceSysctl, "I", "1 = emit up to 4096 opt-in NMFRAME swaps; toggle only when GPU marks are quiescent (EBUSY otherwise); overflow/timeout holds block until READY or two seconds; writer=0 means unknown/ambiguous/table pressure");
 NVACCEL_CNT(nvaccel_iop_flips,        gCntIopFlip,        "frames scanned out of the surface's own VRAM (zero copy)");
 NVACCEL_CNT(nvaccel_iop_flip_home,    gCntIopFlipHome,    "flips back to the boot scanout before a copied frame");
 NVACCEL_CNT(nvaccel_iop_flip_lock,    gCntIopFlipNo[3],   "copied because the accelerator lock was busy");
@@ -1989,15 +1989,25 @@ static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
-struct NVSurfPending { unsigned int id; unsigned int seq; };
+static const unsigned kSurfHoldStaleMs = 2000;
+static uint64_t nvSurfStaleDeadline()
+{
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kSurfHoldStaleMs, kMillisecondScale, &deadline);
+    return deadline;
+}
+struct NVSurfPending { unsigned int id; unsigned int seq; uint64_t stale; };
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static IOLock *gSurfPendLock;
-// IDs evicted from the wait table remain here until their READY mark arrives. This table is bounded; if it fills,
-// writer attribution is poisoned for the rest of the boot rather than treating an untracked hold as quiescent.
+// IDs evicted from the wait table remain here until their READY mark arrives or kSurfHoldStaleMs passes; a GPU that has
+// not completed a mark in twenty times the swap wait limit is hung and its READY is not coming. This table is bounded;
+// if it fills, every ID lost is treated as held until kSurfHoldStaleMs after the latest loss, rather than treating an
+// untracked hold as quiescent or poisoning the rest of the boot.
 static const unsigned kSurfPendOverflowSlots = 64;
 static unsigned int gSurfPendOverflow[kSurfPendOverflowSlots];
-static bool gSurfPendOverflowUnknown;
+static uint64_t gSurfPendOverflowStale[kSurfPendOverflowSlots];
+static uint64_t gSurfPendOverflowUnknownUntil;
 // Serializes the writer state transition with the matching real pending/ready mark. The waiter never holds this lock
 // while sleeping; READY and a new BEGIN therefore cannot reorder the two halves of the surface wait update.
 static IOLock *gSurfTransitionLock;
@@ -2016,16 +2026,27 @@ static IOLock *nvSurfLock()
     return gSurfPendLock;
 }
 // Caller holds gSurfPendLock.
+static void nvSurfPendOverflowReapLocked()
+{
+    const uint64_t now = mach_absolute_time();
+    for (unsigned i = 0; i < kSurfPendOverflowSlots; i++)
+        if (gSurfPendOverflow[i] && now >= gSurfPendOverflowStale[i]) gSurfPendOverflow[i] = 0;
+    if (gSurfPendOverflowUnknownUntil && now >= gSurfPendOverflowUnknownUntil) gSurfPendOverflowUnknownUntil = 0;
+}
+// Caller holds gSurfPendLock.
 static void nvSurfPendOverflowAddLocked(unsigned int id)
 {
-    if (!id || gSurfPendOverflowUnknown) return;
+    if (!id) return;
+    nvSurfPendOverflowReapLocked();
+    const uint64_t stale = nvSurfStaleDeadline();
+    if (gSurfPendOverflowUnknownUntil) { gSurfPendOverflowUnknownUntil = stale; return; }
     unsigned empty = kSurfPendOverflowSlots;
     for (unsigned i = 0; i < kSurfPendOverflowSlots; i++) {
-        if (gSurfPendOverflow[i] == id) return;
+        if (gSurfPendOverflow[i] == id) { gSurfPendOverflowStale[i] = stale; return; }
         if (!gSurfPendOverflow[i] && empty == kSurfPendOverflowSlots) empty = i;
     }
-    if (empty < kSurfPendOverflowSlots) gSurfPendOverflow[empty] = id;
-    else gSurfPendOverflowUnknown = true;
+    if (empty < kSurfPendOverflowSlots) { gSurfPendOverflow[empty] = id; gSurfPendOverflowStale[empty] = stale; }
+    else gSurfPendOverflowUnknownUntil = stale;
 }
 // Caller holds gSurfPendLock.
 static bool nvSurfPendOverflowRemoveLocked(unsigned int id)
@@ -2041,7 +2062,8 @@ static bool nvSurfTraceIdentitySafe(unsigned int id)
     IOLock *l = nvSurfLock();
     if (!l || !id) return false;
     IOLockLock(l);
-    bool safe = !gSurfPendOverflowUnknown;
+    nvSurfPendOverflowReapLocked();
+    bool safe = !gSurfPendOverflowUnknownUntil;
     for (unsigned i = 0; safe && i < kSurfPendOverflowSlots; i++)
         if (gSurfPendOverflow[i] == id) safe = false;
     IOLockUnlock(l);
@@ -2072,6 +2094,7 @@ struct NVSurfWriter {
     unsigned int groupState;
     unsigned int legacyPending;
     unsigned long long generation;
+    uint64_t holdStale;
 };
 static NVSurfWriter gSurfWriter[kNmFrameWriterSlots];
 static IOSimpleLock *gSurfWriterLock;
@@ -2087,12 +2110,20 @@ static IOSimpleLock *nvSurfWriterLock()
     }
     return gSurfWriterLock;
 }
+// A hold whose READY never arrives (the plugin died or never sent it) is dropped once kSurfHoldStaleMs passes without a
+// new BEGIN, JOIN or mark renewing it, so it cannot pin a slot or make an ID untraceable for the rest of the boot.
+static bool nvSurfWriterHoldStaleLocked(const NVSurfWriter &r, uint64_t now)
+{
+    return (r.pending || r.legacyPending || r.groupMembers) && r.holdStale && now >= r.holdStale;
+}
 static int nvSurfWriterSlotLocked(unsigned int id, bool create)
 {
     int empty = -1, oldest = -1;
     unsigned long long oldestAge = ~0ull;
+    const uint64_t now = mach_absolute_time();
     for (unsigned i = 0; i < kNmFrameWriterSlots; i++) {
         NVSurfWriter &r = gSurfWriter[i];
+        if (r.id && nvSurfWriterHoldStaleLocked(r, now)) r = {};
         if (r.id == id) return (int)i;
         if (!r.id && empty < 0) empty = (int)i;
         if (r.id && !r.pending && r.age < oldestAge) { oldest = (int)i; oldestAge = r.age; }
@@ -2135,6 +2166,7 @@ static unsigned int nvSurfWriterMark(unsigned int id, bool pending, bool traced,
         NVSurfWriter &r = gSurfWriter[slot];
         r.age = ++gSurfWriterAge;
         if (pending) {
+            r.holdStale = nvSurfStaleDeadline();
             if (r.groupMembers) {
                 // A legacy writer cannot join a qualified group. Keep a separate counted-set hold so neither
                 // protocol can release the shared surface wait before both drain.
@@ -2371,6 +2403,7 @@ static unsigned int nvSurfWriterGroupOp(unsigned int id, unsigned int op, unsign
                     r.groupMembers = 1;
                     r.groupState = kNmFrameGroupStarting;
                     r.generation = ++gSurfWriterGeneration;
+                    r.holdStale = nvSurfStaleDeadline();
                     if (markPending) *markPending = true;
                     result = next;
                 }
@@ -2381,6 +2414,7 @@ static unsigned int nvSurfWriterGroupOp(unsigned int id, unsigned int op, unsign
                     if ((r.groupState == kNmFrameGroupOpen || r.groupState == kNmFrameGroupAborted) &&
                         r.groupMembers && r.groupMembers < kNmFrameGroupMaxMembers) {
                         ++r.groupMembers;
+                        r.holdStale = nvSurfStaleDeadline();
                         result = cookie;
                     } else if (r.groupState == kNmFrameGroupOpen && r.groupMembers >= kNmFrameGroupMaxMembers) {
                         r.groupState = kNmFrameGroupAborted; r.token = 0; r.ambiguous = 1;
@@ -2463,12 +2497,15 @@ static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS
     IOLock *pendingLock = nvSurfLock();
     if (!pendingLock) { IOLockUnlock(transition); return EBUSY; }  // without the pending table we cannot prove capture-start quiescence
     IOLockLock(pendingLock);
+    nvSurfPendOverflowReapLocked();
+    const uint64_t now = mach_absolute_time();
+    for (unsigned i = 0; i < 32; i++) if (gSurfPend[i].id && now >= gSurfPend[i].stale) gSurfPend[i].id = 0;
     for (unsigned i = 0; i < 32; i++) if (gSurfPend[i].id) {
         IOLockUnlock(pendingLock);
         IOLockUnlock(transition);
         return EBUSY;
     }
-    if (gSurfPendOverflowUnknown) {
+    if (gSurfPendOverflowUnknownUntil) {
         IOLockUnlock(pendingLock);
         IOLockUnlock(transition);
         return EBUSY;
@@ -2541,13 +2578,17 @@ static void nvAccelFrameTraceCheckCopy(const NVRMCopyFrameTrace *trace)
         }
     }
 }
-static void nvSurfMark(unsigned int id, bool pending)
+static bool nvSurfMarkIf(unsigned int id, bool pending, bool untracedOnly)
 {
     IOLock *l = nvSurfLock();
-    if (!l || !id) return;
+    if (!l || !id) return !untracedOnly;
     unsigned int evicted = 0;
     bool overflowUnknown = false;
     IOLockLock(l);
+    if (untracedOnly && (!gSurfGpuOn || __atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE))) {
+        IOLockUnlock(l);
+        return false;
+    }
     unsigned slot = 32, oldest = 0;
     for (unsigned i = 0; i < 32; i++) {
         if (gSurfPend[i].id == id) { slot = i; break; }
@@ -2561,6 +2602,7 @@ static void nvSurfMark(unsigned int id, bool pending)
             nvSurfPendOverflowAddLocked(evicted);
         }
         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
+        gSurfPend[slot].stale = nvSurfStaleDeadline();
     } else if (slot < 32 && gSurfPend[slot].id == id) {
         gSurfPend[slot].id = 0;
         (void)nvSurfPendOverflowRemoveLocked(id);
@@ -2569,11 +2611,21 @@ static void nvSurfMark(unsigned int id, bool pending)
         // READY for an ID evicted from the 32-entry wait table still proves that its hold drained.
         if (nvSurfPendOverflowRemoveLocked(id)) IOLockWakeup(l, gSurfPend, false);
     }
-    overflowUnknown = gSurfPendOverflowUnknown;
+    if (gSurfPendOverflowUnknownUntil) nvSurfPendOverflowReapLocked();
+    overflowUnknown = gSurfPendOverflowUnknownUntil != 0;
     IOLockUnlock(l);
     if (evicted && evicted != id) nvSurfWriterInvalidate(evicted);
     if (overflowUnknown) nvSurfWriterReset();
     OSAddAtomic64(1, &gCntSurfMarks);
+    return true;
+}
+static void nvSurfMark(unsigned int id, bool pending)
+{
+    (void)nvSurfMarkIf(id, pending, false);
+}
+static bool nvSurfMarkUntraced(unsigned int id, bool pending)
+{
+    return nvSurfMarkIf(id, pending, true);
 }
 static bool nvSurfWaitReady(unsigned int id, bool keepPending)
 {
@@ -2589,9 +2641,13 @@ static bool nvSurfWaitReady(unsigned int id, bool keepPending)
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) {
-            bool pendingOverflow = keepPending && gSurfPendOverflowUnknown;
-            for (unsigned j = 0; keepPending && !pendingOverflow && j < kSurfPendOverflowSlots; ++j)
-                pendingOverflow = gSurfPendOverflow[j] == id;
+            bool pendingOverflow = false;
+            if (keepPending) {
+                nvSurfPendOverflowReapLocked();
+                pendingOverflow = gSurfPendOverflowUnknownUntil != 0;
+                for (unsigned j = 0; !pendingOverflow && j < kSurfPendOverflowSlots; ++j)
+                    pendingOverflow = gSurfPendOverflow[j] == id;
+            }
             if (!pendingOverflow) break;
         }
         if (mach_absolute_time() >= deadline) {
@@ -2949,27 +3005,31 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
         const unsigned cookie = (p->plane & NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK) >> NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT;
         if (op == NVRM_SS_PLANE_GPU_GROUP_PROBE)
             return nvSurfWriterGroupEscape(p->surfaceID, op, cookie, pending);
-        if (!__atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) &&
+        const bool tracingGroups = __atomic_load_n(&gNmFrameTrace, __ATOMIC_ACQUIRE) != 0;
+        if (!tracingGroups &&
             (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN || op == NVRM_SS_PLANE_GPU_GROUP_JOIN ||
              op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH)) return 0;
+        if (!tracingGroups && !__atomic_load_n(&gSurfWriterLock, __ATOMIC_ACQUIRE)) return 0;
+        const bool wellFormed =
+            (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN && pending && !cookie) ||
+            (op == NVRM_SS_PLANE_GPU_GROUP_JOIN && pending && cookie) ||
+            ((op == NVRM_SS_PLANE_GPU_GROUP_READY || op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH ||
+              op == NVRM_SS_PLANE_GPU_GROUP_ABORT) && !pending && cookie);
+        if (!wellFormed) return 0;
         IOLock *transition = nvSurfTransitionLock();
         if (!transition) return NVRM_SS_OFF;
         IOLockLock(transition);
         unsigned result = 0;
-        if ((op == NVRM_SS_PLANE_GPU_GROUP_BEGIN && pending && !cookie) ||
-            (op == NVRM_SS_PLANE_GPU_GROUP_JOIN && pending && cookie) ||
-            ((op == NVRM_SS_PLANE_GPU_GROUP_READY || op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH ||
-              op == NVRM_SS_PLANE_GPU_GROUP_ABORT) && !pending && cookie)) {
-            if ((op != NVRM_SS_PLANE_GPU_GROUP_BEGIN && op != NVRM_SS_PLANE_GPU_GROUP_JOIN) ||
-                nvSurfTraceIdentitySafe(p->surfaceID))
-                result = nvSurfWriterGroupEscape(p->surfaceID, op, cookie, pending);
-            if (op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH || op == NVRM_SS_PLANE_GPU_GROUP_ABORT)
-                IOLockWakeup(transition, &gSurfWriterPublicationEvent, false);
-        }
+        if ((op != NVRM_SS_PLANE_GPU_GROUP_BEGIN && op != NVRM_SS_PLANE_GPU_GROUP_JOIN) ||
+            nvSurfTraceIdentitySafe(p->surfaceID))
+            result = nvSurfWriterGroupEscape(p->surfaceID, op, cookie, pending);
+        if (op == NVRM_SS_PLANE_GPU_GROUP_PUBLISH || op == NVRM_SS_PLANE_GPU_GROUP_ABORT)
+            IOLockWakeup(transition, &gSurfWriterPublicationEvent, false);
         IOLockUnlock(transition);
         return result;
     }
     if (!p->surfaceID) return 0;
+    if (nvSurfMarkUntraced(p->surfaceID, pending)) return 0;
     IOLock *transition = nvSurfTransitionLock();
     if (!transition) return NVRM_SS_OFF;
     IOLockLock(transition);
