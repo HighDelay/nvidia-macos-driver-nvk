@@ -37,66 +37,11 @@ typedef struct nvmtl_swc {
 /* a byte range of the buffer */
 typedef struct nvmtl_swc_range { size_t lo, hi; } nvmtl_swc_range;
 
-#if defined(__x86_64__)
-static inline int nvmtl_swc_has_sse42(void)
-{
-    static int cached = -1;
-    if (cached < 0) {
-        unsigned eax = 1, ebx = 0, ecx = 0, edx = 0;
-        __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
-        cached = (int)((ecx >> 20) & 1u);
-    }
-    return cached;
-}
-
-__attribute__((target("sse4.2")))
-static inline uint64_t nvmtl_swc_hash_sse42(const void *p, size_t n)
-{
-    const uint8_t *b = (const uint8_t *)p;
-    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
-    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (uint64_t)n;
-    uint64_t h2 = 0x94D049BB133111EBull ^ (uint64_t)n;
-    uint64_t h3 = 0xD6E8FEB86659FD93ull ^ (uint64_t)n;
-    while (n >= 32) {
-        uint64_t v0, v1, v2, v3;
-        memcpy(&v0, b, 8);
-        memcpy(&v1, b + 8, 8);
-        memcpy(&v2, b + 16, 8);
-        memcpy(&v3, b + 24, 8);
-        h0 = __builtin_ia32_crc32di(h0, v0);
-        h1 = __builtin_ia32_crc32di(h1, v1);
-        h2 = __builtin_ia32_crc32di(h2, v2);
-        h3 = __builtin_ia32_crc32di(h3, v3);
-        b += 32;
-        n -= 32;
-    }
-    h0 = (h0 ^ (h2 << 32)) * 0xFF51AFD7ED558CCDull;
-    h1 = (h1 ^ (h3 << 32)) * 0xC4CEB9FE1A85EC53ull;
-    uint64_t h = h0 ^ ((h1 << 29) | (h1 >> 35)) ^ (h0 >> 32);
-    while (n >= 8) {
-        uint64_t v;
-        memcpy(&v, b, 8);
-        h = __builtin_ia32_crc32di(h, v);
-        b += 8;
-        n -= 8;
-    }
-    if (n) {
-        uint64_t v = 0;
-        memcpy(&v, b, n);
-        h = __builtin_ia32_crc32di(h, v);
-    }
-    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
-    h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
-    return h ^ (h >> 31);
-}
-#endif
-
 static inline uint64_t nvmtl_swc_hash(const void *p, size_t n)
 {
-#if defined(__x86_64__)
-    if (nvmtl_swc_has_sse42())
-        return nvmtl_swc_hash_sse42(p, n);
-#endif
+    /* 64-bit multiply-xorshift over four interleaved 8-byte lanes, folded, then the remaining 8-byte lanes and the
+       zero-padded tail: not cryptographic, but a changed page leaves the hash unchanged only with probability about
+       2^-64 for data that is not adversarial to this function */
     const uint8_t *b = (const uint8_t *)p;
     uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
     uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (uint64_t)n;
