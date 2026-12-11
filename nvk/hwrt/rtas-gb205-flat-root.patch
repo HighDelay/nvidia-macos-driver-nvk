@@ -1,0 +1,10 @@
+--- a/src/nouveau/vulkan/bvh/encode_ttu.comp
++++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
+@@ -201,7 +201,7 @@
+ }
+ 
+ const uint gb205_max_triangles = NVK_HWRT_GB205_MAX_TRIANGLES;
+-const uint gb205_child_slots = 12u;
++const uint gb205_child_slots = NVK_HWRT_GB205_ROOT_CHILD_SLOTS;
+ shared vk_aabb gb205_bounds[gb205_max_triangles];
+ shared uint gb205_valid[gb205_max_triangles / 2u];

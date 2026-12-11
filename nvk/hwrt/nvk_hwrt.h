@@ -31,6 +31,19 @@
  * measured yet is written by our own rule, and the lowering refuses to use a structure of a generation it does not know.
  * The measurement procedure in docs/HWRT.md replaces a generation only after every row of its table passes. */
 #define NVK_HWRT_LAYOUT_PROVISIONAL 1u
+#define NVK_HWRT_LAYOUT_GB205_SINGLE 2u
+#define NVK_HWRT_LAYOUT_GB205_TREE 3u
+#define NVK_HWRT_ENCODE_GB205_SINGLE 3u
+#define NVK_HWRT_COPY_BVH 4u
+#define NVK_HWRT_QUERY_COMPACTED_SIZE 5u
+#define NVK_HWRT_ENCODE_GB205_LEVEL 6u
+#define NVK_HWRT_GB205_INSTANCES_OFFSET 0x600u
+#define NVK_HWRT_GB205_TLAS_PADDING 128u
+#define NVK_HWRT_GB205_OFF_BOX_COUNT 0x58u
+#define NVK_HWRT_GB205_OFF_LEAF_COUNT 0x74u
+#define NVK_HWRT_GB205_ROOT_CHILD_SLOTS 12u
+#define NVK_HWRT_GB205_MAX_TRIANGLES_PER_CHILD 8u
+#define NVK_HWRT_GB205_MAX_TRIANGLES (NVK_HWRT_GB205_ROOT_CHILD_SLOTS * NVK_HWRT_GB205_MAX_TRIANGLES_PER_CHILD)
 
 struct nvk_hwrt_appendix {
    uint32_t magic;

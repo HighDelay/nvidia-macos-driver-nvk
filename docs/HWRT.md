@@ -1,13 +1,9 @@
 # Ray queries on the RT cores
 
-Status in 2.9: written, tested offline, **off by default**. Software traversal on the shader cores is what runs until the
-measurements at the end of this document pass on a card.
-
-What is proven and what is not: the lowering's algorithm (flags, candidates, boxes) is checked against a brute-force reference
-on the CPU; the machine code of the query and of the lowering is checked on the CPU; the encode pass compiles and its index
-mapping is checked by a C port. **The node and leaf contents the encoder writes (layout generation 1) have never been run on a
-card**: the header rows R01..R13 are measured, the rest are our own rule. A structure the card cannot read faults the GPU
-channel, so the first run follows the P0 ladder below and nothing else turns the switch on.
+Hardware traversal is **off by default**. On the RTX 5070 (device `10de:2f04`), the opt-in generation-2
+encoder supports up to 64 fully active triangles in one geometry and one active instance. On macOS 15.7.7,
+the reference ray hit primitive 0 front-facing at exactly `t = 1` in every captured strip from `n02` to `n64`.
+Unsupported builds on this path use the software BVH. Other devices and the explicit wide-node experiment retain the provisional encoder.
 
 - `NVK_HWRT_QUERY=1` in the process environment (or in the user's block of `nvrm610.conf`) switches the hardware part on for
   that process: acceleration structures then carry a second part for the RT cores, and ray queries use it.
@@ -80,28 +76,27 @@ it, mode 1 rewrites the structure's own address after a copy or deserialize.
 
 Status is **MEASURED** (read from structures the vendor driver built on the card, recorded in our own dumps, and judged by
 `hwrt_layout_check.py` row by row) or **PROVISIONAL** (our own rule in layout generation 1: the encoder writes something
-self-consistent, the walk in `hwrt_ref.c` agrees with it, and nobody has run it on the card). The lowering refuses any
-generation it does not know, so replacing a provisional row never leaves two layouts in the same build.
+self-consistent and the walk in `hwrt_ref.c` agrees with it, but P0 missed on the RTX 5070). The layout checker covers the original header rows. The P0 and strip comparisons below cover the generation-2 records. Its instance encoder requires a generation-2 BLAS.
 
 | id | field | status | evidence or procedure |
 |---|---|---|---|
 | R01 | word 0 of a bottom level is `0x00100003` | MEASURED | 8 recorded builds |
-| R02 | word 1 is 7 for prefer-fast-trace | MEASURED | 8 recorded builds |
+| R02 | word 1 is 7 in the original prefer-fast-trace captures | MEASURED | 8 recorded builds. The Windows 621.47 capture has 8. |
 | R03 | word 2 is the total size | MEASURED | 8 recorded builds |
 | R04 | u64 at 0x20 is the root offset, 0x380 in every build | MEASURED | 8 recorded builds |
 | R05 | u64 at 0x40 is all ones | MEASURED | 8 recorded builds |
 | R06 | u32 at 0x48 is 0x180 | MEASURED | 8 recorded builds |
-| R07 | u32 at 0x58 is the geometry count | MEASURED | 8 recorded builds (always 1: one geometry passed); needs a two-geometry capture to confirm positively (P3) |
+| R07 | u32 at 0x58 is the reachable box count | MEASURED | The original single-box captures have 1. The Windows RTX 5070 and RTX 4050 hierarchy captures match the count reached by the box walk. |
 | R08 | u32 at 0x60 is the primitive count | MEASURED | 8 recorded builds (1, 2, 4, 8, 16, 32, 64) |
 | R09 | u64 at 0xd0 is the structure's own address | MEASURED | 8 recorded builds |
 | R10 | size law: 1..8 prims 2560 B, 16 prims 3584, 32 prims 3712, 64 prims 5632 | MEASURED | 8 recorded builds |
 | R11 | u32 at 0x10: geometry section offset 0x400, then 0x800, 0x880, 0xa00 | MEASURED | 8 recorded builds |
 | R12 | vertex 0 verbatim at the section start | MEASURED | the three v0 pokes |
 | R13 | box maximum at section +0x90 | MEASURED | the v0x and v1x pokes |
-| R20 | leaf packing of vertices 1 and 2, exponent at 0x47c | UNMEASURED | P2 |
-| R21 | 8-byte child records at 0x380 | UNMEASURED | P2 |
+| R20 | packed vertex coordinates, shift and widths at leaf +0x7c | MEASURED for one and two triangles | All 11 distinct single-triangle leaf records and the two-triangle strip leaf match the Windows reference byte for byte. |
+| R21 | packed child records in a 128-byte root | MEASURED for the captured strips | The two-triangle BLAS root matches Windows byte for byte. Larger Windows roots group multiple triangles under one child. NVK’s child ranges are verified by hits on every primitive and misses in every gap. |
 | R22 | quantisation frame 0x180..0x37f | UNMEASURED | P2 |
-| R23 | top level: header, instance record, transform, mask, flags | UNMEASURED | P3 |
+| R23 | top-level instance record | PARTIAL | One active instance uses a tagged BLAS root address and the world-to-object transform. P3 covers multiple instances and other flags. |
 | R24 | ray flags in the request other than the mask | UNMEASURED | P4 (not needed: the lowering classifies in the shader) |
 | R25 | candidate reporting for non-opaque triangles and boxes | UNMEASURED | P4 (not needed: see above) |
 | R26 | a query that starts at a bottom-level root | UNMEASURED | P4 (not needed) |
@@ -151,14 +146,164 @@ fault, as for every other GPU run. Only the process that sets `NVK_HWRT_QUERY` i
 **The probe.** `nvk/hwrt/probe/hwrt_probe.c` with `hwrt_probe.comp` builds a bottom and top level structure through the
 driver under test, queries 256 rays under four flag sets (opaque, cull back, cull front, non-opaque with every candidate
 confirmed) and compares each ray with a CPU reference; `--dump <dir>` writes `blas_<case>.bin` for `hwrt_layout_check.py`.
-Cases `A`, `nNN` (NN triangles in a strip) and `big`. It compiles clean against the Vulkan headers and its shader compiles
-with glslang; it has not been run on a card.
+Use case `p0` for the first check. It sends one opaque ray through the interior of one triangle.
+Case `p0-miss` moves the ray outside that same triangle. Case `strip-nNN` (1–64 triangles) requires
+generation-2 BLAS and TLAS records with zero fallback flags. It traces an opaque ray through the
+interior of each triangle and through each intervening gap, checking all four output words. The first ray has
+origin (0.25, 0.25, 5) and direction (0, 0, −5). Case `pair` is equivalent to `strip-n02`.
+Cases `A`, `nNN` (NN triangles in a strip) and `big` run the full grid. Compile against the Vulkan headers and build the shader with glslang.
 `glslangValidator -V --target-env vulkan1.2 hwrt_probe.comp -o hwrt_probe.spv`, then
-`NVK_HWRT_QUERY=1 ./hwrt_probe <loader dylib> hwrt_probe.spv A`.
+`NVK_HWRT_QUERY=1 ./hwrt_probe <loader dylib> hwrt_probe.spv p0`.
 
-**P0 safety ladder.** One compute dispatch, one lane, `NVK_HWRT_QUERY=1`, a structure built by `encode_ttu.comp` for one
-triangle (`hwrt_probe ... A`). Pass: no fault, and a miss or a hit is returned. A fault stops the session: record the first faulting address
-against the structure (it names the field the hardware read) and fix the layout row, not the lowering.
+**P0 safety ladder.** Run one active lane and one opaque ray with `NVK_HWRT_QUERY=1` on a single triangle
+built by `encode_ttu.comp` (`hwrt_probe ... p0`). A completed dispatch checks channel liveness. The probe
+passes when the ray hits primitive 0 front-facing at `t = 1`. A miss fails the comparison. On a fault,
+stop the session and record the GPU fault address and device result before interpreting the geometry.
+
+A separate macOS replay using relocated Windows reference structures ended in `VK_ERROR_DEVICE_LOST`
+with `FAULT_PDE` before the ray result was available. The page matched the address the previous lowering
+would read for a zero hardware instance number. The raw instance number was unavailable after the fault.
+
+With the patched renderer at `4c1396bc`, two monitored P0 runs on the same RTX 5070 and macOS 15.7.7 boot
+used the same shader, opaque ray and GPU buffer addresses. The CPU expected a front-facing hit on primitive 0
+of instance 0 at `t = 1`.
+
+| Acceleration structures used for the query | GPU result words | Comparison |
+| --- | --- | --- |
+| Relocated Windows-built BLAS and TLAS | `3f800000 00000000 00000000 00000101` | Exact hit, exit 0 |
+| NVK generation-1 BLAS and TLAS | `ffffffff 00000000 00000000 00000000` | Miss, exit 1 |
+
+For the mixed controls, both hardware images were placed at the same aligned addresses as the passing replay,
+and the instance reference was relocated to the selected BLAS. The Windows BLAS with the generation-1 NVK
+TLAS missed. The Windows TLAS with the generation-1 NVK BLAS also missed. Each level independently
+prevented the expected hit when paired with the known-good counterpart.
+
+Generation 2 writes a child descriptor and quantized bounds for each triangle or range of triangles into a 128-byte root node.
+The 128-byte triangle leaf stores the first vertex verbatim and packs the remaining vertices by axis,
+with three widths and a shared shift. For two triangles it also stores the vertex selection and triangle count.
+The instance record stores a tagged address of the BLAS root and three world-to-object rows. These values come from the current build's geometry,
+transform and device addresses.
+
+At `a829592d`, with both generation-2 structures built by NVK, P0 returned `3f800000 00000000 00000000 00000101`.
+The off-triangle control returned `ffffffff 00000000 00000000 00000000`. Both probes exited 0.
+No GPU fault or WindowServer restart was observed. All 23 synthetic queries matched the Windows 621.47
+capture in all four words. Six multi-triangle cases and the masked-out instance used the software path.
+The other 16 used generation-2 hardware traversal.
+
+At `5679ef7e`, the `pair` probe on the same RTX 5070 reported generation 2 and zero fallback
+flags for both NVK-built structures. Both the 128-byte BLAS root and the 128-byte triangle leaf matched
+the corresponding Windows 621.47 records byte for byte.
+
+| Ray at (x, 0.25, 5), direction (0, 0, −5) | macOS GPU result words | Comparison |
+| --- | --- | --- |
+| x = 0.25 | `3f800000 00000000 00000000 00000101` | Windows `n02` matched in all four words. Primitive 0, instance 0, front-facing at exactly `t = 1`. |
+| x = 2.25 | `3f800000 00000001 00000000 00000101` | CPU reference matched. Primitive 1, instance 0, front-facing at exactly `t = 1`. |
+| x = 1.50 | `ffffffff 00000000 00000000 00000000` | CPU reference matched. Gap between triangles. |
+
+The Windows capture contains the first ray for this geometry. Replaying all 23 captured queries matched
+all four result words in every case. Seventeen used the RT cores. The five larger strips and the zero-mask
+instance used software traversal.
+
+On macOS, the `n02` grid matched the CPU in all 1,024 comparisons across four ray-flag settings. Three more
+two-triangle grids with a shared edge, overlap at different depths, and oblique geometry also matched
+(3,072 comparisons). The monitors recorded no GPU fault, device loss or WindowServer restart. Running
+`pair` against the single-triangle encoder failed before dispatch on its generation-0 BLAS.
+
+### RTX 5070 triangle strips through 64 primitives
+
+One workgroup builds a BLAS from the current geometry. Each participating lane packs one or two consecutive
+primitives into a 128-byte leaf with its first primitive ID. Up to 12 children in the root address consecutive
+ranges of these leaves. Each child stores the union of its triangles’ bounds, the number of leaf blocks to
+advance, and the starting triangle within the next block. A block that fails validation leaves the whole
+structure on the software path. The triangle and instance addresses come from the NVK build.
+
+| Windows case | Triangles | macOS result for the captured ray | Mac probes through triangles / gaps |
+| --- | ---: | --- | ---: |
+| `n04` | 4 | Primitive 0 at `t = 1` | 4 hits / 3 misses |
+| `n08` | 8 | Primitive 0 at `t = 1` | 8 hits / 7 misses |
+| `n16` | 16 | Primitive 0 at `t = 1` | 16 hits / 15 misses |
+| `n32` | 32 | Primitive 0 at `t = 1` | 32 hits / 31 misses |
+| `n64` | 64 | Primitive 0 at `t = 1` | 64 hits / 63 misses |
+
+In each case both NVK-built structures selected generation 2 with zero fallback flags. The captured ray
+returned `3f800000 00000000 00000000 00000101`, an exact four-word match to native Windows 621.47 on the
+same card. Windows recorded one ray per strip. The additional per-primitive and gap rays on macOS matched
+the CPU reference. The five grids also passed all 5,120 comparisons across four ray-flag settings. The
+monitors recorded no GPU fault, device loss or WindowServer restart. For `n64`, NVK used 32 two-triangle
+leaves grouped under eight children. Windows used 13 leaves.
+
+All 23 captured queries matched Windows in all four words. Twenty-two used hardware traversal. The
+zero-mask instance used software and missed as expected. A separate 65-triangle BLAS and an eight-triangle
+BLAS with one inactive primitive both selected software and preserved the expected hit on primitive 0.
+
+### RTX 5070 single-root layouts through 96 primitives
+
+The flat root uses up to 12 child slots and up to eight triangles per child. A build
+with one triangle geometry can now use this encoding through 96 primitives. The same
+eligibility checks apply to inactive primitives and unsupported instance layouts.
+
+On the RTX 5070 with macOS 15.7.7, all 23 cases from the Windows NVIDIA 621.47 capture
+through 64 triangles matched all four result words. With software triangle hits disabled
+in a test renderer, each size from 65 to 96 passed the strip probe under four ray flag
+sets, with 20,480 hit and miss checks. The standalone Vulkan and D3D12 inline-query
+benchmark also passed at 65, 72, 95 and 96 triangles. The 97- and 1,024-triangle
+controls retained software traversal. The monitors recorded no GPU fault or WindowServer
+restart during those runs.
+
+### Windows hierarchy references
+
+On the RTX 5070 with NVIDIA 621.47, the hierarchy capture passed 20,011 Vulkan ray
+queries and the smaller scene capture passed 2,082. The 19 overlapping layouts matched
+between captures. All hierarchy ray rows matched the RTX 4050 Laptop GPU on NVIDIA
+581.86 and the NVK software baseline. The original ray hit primitive 0 at exactly
+`t = 1`.
+
+Run `python3 nvk/hwrt/hwrt_hierarchy_check.py <capture.zip>` to walk the 128-byte
+boxes from the recorded root. An active child record with a zero descriptor links
+to another box. Add the node-relative offset at `0x1c` to the current box index to
+find the first box child, then advance one box for each successive box child. The
+check verifies the visited count against `0x58` and checks each child's origin
+against the parent slot's quantized bounds.
+
+| RTX 5070 Windows layout | Structure | Boxes | Levels |
+| --- | --- | ---: | ---: |
+| 96-triangle strip | BLAS | 3 | 2 |
+| 1,024-triangle strip | BLAS | 27 | 3 |
+| 4,096-triangle strip | BLAS | 125 | 3 |
+| 4,096 triangles in two clusters | BLAS | 157 | 3 |
+| 1,024 instances | TLAS | 205 | 4 |
+
+### RTX 5070 hierarchy encoder
+
+NVK builds larger triangle structures and multi-instance structures in 128-byte
+boxes with up to 12 children. A leaf box groups up to 96 triangles or 12 instances.
+Larger builds add as many box levels as the build requires within the device's
+advertised acceleration-structure limits. Each level uses the exact bounds saved
+by the previous level. Box links and parent links are relative to the current box.
+Builds with inactive entries or unsupported geometry fall back to software.
+Shaders that read uncommitted candidate geometry also use software traversal,
+which preserves candidate state when a shader rejects a hit.
+
+The hardware result for a hierarchical TLAS returns its one-based instance ID in
+word 4. Hierarchical BLAS leaves report a flat input index. NVK uses that index to
+recover the original primitive and geometry IDs and the per-geometry flags from
+the software BVH's triangle record. This also preserves separate geometry IDs
+when adjacent input triangles share a hardware leaf block.
+
+On the RTX 5070 with macOS 15.7.7, all 20,011 Windows ray rows matched the NVK
+replay. With software triangle hits disabled in a diagnostic renderer, 20,009 of
+those rows passed using the RT cores, including the 4,096-triangle clustered
+layouts and the 1,024-instance layout. The two masked-overlap rays passed with
+software traversal. The strict Vulkan benchmark passed through 16,384 triangles,
+and the standalone Proton D3D12 inline query passed at 1,024, 4,096 and 16,384
+triangles. The monitored dispatches completed without device loss, GPU recovery,
+or a WindowServer restart.
+
+The repository's Vulkan strip probe checks every triangle and the gap between
+each pair under four ray flag settings. Run `strip-n96` and `strip-n97` with
+`NVK_HWRT_QUERY=1` to check both sides of the flat-to-hierarchical transition,
+and `strip-n16384` to check a multi-level BLAS. The probe requires the
+expected hardware layouts and compares the hit and miss result words.
 
 **P1 fit the measured rows.** Capture bottom-level structures for the cases `A`, `B`, `n02` .. `n64` and the nine `poke_*`
 cases (definitions in the header of `hwrt_layout_check.py`) with the vendor driver on the Linux boot, copy the dumps into

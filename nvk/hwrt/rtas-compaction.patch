@@ -1,0 +1,270 @@
+diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
+--- a/src/nouveau/vulkan/nvk_acceleration_structure.c
++++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
+@@ -24,6 +24,7 @@
+ #include "nvk_device.h"
+ #include "nvk_entrypoints.h"
+ #include "nvk_physical_device.h"
++#include "nvk_query_pool.h"
+ #include "nvk_shader.h"
+ 
+ #include "vk_acceleration_structure.h"
+@@ -483,7 +484,7 @@
+          .header = state->build_info->scratchData.deviceAddress + state->scratch.header_offset,
+          .leaf_node_count = state->leaf_node_count,
+          .geometry_type = geometry_type,
+-         .bvh_size = (uint32_t)nvk_get_as_size_internal(geometry_type, state->leaf_node_count),
++         .bvh_size = (uint32_t)nvk_as_layout(state->build_info, geometry_type, state->leaf_node_count).total,
+       };
+       dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
+ 
+@@ -577,23 +578,13 @@
+    nvk_descriptor_state_set_root_array(cmd, &cmd->state.cs.descriptors, push, 0, NVK_MAX_PUSH_SIZE, save->push);
+ }
+ 
+-/* After a finished structure was copied or deserialized to a new address: rewrite the hardware structure's own address. */
+-static void
+-nvk_hwrt_relocate(struct nvk_cmd_buffer *cmd, uint64_t dst_va)
++static void
++nvk_accel_dispatch(struct nvk_cmd_buffer *cmd, const struct nvk_hwrt_encode_args *args,
++                   uint32_t groups)
+ {
+    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+    struct vk_device *vk_device = &dev->vk;
+    VkCommandBuffer commandBuffer = nvk_cmd_buffer_to_handle(cmd);
+-
+-   VkMemoryBarrier2 mb = {
+-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+-      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+-      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+-      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+-      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+-   };
+-   VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
+-   dev->vk.dispatch_table.CmdPipelineBarrier2(commandBuffer, &di);
+ 
+    struct nvk_accel_saved_state saved;
+    nvk_accel_save(cmd, &saved);
+@@ -612,10 +603,30 @@
+       return;
+    }
+    dev->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
++   dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*args), args);
++   dev->vk.dispatch_table.CmdDispatchBase(commandBuffer, 0, 0, 0, groups, 1, 1);
++   nvk_accel_restore(cmd, &saved);
++}
++
++/* After a finished structure was copied or deserialized to a new address: rewrite the hardware structure's own address. */
++static void
++nvk_hwrt_relocate(struct nvk_cmd_buffer *cmd, uint64_t dst_va)
++{
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   VkCommandBuffer commandBuffer = nvk_cmd_buffer_to_handle(cmd);
++
++   VkMemoryBarrier2 mb = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
++      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
++   };
++   VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
++   dev->vk.dispatch_table.CmdPipelineBarrier2(commandBuffer, &di);
++
+    const struct nvk_hwrt_encode_args args = { .output_bvh = dst_va, .mode = 1 };
+-   dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
+-   dev->vk.dispatch_table.CmdDispatchBase(commandBuffer, 0, 0, 0, 1, 1, 1);
+-   nvk_accel_restore(cmd, &saved);
++   nvk_accel_dispatch(cmd, &args, 1);
+ }
+ 
+ /* ---- curve geometry --------------------------------------------------------------------------------------------- */
+@@ -818,11 +829,25 @@
+    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
+    VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
+ 
+    /* CLONE and COMPACT are the same here: the encode writes the structure compacted already. */
+-   nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src),
+-                         MIN2(src->size, dst->size));
+-   if (nvk_hwrt_build_enabled())
+-      nvk_hwrt_relocate(cmd, vk_acceleration_structure_get_va(dst));
++   if (!nvk_hwrt_build_enabled()) {
++      nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src),
++                            MIN2(src->size, dst->size));
++      return;
++   }
++
++   const struct nvk_hwrt_encode_args args = {
++      .intermediate_bvh = vk_acceleration_structure_get_va(src),
++      .output_bvh = vk_acceleration_structure_get_va(dst),
++      .source_limit = src->size,
++      .destination_limit = dst->size,
++      .mode = NVK_HWRT_COPY_BVH,
++   };
++   if (MIN2(src->size, dst->size) < sizeof(struct nvk_bvh_header))
++      return;
++
++   const uint32_t groups = DIV_ROUND_UP(MIN2(MIN2(src->size, dst->size), 256 * 1024), 256);
++   nvk_accel_dispatch(cmd, &args, groups);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -867,9 +885,24 @@
+                                                 VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+-   /* Not built yet: compaction / serialization size queries need the query pool to carry these query types.
+-    * Said loudly rather than answered with a zero. */
+-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++   VK_FROM_HANDLE(nvk_query_pool, pool, queryPool);
++   if (queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR || !nvk_hwrt_build_enabled()) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++
++   for (uint32_t i = 0; i < accelerationStructureCount; i++) {
++      VK_FROM_HANDLE(vk_acceleration_structure, src, pAccelerationStructures[i]);
++      const struct nvk_hwrt_encode_args args = {
++         .intermediate_bvh = vk_acceleration_structure_get_va(src),
++         .output_bvh = nvk_query_value_addr(pool, firstQuery + i),
++         .source_limit = src->size,
++         .query_available = nvk_query_available_addr(pool, firstQuery + i),
++         .mode = NVK_HWRT_QUERY_COMPACTED_SIZE,
++      };
++      nvk_accel_dispatch(cmd, &args, 1);
++   }
++   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+ }
+ 
+ /* Host commands: accelerationStructureHostCommands is not advertised, so a valid app never calls these. */
+diff --git a/src/nouveau/vulkan/bvh/encode_ttu.comp b/src/nouveau/vulkan/bvh/encode_ttu.comp
+--- a/src/nouveau/vulkan/bvh/encode_ttu.comp
++++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
+@@ -290,8 +290,62 @@
+ }
+ 
+ void
++copy_bvh()
++{
++   uint64_t source = args.intermediate_bvh;
++   uint64_t destination = args.output_bvh;
++   REF(nvk_bvh_header) header = REF(nvk_bvh_header)(source);
++   uint32_t size = DEREF(header).compacted_size;
++   if (size < NVK_BVH_HEADER_SIZE || (size & 3u) != 0u ||
++       uint64_t(size) > min(args.source_limit, args.destination_limit))
++      return;
++
++   uint32_t hw_offset = DEREF(header).hw_offset;
++   uint32_t self_offset = ~0u;
++   uint64_t relocated = 0ul;
++   if (hw_offset != 0u && uint64_t(hw_offset) + NVK_HWRT_STRUCT_OFFSET + NVK_HWL_OFF_SELF + 8u <= uint64_t(size)) {
++      REF(nvk_hwrt_appendix) appendix = REF(nvk_hwrt_appendix)(OFFSET(source, hw_offset));
++      if (DEREF(appendix).magic == NVK_HWRT_APPENDIX_MAGIC && DEREF(appendix).structure_size != 0u) {
++         self_offset = hw_offset + NVK_HWRT_STRUCT_OFFSET + NVK_HWL_OFF_SELF;
++         relocated = destination + uint64_t(hw_offset) + NVK_HWRT_STRUCT_OFFSET;
++      }
++   }
++   uint32_t stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
++   for (uint32_t i = gl_GlobalInvocationID.x; i < size / 4u; i += stride) {
++      uint32_t offset = i * 4u;
++      uint32_t value = DEREF(REF(nvk_hwrt_word32)(OFFSET(source, offset))).v;
++      if (offset == self_offset)
++         value = uint32_t(relocated);
++      else if (self_offset != ~0u && offset == self_offset + 4u)
++         value = uint32_t(relocated >> 32);
++      put32(destination, offset, value);
++   }
++}
++
++void
++write_compacted_size()
++{
++   REF(nvk_bvh_header) header = REF(nvk_bvh_header)(args.intermediate_bvh);
++   uint64_t size = uint64_t(DEREF(header).compacted_size);
++   if (size < NVK_BVH_HEADER_SIZE || size > args.source_limit)
++      size = 0ul;
++   put64(args.output_bvh, 0, size);
++   memoryBarrierBuffer();
++   put32(args.query_available, 0, 1u);
++}
++
++void
+ main()
+ {
++   if (args.mode == NVK_HWRT_COPY_BVH) {
++      copy_bvh();
++      return;
++   }
++   if (args.mode == NVK_HWRT_QUERY_COMPACTED_SIZE) {
++      if (gl_GlobalInvocationID.x == 0u)
++         write_compacted_size();
++      return;
++   }
+    uint32_t gid = gl_GlobalInvocationID.x;
+    /* mode 1 runs on a finished structure, so it reads where the appendix is from the structure itself */
+    uint32_t hw_offset = args.mode == 1u ? DEREF(REF(nvk_bvh_header)(args.output_bvh)).hw_offset : args.hw_offset;
+diff --git a/src/nouveau/vulkan/bvh/nvk_build_interface.h b/src/nouveau/vulkan/bvh/nvk_build_interface.h
+--- a/src/nouveau/vulkan/bvh/nvk_build_interface.h
++++ b/src/nouveau/vulkan/bvh/nvk_build_interface.h
+@@ -27,6 +27,9 @@
+ /* Push constants of the hardware encode pass (bvh/encode_ttu.comp). mode 0 writes the appendix and the hardware structure from
+  * the same intermediate BVH the software encode just consumed; mode 1 only rewrites the structure's own address after a copy. */
+ struct nvk_hwrt_encode_args {
++   uint64_t source_limit;
++   uint64_t destination_limit;
++   uint64_t query_available;
+    VOID_REF intermediate_bvh;
+    VOID_REF output_bvh;
+    REF(vk_ir_header) header;
+diff --git a/src/nouveau/vulkan/nvk_query_pool.c b/src/nouveau/vulkan/nvk_query_pool.c
+--- a/src/nouveau/vulkan/nvk_query_pool.c
++++ b/src/nouveau/vulkan/nvk_query_pool.c
+@@ -42,6 +42,7 @@
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+       return 1;
+ 
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+@@ -63,6 +64,7 @@
+    switch (vk_pool->query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+       break;
+ 
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+@@ -218,7 +220,7 @@
+    return query * nvk_query_available_stride_B(pool);
+ }
+ 
+-static uint64_t
++uint64_t
+ nvk_query_available_addr(struct nvk_query_pool *pool, uint32_t query)
+ {
+    return pool->mem->va->addr + nvk_query_available_offset_B(pool, query);
+@@ -241,6 +243,12 @@
+ nvk_query_report_addr(struct nvk_query_pool *pool, uint32_t query)
+ {
+    return pool->mem->va->addr + nvk_query_report_offset_B(pool, query);
++}
++
++uint64_t
++nvk_query_value_addr(struct nvk_query_pool *pool, uint32_t query)
++{
++   return nvk_query_report_addr(pool, query) + offsetof(struct nvk_query_report, value);
+ }
+ 
+ static struct nvk_query_report *
+diff --git a/src/nouveau/vulkan/nvk_query_pool.h b/src/nouveau/vulkan/nvk_query_pool.h
+--- a/src/nouveau/vulkan/nvk_query_pool.h
++++ b/src/nouveau/vulkan/nvk_query_pool.h
+@@ -51,4 +51,7 @@
+ VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_query_pool, vk.base, VkQueryPool,
+                                VK_OBJECT_TYPE_QUERY_POOL)
+ 
++uint64_t nvk_query_available_addr(struct nvk_query_pool *pool, uint32_t query);
++uint64_t nvk_query_value_addr(struct nvk_query_pool *pool, uint32_t query);
++
+ #endif /* NVK_QUERY_POOL_H */

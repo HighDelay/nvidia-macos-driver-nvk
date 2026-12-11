@@ -1,0 +1,133 @@
+--- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+@@ -138,6 +138,7 @@
+ };
+ 
+ struct ray_query_vars {
++   bool use_hardware;
+    rq_variable *root_bvh_base;
+    rq_variable *flags;
+    rq_variable *cull_mask;
+@@ -250,9 +251,10 @@
+ #undef VAR_NAME
+ 
+ static void
+-lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht)
++lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht, bool use_hardware)
+ {
+    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
++   vars->use_hardware = use_hardware;
+ 
+    unsigned array_length = 1;
+    if (glsl_type_is_array(ray_query->type))
+@@ -407,7 +409,7 @@
+ 
+    rq_store_var(b, index, vars->incomplete, nir_ine_imm(b, accel_struct, 0), 0x1);
+ 
+-   if (nvk_hwrt_query_enabled()) {
++   if (vars->use_hardware) {
+       /* ray flags the software walk runs with; with a hardware appendix the triangles belong to the hardware, so the walk is
+        * for the boxes only */
+       rq_store_var(b, index, vars->sw_flags, instr->src[2].ssa, 0x1);
+@@ -816,14 +818,14 @@
+ 
+    struct nvk_ray_traversal_args args = {
+       .root_bvh_base = rq_load_var(b, index, vars->root_bvh_base),
+-      .flags = nvk_hwrt_query_enabled() ? rq_load_var(b, index, vars->sw_flags) : rq_load_var(b, index, vars->flags),
++      .flags = vars->use_hardware ? rq_load_var(b, index, vars->sw_flags) : rq_load_var(b, index, vars->flags),
+       .cull_mask = rq_load_var(b, index, vars->cull_mask),
+       .origin = rq_load_var(b, index, vars->origin),
+       .tmin = rq_load_var(b, index, vars->tmin),
+       .dir = rq_load_var(b, index, vars->direction),
+       .vars = trav_vars,
+       .aabb_cb = handle_candidate_aabb,
+-      .triangle_cb = nvk_hwrt_query_enabled() ? handle_remaining_triangle : handle_candidate_triangle,
++      .triangle_cb = vars->use_hardware ? handle_remaining_triangle : handle_candidate_triangle,
+       .data = &data,
+    };
+ 
+@@ -1068,17 +1070,64 @@
+    rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
+ }
+ 
++static bool
++reads_candidate_geometry(const nir_intrinsic_instr *intrinsic)
++{
++   if (intrinsic->intrinsic != nir_intrinsic_rq_load || nir_intrinsic_committed(intrinsic))
++      return false;
++
++   switch (nir_intrinsic_ray_query_value(intrinsic)) {
++   case nir_ray_query_value_intersection_t:
++   case nir_ray_query_value_intersection_instance_custom_index:
++   case nir_ray_query_value_intersection_instance_id:
++   case nir_ray_query_value_intersection_instance_sbt_index:
++   case nir_ray_query_value_intersection_geometry_index:
++   case nir_ray_query_value_intersection_primitive_index:
++   case nir_ray_query_value_intersection_barycentrics:
++   case nir_ray_query_value_intersection_front_face:
++   case nir_ray_query_value_intersection_triangle_vertex_positions:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ bool
+ nvk_nir_lower_ray_queries(struct nir_shader *shader)
+ {
+    bool progress = false;
+    struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
++   struct hash_table *candidate_queries = _mesa_pointer_hash_table_create(query_ht);
++   const bool use_hw = nvk_hwrt_query_enabled();
++
++   if (use_hw) {
++      nir_foreach_function (function, shader) {
++         if (!function->impl)
++            continue;
++
++         nir_foreach_block (block, function->impl) {
++            nir_foreach_instr (instr, block) {
++               if (instr->type != nir_instr_type_intrinsic)
++                  continue;
++
++               const nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
++               if (!reads_candidate_geometry(intrinsic))
++                  continue;
++
++               nir_deref_instr *deref = nir_def_as_deref(intrinsic->src[0].ssa);
++               nir_variable *var = nir_deref_instr_get_variable(deref);
++               _mesa_hash_table_insert(candidate_queries, var, var);
++            }
++         }
++      }
++   }
+ 
+    nir_foreach_variable_in_list (var, &shader->variables) {
+       if (!var->data.ray_query)
+          continue;
+ 
+-      lower_ray_query(shader, var, query_ht);
++      lower_ray_query(shader, var, query_ht,
++                         use_hw && !_mesa_hash_table_search(candidate_queries, var));
+ 
+       progress = true;
+    }
+@@ -1093,7 +1142,8 @@
+          if (!var->data.ray_query)
+             continue;
+ 
+-         lower_ray_query(shader, var, query_ht);
++         lower_ray_query(shader, var, query_ht,
++                         use_hw && !_mesa_hash_table_search(candidate_queries, var));
+ 
+          progress = true;
+       }
+@@ -1141,7 +1191,7 @@
+                new_dest = lower_rq_load(&builder, index, intrinsic, vars);
+                break;
+             case nir_intrinsic_rq_proceed:
+-               new_dest = nvk_hwrt_query_enabled() ? lower_rq_proceed_hybrid(&builder, index, vars)
++               new_dest = vars->use_hardware ? lower_rq_proceed_hybrid(&builder, index, vars)
+                                                     : lower_rq_proceed(&builder, index, vars);
+                break;
+             case nir_intrinsic_rq_terminate:

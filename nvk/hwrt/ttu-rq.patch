@@ -586,7 +586,7 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
 +   /* hardware traversal only (nvk_hwrt_query_enabled) */
 +   rq_variable *hw_app;       /* address of the structure's hardware appendix, 0 when it has none */
 +   rq_variable *hw_tmin;      /* lower bound of the next hardware query */
-+   rq_variable *hw_phase;     /* 0 triangles on the hardware, 1 boxes in software */
++   rq_variable *hw_phase;     /* 0 hardware triangles, 1 software boxes, 2 remaining geometry in software */
 +   rq_variable *sw_flags;     /* the ray flags the software walk runs with */
 +
     struct ray_query_intersection_vars closest;
@@ -689,18 +689,30 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
  }
  
  /* The values that dereference the intersection's instance node. On a miss there is none: instance_addr is 0. */
-@@ -550,8 +635,8 @@
+@@ -550,8 +635,20 @@
     nir_pop_if(b, NULL);
  }
  
 -static nir_def *
 -lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 +static void
++handle_remaining_triangle(nir_builder *b, struct nvk_triangle_intersection *intersection,
++                          const struct nvk_ray_traversal_args *args,
++                          const struct nvk_ray_flags *ray_flags)
++{
++   struct traversal_data *data = args->data;
++   nir_def *next_t = rq_load_var(b, data->index, data->vars->hw_tmin);
++   nir_push_if(b, nir_fge(b, intersection->t, next_t));
++   handle_candidate_triangle(b, intersection, args, ray_flags);
++   nir_pop_if(b, NULL);
++}
++
++static void
 +rq_software_walk(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
  {
     nir_variable *inv_dir =
        nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "inv_dir");
-@@ -578,7 +663,7 @@
+@@ -578,29 +675,227 @@
  
     struct nvk_ray_traversal_args args = {
        .root_bvh_base = rq_load_var(b, index, vars->root_bvh_base),
@@ -709,7 +721,11 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
        .cull_mask = rq_load_var(b, index, vars->cull_mask),
        .origin = rq_load_var(b, index, vars->origin),
        .tmin = rq_load_var(b, index, vars->tmin),
-@@ -589,18 +674,207 @@
+       .dir = rq_load_var(b, index, vars->direction),
+       .vars = trav_vars,
+       .aabb_cb = handle_candidate_aabb,
+-      .triangle_cb = handle_candidate_triangle,
++      .triangle_cb = nvk_hwrt_query_enabled() ? handle_remaining_triangle : handle_candidate_triangle,
        .data = &data,
     };
  
@@ -800,6 +816,16 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
 +         }
 +         nir_pop_if(b, NULL);
 +
++         nir_def *instance_count = hw_load_u32(b, tlas, offsetof(struct nvk_bvh_header, instance_count));
++         nir_def *inst = nir_bcsel(b, nir_ieq_imm(b, instance_count, 1), zero, nir_iadd_imm(b, w5, -1));
++         nir_push_if(b, nir_uge(b, inst, instance_count));
++         {
++            rq_store_var(b, index, vars->hw_phase, nir_imm_int(b, 2), 0x1);
++            rq_store_var(b, index, vars->sw_flags, flags, 0x1);
++            nir_jump(b, nir_jump_continue);
++         }
++         nir_pop_if(b, NULL);
++
 +         nir_def *t_bits = nir_iand_imm(b, w13, 0x7fffffff);
 +         /* the next query starts one step past this hit: +1 on the bits of the distance, whose sign bit is clear */
 +         rq_store_var(b, index, vars->hw_tmin, nir_iadd_imm(b, t_bits, 1), 0x1);
@@ -808,7 +834,6 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
 +         nir_def *pbits = nir_isub_imm(b, 28, nir_ishl_imm(b, kind, 2));
 +         nir_def *prim = nir_iand(b, w12, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), pbits), -1));
 +         nir_def *geom = nir_ushr(b, nir_iand_imm(b, w12, 0x0fffffff), pbits);
-+         nir_def *inst = nir_iadd_imm(b, w5, -1);
 +         nir_def *back = nir_ine_imm(b, nir_ushr_imm(b, w14, 31), 0);
 +
 +         nir_def *leaf = hw_instance_leaf(b, tlas, inst);
@@ -878,9 +903,9 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
 +      }
 +      nir_pop_if(b, NULL);
 +
-+      /* phase 1: boxes, in software, only when the structure has any */
 +      nir_def *has_boxes = hw_load_u32(b, rq_load_var(b, index, vars->hw_app), offsetof(struct nvk_hwrt_appendix, has_procedural));
-+      nir_push_if(b, nir_ieq_imm(b, has_boxes, 0));
++      nir_def *boxes_only = nir_ieq_imm(b, rq_load_var(b, index, vars->hw_phase), 1);
++      nir_push_if(b, nir_iand(b, boxes_only, nir_ieq_imm(b, has_boxes, 0)));
 +      {
 +         rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
 +         nir_jump(b, nir_jump_break);
@@ -920,7 +945,7 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
  lower_rq_terminate(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
                     struct ray_query_vars *vars)
  {
-@@ -680,7 +954,8 @@
+@@ -680,7 +975,8 @@
                 new_dest = lower_rq_load(&builder, index, intrinsic, vars);
                 break;
              case nir_intrinsic_rq_proceed:
