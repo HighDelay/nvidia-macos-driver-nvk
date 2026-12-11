@@ -67,6 +67,7 @@ public:
 class NVRMDisplayGate {
     IORecursiveLock *lock;
 public:
+    explicit NVRMDisplayGate(IORecursiveLock *gate) : lock(gate) { if (lock) IORecursiveLockLock(lock); }
     explicit NVRMDisplayGate(bool needed = true) : lock(needed ? startLock() : nullptr)
         { if (lock) IORecursiveLockLock(lock); }
     ~NVRMDisplayGate() { if (lock) IORecursiveLockUnlock(lock); }
@@ -795,6 +796,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IONotifier *fSleepTap = nullptr;
     volatile SInt32 fWillSleepOff = 0;
     static IOReturn sleepTap(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info);
+    IORecursiveLock *fDdcSinkLock = nullptr;
     bool fDpyLost = false;   // the connector is disconnected; re-sense after its EDID is restored
     // macOS pushes an all-black output LUT right after a display comes back; only that window is ignored so a
     // deliberate fade or blackout still applies.
@@ -2262,7 +2264,10 @@ bool NVRMNVDAFramebuffer::activateStandby()
     // The standby framebuffer is about to become visible to WindowServer.
     clock_interval_to_deadline(15000, kMillisecondScale, &fBlackLutDeadline);
     takeEdid(sink.edid, sink.edidSize);
-    fDpyLost = false;
+    {
+        NVRMDisplayGate ddc(fDdcSinkLock);
+        fDpyLost = false;
+    }
     fStandby = false;
     publishTimingCaps();
     publishStartupTiming();
@@ -2768,10 +2773,15 @@ IOReturn NVRMNVDAFramebuffer::nvrmSetGamma(UInt32 channels, UInt32 count, UInt32
         return kIOReturnBadArgument;
     }
     NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnNoMemory;
+    if (fStandby && nvrmLutIsBlack(channels, count, width, data)) {
+        FBLOG("gamma: all-black table ignored while framebuffer is in standby");
+        return kIOReturnSuccess;
+    }
     NVRMHeadGate primary(startLock(), primaryGate(), true);
     if (!primary.valid() || OSAddAtomic(0, &fStopping)) return kIOReturnNotReady;
-    if (nvrmLutIsBlack(channels, count, width, data) &&
-        (fStandby || (fBlackLutDeadline && mach_absolute_time() < fBlackLutDeadline))) {
+    const bool black = nvrmLutIsBlack(channels, count, width, data);
+    if (black && fBlackLutDeadline &&
+        mach_absolute_time() < fBlackLutDeadline) {
         FBLOG("gamma: all-black table ignored after a reconnect (previous LUT kept)");
         return kIOReturnSuccess;
     }
@@ -3202,7 +3212,8 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     // A new mode set starts the tries over.
     me->fVblTicks++;
     if (me->fModeSetTicks == 0) me->fHwVblTries = 0;
-    if (!me->fStandby && me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
+    if (me->fOwnsHead && me->fModeSet && !me->fDpyLost &&
+        me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
         (me->fHwVblTries == 0 || hwVblRetryDue(me->fHwVblTries, me->fVblTicks - me->fHwVblTickAtTry))) {
         me->fHwVblTries++; me->fHwVblTickAtTry = me->fVblTicks;
         me->fHwVblCb = me->fKms->registerVblankIntrCallback(me->fDev, me->fHead, hwVblIntr, (NvU64)(uintptr_t)me);
@@ -5808,9 +5819,9 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie, bool waitForLatch, bool l10r)
 {
     NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
-    if (fStandby) return false;
     retain();
     NVRMCallReference callReference(this);
+    if (fStandby) return false;
     NVRMHeadGate primary(startLock(), primaryGate(), !pure);
     if (!primary.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted || fHidden) return false;
     if (mem) {

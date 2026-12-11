@@ -145,8 +145,13 @@ print('PASS: hotplug transition path; omitted handles require successful offline
 # Run the production activation transaction against a KMS that can reject a
 # modeset before commit or lose completion after the head has been programmed.
 activation = extract(src, 'bool NVRMNVDAFramebuffer::activateStandby()')
+enable = extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController()')
 assert hotplug.index('IORecursiveLockUnlock(sl);') < hotplug.index('standby->activateStandby()')
 assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' in hotplug
+assert 'NVRMDisplayGate ddc(fDdcSinkLock);' in activation
+assert activation.index('NVRMDisplayGate ddc(fDdcSinkLock);') < activation.index('fDpyLost = false;')
+if 'if (fDdcBrightness && !fDdcBrightnessGate)' in enable:
+    assert enable.index('if (fDdcBrightness && !fDdcBrightnessGate)') < enable.index('if (fStandby) return kIOReturnSuccess;')
 standby_fixture = r'''
 #include <cassert>
 #include <cstdint>
