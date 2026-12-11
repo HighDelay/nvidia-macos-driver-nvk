@@ -9,6 +9,7 @@
 struct nvk_iosurface_group;
 struct nvk_async_present_job {
    bool pending;
+   unsigned slot;
    struct pipe_resource *image;
    struct pipe_fence_handle *fence;
    IOSurfaceRef surface;
@@ -31,7 +32,7 @@ struct nvk_zink_context {
    bool double_buffer;
    bool front_flush_pending, front_flush_active;
    unsigned skipped_since_flush;
-   struct pipe_resource *native_image;
+   struct pipe_resource *native_image[2];
    pthread_mutex_t async_lock;
    pthread_cond_t async_cond;
    pthread_cond_t async_done;
@@ -39,6 +40,7 @@ struct nvk_zink_context {
    bool async_started;
    bool async_stop;
    int async_busy;
+   unsigned async_active_slot;
    struct nvk_async_present_job async_job;
    struct {
       IOSurfaceRef surface;
