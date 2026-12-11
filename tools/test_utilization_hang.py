@@ -25,7 +25,7 @@ def declaration(name: str) -> str:
 
 
 constants = "\n".join(
-    declaration(name) for name in ("kUtilSlowNs", "kUtilStopNs", "kUtilRetrySeconds")
+    declaration(name) for name in ("kUtilSlowNs", "kUtilStopNs", "kUtilRetrySeconds", "kUtilSlowLimit")
 )
 fixture = r"""
 #include <cstdint>
@@ -89,6 +89,7 @@ static bool nvrm_query_utilization(unsigned, void **, Sample *) {
 struct Device {
     volatile SInt32 fUtilizationStopping = 0;
     uint64_t fUtilizationRetryAfter = 0;
+    unsigned fUtilizationSlowRun = 0;
     bool inactive = false, fAdapter = true;
     uint32_t fPassDone = 2;
     volatile SInt32 fGpuPm = kGpuPmRunning;
@@ -160,6 +161,7 @@ int main() {
     static_assert(kUtilSlowNs == 500000000ull, "unexpected slow-query boundary");
     static_assert(kUtilStopNs == 3000000000ull, "unexpected hard-stop boundary");
     static_assert(kUtilRetrySeconds == 30, "unexpected cooldown length");
+    static_assert(kUtilSlowLimit == 5, "unexpected consecutive slow-query limit");
     Sample sample;
 
     Device normal;
@@ -198,6 +200,22 @@ int main() {
         no_rm(stopped, &sample, "hard stop blocks subsequent RM calls");
     }
 
+    {
+        Device persistent;
+        queryAnswer = true;
+        queryDurationNs = kUtilStopNs - 1;
+        for (unsigned i = 0; i < kUtilSlowLimit; ++i) {
+            before = queryCount;
+            query(persistent, &sample, kIOReturnSuccess, "persistently slow query returns its result");
+            check(queryCount == before + 1, "persistently slow query reaches RM once per cooldown");
+            check(OSAddAtomic(0, &persistent.fUtilizationStopping) == (i + 1 == kUtilSlowLimit ? 1 : 0),
+                  "only the fifth consecutive slow query stops sampling");
+            if (persistent.fUtilizationRetryAfter) clockTicks = persistent.fUtilizationRetryAfter;
+        }
+        clockTicks += kUtilRetrySeconds * kSecondNs;
+        no_rm(persistent, &sample, "persistently slow firmware is not queried again this boot");
+    }
+
     Device inactive;
     inactive.inactive = true;
     no_rm(inactive, &sample, "inactive service does not call RM");
@@ -234,8 +252,8 @@ def compile_and_run(directory: Path, name: str, snippet: str) -> subprocess.Comp
 
 
 legacy_body, replacements = re.subn(
-    r"\} else if \(elapsedNs > kUtilSlowNs\) \{.*?\n            \}",
-    "} else if (elapsedNs > kUtilSlowNs) {\n"
+    r"\} else if \(slow\) \{.*?\n            \}",
+    "} else if (slow) {\n"
     "                OSCompareAndSwap(0, 1, &fUtilizationStopping);\n"
     "            }",
     body,

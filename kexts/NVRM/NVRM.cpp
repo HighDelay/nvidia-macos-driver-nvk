@@ -76,6 +76,7 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 static const uint64_t kUtilSlowNs = 500ull * 1000 * 1000;
 static const uint64_t kUtilStopNs = 3ull * 1000 * 1000 * 1000;
 static const unsigned kUtilRetrySeconds = 30;
+static const unsigned kUtilSlowLimit = 5;
 
 extern "C" { NvBool nvkms_xnu_load(void); }
 static class NVRM *gNVRMService;
@@ -215,6 +216,7 @@ private:
     void        *fUtilizationState = nullptr;
     volatile SInt32 fUtilizationStopping = 0;
     uint64_t     fUtilizationRetryAfter = 0;
+    unsigned     fUtilizationSlowRun = 0;
     uint32_t     fPassDone = 0;
     IOWorkLoop  *fWorkLoop = NULL;
     IOFilterInterruptEventSource *fIntSrc = NULL;
@@ -2785,11 +2787,14 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
             ok = nvrm_query_utilization(fNv.gpu_id, &fUtilizationState, sample);
             uint64_t elapsedNs = 0;
             absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsedNs);
-            if (elapsedNs >= kUtilStopNs) {
+            const bool slow = elapsedNs > kUtilSlowNs;
+            if (slow) fUtilizationSlowRun++;
+            else fUtilizationSlowRun = 0;
+            if (elapsedNs >= kUtilStopNs || fUtilizationSlowRun >= kUtilSlowLimit) {
                 OSCompareAndSwap(0, 1, &fUtilizationStopping);
-                LOG("utilization: RM query took %llu ms (valid sample %d); stopping sampling for this boot",
-                    (unsigned long long)(elapsedNs / 1000000), ok);
-            } else if (elapsedNs > kUtilSlowNs) {
+                LOG("utilization: RM query took %llu ms (valid sample %d, %u slow in a row); stopping sampling for this boot",
+                    (unsigned long long)(elapsedNs / 1000000), ok, fUtilizationSlowRun);
+            } else if (slow) {
                 clock_interval_to_deadline(kUtilRetrySeconds, kSecondScale, &fUtilizationRetryAfter);
                 LOG("utilization: RM query took %llu ms (valid sample %d); retrying in %u s",
                     (unsigned long long)(elapsedNs / 1000000), ok, kUtilRetrySeconds);

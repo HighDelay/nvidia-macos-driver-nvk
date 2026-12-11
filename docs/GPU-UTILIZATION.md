@@ -15,8 +15,9 @@ gate; teardown drains queries before releasing the RM client.
 
 An RM query taking over 500 ms pauses utilization polling for 30 seconds from
 the end of the call. The next eligible poll retries automatically. Each further
-slow call starts a new cooldown. A call taking at least three seconds consumes
-the shutdown RM drain budget, so the driver stops polling for that boot.
+slow call starts a new cooldown, and five slow calls in a row stop polling for
+that boot. A call taking at least three seconds consumes the shutdown RM drain
+budget, so the driver also stops polling for that boot after one such call.
 The kernel log records the elapsed time, whether a valid sample came back, and
 when normal sampling resumes. Both durations include time spent inside RM
 waiting for other clients.
