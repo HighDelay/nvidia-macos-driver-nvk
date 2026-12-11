@@ -18,7 +18,6 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DECODER = ROOT / "vendor/nvenc/vt/nvencvt_dec.c"
-MARKER_HEADER = ROOT / "vendor/nvenc/vt/nvencvt_p010_marker.h"
 READER = ROOT / "plugin/NVMTLObjects.m"
 PROBE = ROOT / "tools/test_p010_pool_checkout.m"
 
@@ -120,6 +119,7 @@ def run(output_dir: pathlib.Path) -> int:
     helper_header = output_dir / "p010_pool_checkout_helpers.h"
     helper_header.write_text(
         "#pragma once\n"
+        "#include <stdatomic.h>\n"
         "#include <stdbool.h>\n"
         "#include <CoreVideo/CoreVideo.h>\n"
         "#include <IOSurface/IOSurface.h>\n"
@@ -131,7 +131,7 @@ def run(output_dir: pathlib.Path) -> int:
     command = [
         "xcrun", "clang", "-std=gnu11", "-O2", "-fobjc-arc",
         "-Wall", "-Wextra", "-Werror",
-        "-I", str(output_dir), "-I", str(MARKER_HEADER.parent),
+        "-I", str(output_dir),
         str(PROBE), "-framework", "Foundation", "-framework", "CoreVideo",
         "-framework", "IOSurface", "-o", str(binary),
     ]

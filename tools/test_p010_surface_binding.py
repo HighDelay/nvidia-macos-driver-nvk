@@ -157,8 +157,10 @@ static void IOSurfaceIncrementUseCount(IOSurfaceRef s) {
     if (s->mutate_seed_on_increment) { s->seed++; s->mutate_seed_on_increment=0; }
 }
 static void IOSurfaceDecrementUseCount(IOSurfaceRef s) { assert(s->use_count > 0); s->use_count--; }
+static unsigned marker_lookups;
 static CFTypeRef IOSurfaceCopyValue(IOSurfaceRef s, CFStringRef key) {
     (void)key;
+    marker_lookups++;
     return s->marker_present ? (CFTypeRef)&s->marker_number : NULL;
 }
 static size_t nvmtl_vk_host_import_align(void) { return host_import_alignment; }
@@ -747,6 +749,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     nvmtl_surface_in_for_cb(cb,writable);
     assert(async_uploads==0 && sync_uploads==0 && [cb->_surfInPending containsObject:writable]);
     assert(writable->_i.layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Surface unmarked_surface=make_surface(); unmarked_surface.marker_present=0;
+    marker_lookups=0;
+    for (unsigned i=0;i<256;i++) assert(!nvmtl_p010_pool_marker_matches(&unmarked_surface,unmarked_surface.seed));
+    assert(marker_lookups>=64 && marker_lookups<=100);
+    Surface late_marked_surface=make_surface(); mark_pool_frame(&late_marked_surface);
+    unsigned late_tries=0;
+    while(!nvmtl_p010_pool_marker_matches(&late_marked_surface,late_marked_surface.seed)) assert(++late_tries<=8);
+    marker_lookups=0;
+    for (unsigned i=0;i<16;i++) assert(nvmtl_p010_pool_marker_matches(&late_marked_surface,late_marked_surface.seed));
+    assert(marker_lookups==16);
     puts("P010 surface binding gates: PASS");
 } }
 '''

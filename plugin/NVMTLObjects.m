@@ -3386,8 +3386,16 @@ static BOOL nvmtl_p010_current(NVMTLTexture *t, uint32_t seed, uint32_t generati
 }
 static BOOL nvmtl_p010_pool_marker_matches(IOSurfaceRef surface, uint32_t seed) {
     if (!surface) return NO;
+    static _Atomic uint32_t unmarked, skipped;
+    if (atomic_load_explicit(&unmarked, memory_order_relaxed) >= 64u &&
+        (atomic_fetch_add_explicit(&skipped, 1u, memory_order_relaxed) & 7u)) return NO;
     CFTypeRef value = IOSurfaceCopyValue(surface, CFSTR("org.nvmtl.p010.pool-frame.v1"));
-    if (!value) return NO;
+    if (!value) {
+        if (atomic_load_explicit(&unmarked, memory_order_relaxed) < 64u)
+            atomic_fetch_add_explicit(&unmarked, 1u, memory_order_relaxed);
+        return NO;
+    }
+    atomic_store_explicit(&unmarked, 0u, memory_order_relaxed);
     BOOL matches = NO;
     if (CFGetTypeID(value) == CFNumberGetTypeID()) {
         int64_t marker = 0;
@@ -3494,9 +3502,9 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
     const uintptr_t allocation = (uintptr_t)IOSurfaceGetBaseAddress(t->_surf);
     const size_t allocationBytes = IOSurfaceGetAllocSize(t->_surf);
     const size_t importAlign = nvmtl_vk_host_import_align();
-    if (nvmtl_p010_pool_marker_matches(t->_surf, seed) && allocation &&
-        allocationBytes <= nvmtl_p010_mapping_import_cap() && importAlign && !(importAlign & (importAlign - 1)) &&
-        !(allocation & (importAlign - 1))) {
+    if (allocation && allocationBytes <= nvmtl_p010_mapping_import_cap() && importAlign &&
+        !(importAlign & (importAlign - 1)) && !(allocation & (importAlign - 1)) &&
+        nvmtl_p010_pool_marker_matches(t->_surf, seed)) {
         // IOSurface allocation sizes can end in a partial import page. Import
         // only the aligned prefix; every requested source span must fit in it.
         const size_t importBytes = allocationBytes & ~(importAlign - 1);
