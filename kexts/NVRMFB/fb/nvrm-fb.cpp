@@ -775,6 +775,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // framebuffer through callPlatformFunction("NVRMGpuPower"). The head is lit again only once the GPU is back.
     bool fPowerOn = true;                 // this framebuffer's own power state (display sleep / system sleep)
     bool fSysSlept = false;               // NVRM put the GPU in standby since this framebuffer last powered on
+    UInt64 fS3EdidDeadline = 0;
 
     thread_call_t fGpuWake = nullptr;
     unsigned fWakeRetries = 0;   // refused display wakes retried since the last good one (bounded, see wakeRetry)
@@ -1919,6 +1920,34 @@ static bool nvrmEdidSerialString(const NvU8 *edid, char *out, unsigned outSize)
     }
     return false;
 }
+static bool nvrmDefaultEdid(const NvU8 *bytes, NvU32 size)
+{
+    // NVIDIA's NVD:0000 fallback is a single 128-byte EDID block.
+    return size == 128 && bytes[8] == 0x3a && bytes[9] == 0xc4 && !bytes[10] && !bytes[11];
+}
+
+static bool nvrmRestoreDisplayEdid(const struct nvrm_dpy_rec &saved,
+                                 struct NvKmsKapiDynamicDisplayParams *current)
+{
+    static const NvU8 header[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    const NvU32 size = saved.edidSize;
+    if (!saved.internal || !current->connected || current->handle != saved.handle ||
+        !nvrmDefaultEdid(current->edid.buffer, current->edid.bufferSize) ||
+        size < 128 || size > sizeof saved.edid || size > sizeof current->edid.buffer || size % 128 ||
+        size / 128 != 1u + saved.edid[126] || memcmp(saved.edid, header, sizeof header) != 0 ||
+        nvrmDefaultEdid(saved.edid, size)) return false;
+    for (NvU32 block = 0; block < size; block += 128) {
+        NvU8 sum = 0;
+        for (NvU32 i = 0; i < 128; ++i) sum = (NvU8)(sum + saved.edid[block + i]);
+        if (sum) return false;
+    }
+    nvu_zero(current->edid.buffer, sizeof current->edid.buffer);
+    nvu_copy(current->edid.buffer, saved.edid, size);
+    current->edid.bufferSize = (NvU16)size;
+    current->overrideEdid = NV_TRUE;
+    return true;
+}
+
 void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
 {
     fEdidSize = (NvU16)(size > sizeof fEdid ? sizeof fEdid : size);
@@ -1989,6 +2018,7 @@ void NVRMNVDAFramebuffer::hotplugPollFire(thread_call_param_t, thread_call_param
     clock_interval_to_deadline(gHotplugPollSec, kSecondScale, &deadline);
     thread_call_enter_delayed(gHotplugPoll, deadline);
 }
+
 void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
 {
     IORecursiveLock *sl = startLock();
@@ -2033,6 +2063,26 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             // that was seen disconnected and is connected again gets its head lit with the same full mode set the
             // display-wake path uses (reflip). Only on that transition, so other display events cause no modeset.
             if (!dynOk) continue;
+            NVRMNVDAFramebuffer *wakingPanel = nullptr;
+            if (gDpy[kdpy].internal && nvrmDefaultEdid(dd->edid.buffer, dd->edid.bufferSize)) {
+                const UInt64 now = mach_absolute_time();
+                for (auto *fb : gFBs) {
+                    if (fb && fb->fDisplay == handles[i] && !OSAddAtomic(0, &fb->fStopping) &&
+                        now < __atomic_load_n(&fb->fS3EdidDeadline, __ATOMIC_ACQUIRE)) {
+                        wakingPanel = fb;
+                        break;
+                    }
+                }
+            }
+            if (wakingPanel && nvrmRestoreDisplayEdid(gDpy[kdpy], dd)) {
+                const auto &saved = gDpy[kdpy];
+                const bool restored = kms->getDynamicDisplayInfo(gDev, dd) && dd->connected &&
+                    dd->edid.bufferSize == saved.edidSize &&
+                    memcmp(dd->edid.buffer, saved.edid, saved.edidSize) == 0;
+                FBLOG("display 0x%x: S3 EDID recovery -> %s", handles[i], restored ? "ok" : "not ready");
+                if (!restored) continue;
+                __atomic_store_n(&wakingPanel->fS3EdidDeadline, 0, __ATOMIC_RELEASE);
+            }
             gDpy[kdpy].connected = dd->connected ? NV_TRUE : NV_FALSE;
             bool audioTypeChanged = false;
             if (dd->connected && kdpy >= 0) {
@@ -5454,6 +5504,10 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
         invalidateDdc();
         const uintptr_t st = (uintptr_t)param1;
+        UInt64 s3EdidDeadline = 0;
+        if (st == 1 && (uintptr_t)param2 == 1 && fInternal)
+            clock_interval_to_deadline(5000, kMillisecondScale, &s3EdidDeadline);
+        __atomic_store_n(&fS3EdidDeadline, s3EdidDeadline, __ATOMIC_RELEASE);
         if (st == 0) {
             prezeroDrain(true);
             // RM publishes its suspended state and then waits here. Drain

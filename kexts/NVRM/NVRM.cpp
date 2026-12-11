@@ -34,6 +34,7 @@ extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <mach/mach_time.h>
 #include <kern/sched_prim.h>
 #include <libkern/OSDebug.h>
@@ -87,6 +88,18 @@ extern "C" void *nvkms_xnu_kapi_table(void);
 extern "C" NvU64 nv_xnu_phys_for_kernel_va(const void *va);
 class NVRMDisplay : public IOService { OSDeclareDefaultStructors(NVRMDisplay) };
 OSDefineMetaClassAndStructors(NVRMDisplay, IOService)
+struct S3PanelState {
+    IOACPIPlatformDevice *gpuAcpi = nullptr;
+    IOACPIPlatformDevice *muxDevice = nullptr;
+    UInt32 muxPad = 0;
+    UInt32 resetPad = 0;
+    UInt32 mode = 0;
+    UInt32 route = 0;
+    UInt32 reset = 0;
+    bool hasMuxPad = false;
+    bool hasResetPad = false;
+    bool hasResetMethod = false;
+};
 #define NVRM_MAX_HEADS 4
 static IOService *gDisplayNub0;
 static void nvrm_display_publish(IOService *provider, NvU32 gpuId)
@@ -183,7 +196,14 @@ private:
     void enableAspmL1();
     void restoreAspm();
     bool gpuSuspend(bool runtime = false);
-    bool gpuResume();
+    bool gpuResume(bool runtime = false);
+    S3PanelState fS3PanelState;
+    bool nvrmS3FixRequested() const;
+    bool nvrmS3FixEnabled() const;
+    IOACPIPlatformDevice *findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi);
+    void clearS3PanelState();
+    void saveS3PanelState();
+    void restoreS3PanelState();
     void rtd3Prepare();
     void rtd3Arm();
     void rtd3Stop();
@@ -205,7 +225,7 @@ private:
     void pciSaveForSleep();
     bool pciRestoreAfterWake();
     bool gpuAnswers();
-    void notifyFramebuffers(uintptr_t state);
+    void notifyFramebuffers(uintptr_t state, bool s3Wake = false);
     IOPCIDevice *fPCI = NULL;
     nv_state_t   fNv = {};
     bool         fPrivateState = false;
@@ -2159,6 +2179,7 @@ void NVRM::stop(IOService *provider)
         }
     }
     if (fPmJoined) { PMstop(); fPmJoined = false; }
+    clearS3PanelState();
     if (fAdapter && reachable) { rm_shutdown_adapter(NULL, &fNv); fAdapter = false; }
     if (OSAddAtomic(0, &fGpuPm) == kGpuPmRunning) restoreAspm();
     clearInterruptSource();
@@ -2343,6 +2364,7 @@ void NVRM::restoreAspm()
 void NVRM::free()
 {
     if (fConsole) { fConsole->dispose(); fConsole = nullptr; }
+    clearS3PanelState();
     OSSafeReleaseNULL(fBootScreen);
     nvrm_power_release(fPower); fPower = nullptr;
     OSSafeReleaseNULL(fRtd3Acpi);
@@ -2379,6 +2401,207 @@ IOReturn NVRM::setPowerState(unsigned long ordinal, IOService *device)
     return kIOPMAckImplied;
 }
 
+static IOReturn s3PanelMethod(IOACPIPlatformDevice *dev, const char *method,
+                              UInt32 argument, UInt32 *result)
+{
+    OSObject *parameter = OSNumber::withNumber(argument, 32);
+    if (!parameter)
+        return kIOReturnNoMemory;
+    IOReturn status = result ? dev->evaluateInteger(method, result, &parameter, 1)
+                             : dev->evaluateObject(method, nullptr, &parameter, 1);
+    parameter->release();
+    return status;
+}
+
+static bool s3HasMuxMethods(IOACPIPlatformDevice *dev)
+{
+    return dev &&
+           dev->validateObject("MXDM") == kIOReturnSuccess &&
+           dev->validateObject("MXDS") == kIOReturnSuccess;
+}
+
+bool NVRM::nvrmS3FixRequested() const
+{
+    UInt32 enabled = 0;
+    const bool hasArg = (PE_parse_boot_argn("nvrms3fix", &enabled, sizeof enabled) && enabled == 1) ||
+                        (PE_parse_boot_argn("nvrmloqs3", &enabled, sizeof enabled) && enabled == 1);
+    if (!hasArg || !fPCI)
+        return false;
+
+    auto root = getPMRootDomain();
+    return root && root->getProperty("IOPMDeepIdleSupported") == kOSBooleanFalse;
+}
+
+bool NVRM::nvrmS3FixEnabled() const
+{
+    return nvrmS3FixRequested() && fPCI->configRead16(0x00) == 0x10de;
+}
+
+IOACPIPlatformDevice *NVRM::findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi)
+{
+    if (outGpuAcpi) *outGpuAcpi = nullptr;
+    if (!fPCI) return nullptr;
+
+    OSObject *pathObject = fPCI->copyProperty("acpi-path");
+    OSString *path = OSDynamicCast(OSString, pathObject);
+    IORegistryEntry *gpuEntry = (path && path->getCStringNoCopy())
+        ? IORegistryEntry::fromPath(path->getCStringNoCopy())
+        : nullptr;
+    OSSafeReleaseNULL(pathObject);
+
+    IOACPIPlatformDevice *gpuAcpi = OSDynamicCast(IOACPIPlatformDevice, gpuEntry);
+    if (!gpuAcpi) {
+        OSSafeReleaseNULL(gpuEntry);
+        return nullptr;
+    }
+
+    IOACPIPlatformDevice *bestMux = nullptr;
+    if (const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane")) {
+        if (OSIterator *children = gpuAcpi->getChildIterator(acpiPlane)) {
+            while (IORegistryEntry *childEntry = OSDynamicCast(IORegistryEntry, children->getNextObject())) {
+                IOACPIPlatformDevice *child = OSDynamicCast(IOACPIPlatformDevice, childEntry);
+                if (!s3HasMuxMethods(child)) continue;
+                UInt64 adr = 0;
+                const bool isInternalPanel = child->evaluateInteger("_ADR", &adr) == kIOReturnSuccess &&
+                                             ((adr & 0x0f00ULL) == 0x0400ULL);
+                if (!bestMux || isInternalPanel) {
+                    OSSafeReleaseNULL(bestMux);
+                    child->retain();
+                    bestMux = child;
+                    if (isInternalPanel) break;
+                }
+            }
+            children->release();
+        }
+    }
+
+    if (!bestMux && s3HasMuxMethods(gpuAcpi)) {
+        gpuAcpi->retain();
+        bestMux = gpuAcpi;
+    }
+
+    if (outGpuAcpi) {
+        *outGpuAcpi = gpuAcpi;
+    } else {
+        gpuAcpi->release();
+    }
+    return bestMux;
+}
+
+void NVRM::clearS3PanelState()
+{
+    OSSafeReleaseNULL(fS3PanelState.muxDevice);
+    OSSafeReleaseNULL(fS3PanelState.gpuAcpi);
+    fS3PanelState = {};
+}
+
+void NVRM::saveS3PanelState()
+{
+    clearS3PanelState();
+    if (!nvrmS3FixEnabled())
+        return;
+
+    IOACPIPlatformDevice *gpuAcpi = nullptr;
+    IOACPIPlatformDevice *mux = findPanelMuxDevice(&gpuAcpi);
+    if (!mux) {
+        OSSafeReleaseNULL(gpuAcpi);
+        LOG("S3 wake: no ACPI eDP MUX found (dGPU-only / desktop mode)");
+        return;
+    }
+
+    S3PanelState state;
+    if (gpuAcpi && gpuAcpi->validateObject("DMMP") == kIOReturnSuccess) {
+        if (gpuAcpi->evaluateInteger("DMMP", &state.muxPad) == kIOReturnSuccess && state.muxPad != 0)
+            state.hasMuxPad = true;
+        else {
+            OSSafeReleaseNULL(gpuAcpi);
+            mux->release();
+            return;
+        }
+    }
+    if (gpuAcpi && gpuAcpi->validateObject("DLRP") == kIOReturnSuccess &&
+        gpuAcpi->evaluateInteger("DLRP", &state.resetPad) == kIOReturnSuccess && state.resetPad != 0) {
+        state.hasResetPad = true;
+    }
+
+    if (s3PanelMethod(mux, "MXDM", 0, &state.mode) != kIOReturnSuccess ||
+        s3PanelMethod(mux, "MXDS", 0, &state.route) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(gpuAcpi);
+        mux->release();
+        return;
+    }
+    if ((!state.hasResetPad || !state.hasMuxPad || state.resetPad != state.muxPad) &&
+        mux->validateObject("LRST") == kIOReturnSuccess &&
+        s3PanelMethod(mux, "LRST", 0, &state.reset) == kIOReturnSuccess && state.reset <= 2) {
+        state.hasResetMethod = true;
+    }
+    state.gpuAcpi = gpuAcpi;
+    state.muxDevice = mux;
+    fS3PanelState = state;
+    LOG("S3 eDP before sleep: mode %u route %u reset %u", fS3PanelState.mode,
+        fS3PanelState.route, fS3PanelState.reset);
+}
+
+void NVRM::restoreS3PanelState()
+{
+    const S3PanelState saved = fS3PanelState;
+    fS3PanelState = {};
+    IOACPIPlatformDevice *gpuAcpi = saved.gpuAcpi;
+    IOACPIPlatformDevice *mux = saved.muxDevice;
+    if (!mux) {
+        OSSafeReleaseNULL(gpuAcpi);
+        return;
+    }
+
+    // MXDM 2 is discrete-only; MXDS 2 routes the internal panel to NVIDIA.
+    if (saved.mode == 2 && saved.route == 2) {
+        UInt32 curMode = 0, curRoute = 0, curMuxPad = 0, curResetPad = 0;
+        bool muxPadOk = true;
+        if (saved.hasMuxPad) {
+            muxPadOk = gpuAcpi && gpuAcpi->evaluateInteger("DMMP", &curMuxPad) == kIOReturnSuccess &&
+                       curMuxPad == saved.muxPad;
+        }
+        bool resetPadOk = true;
+        if (saved.hasResetPad) {
+            resetPadOk = gpuAcpi && gpuAcpi->evaluateInteger("DLRP", &curResetPad) == kIOReturnSuccess &&
+                         curResetPad == saved.resetPad && (!saved.hasMuxPad || curResetPad != curMuxPad);
+        }
+        if (muxPadOk &&
+            s3PanelMethod(mux, "MXDM", 0, &curMode) == kIOReturnSuccess &&
+            s3PanelMethod(mux, "MXDS", 0, &curRoute) == kIOReturnSuccess &&
+            curMode == saved.mode) {
+            UInt32 curReset = 0;
+            if (saved.hasResetMethod)
+                (void)s3PanelMethod(mux, "LRST", 0, &curReset);
+            LOG("S3 eDP after wake: mode %u route %u reset %u", curMode, curRoute, curReset);
+
+            if (curRoute == 1) {
+                static constexpr UInt32 candidates[] = {0x11, 0x12, 2};
+                IOReturn lastStatus = kIOReturnSuccess;
+                for (UInt32 arg : candidates) {
+                    UInt32 out = 0;
+                    lastStatus = s3PanelMethod(mux, "MXDS", arg, &out);
+                    curRoute = 0;
+                    if (lastStatus == kIOReturnSuccess)
+                        (void)s3PanelMethod(mux, "MXDS", 0, &curRoute);
+                    if (curRoute == 2) break;
+                }
+                LOG("S3 eDP discrete route restore: 0x%x, route %u", lastStatus, curRoute);
+            }
+
+            if (curRoute == 2 && resetPadOk && saved.hasResetMethod && saved.reset == 2 && curReset == 1) {
+                const IOReturn status = s3PanelMethod(mux, "LRST", saved.reset, nullptr);
+                UInt32 restored = 0;
+                if (status == kIOReturnSuccess)
+                    (void)s3PanelMethod(mux, "LRST", 0, &restored);
+                LOG("S3 eDP link reset state restore: 0x%x, state %u", status, restored);
+            }
+        }
+    }
+    OSSafeReleaseNULL(gpuAcpi);
+    mux->release();
+}
+
 // Linux order (nvidia_suspend): NVKMS first, while the GPU still serves the core channel, then RM standby. RM saves
 // what it must keep from VRAM to system memory and unloads GSP-RM; the GPU then loses power with the slot.
 bool NVRM::gpuSuspend(bool runtime)
@@ -2387,6 +2610,7 @@ bool NVRM::gpuSuspend(bool runtime)
     uint64_t t0 = mach_absolute_time();
     fPmCycles++;
     nvrm_power_suspend(fPower);  // drain before closing the RM PM gate
+    if (!runtime) saveS3PanelState();
     OSCompareAndSwap(kGpuPmRunning, kGpuPmSuspended, &fGpuPm);
     setProperty("nvrm-pm", "suspended");
     LOG("sleep #%u: suspending the GPU (NVKMS, then RM standby)", fPmCycles);
@@ -2423,19 +2647,29 @@ bool NVRM::gpuSuspend(bool runtime)
     LOG("sleep #%u: user channels stopped -> 0x%x; rm_power_management(STANDBY) -> 0x%x in %llu ms%s", fPmCycles,
         (unsigned)cst, (unsigned)st, ns / 1000000ULL, st == NV_OK ? "" : " - resume will still be tried, as on Linux");
     nv_xnu_pm_drop_owner();
-    if (runtime && st != NV_OK) gpuResume();
+    if (runtime && st != NV_OK) gpuResume(true);
     return cst == NV_OK && st == NV_OK;
 }
 
 // The slot is powered again and IOPCIFamily restored the config space it shadowed. Put back what it does not know
 // (the resized BAR1 and the root port window placeLargeBar1 set), check the GPU answers, then RM resume (GSP boots
 // again through FSP) and NVKMS resume. The framebuffers re-light their heads when told the GPU is back.
-bool NVRM::gpuResume()
+bool NVRM::gpuResume(bool runtime)
 {
     uint64_t t0 = mach_absolute_time();
     LOG("wake #%u: resuming the GPU", fPmCycles);
     nv_xnu_pm_take();
     bool ok = pciRestoreAfterWake() && gpuAnswers();
+    const bool s3Wake = !runtime && nvrmS3FixRequested();
+    if (!ok && s3Wake) {
+        for (unsigned attempt = 1; attempt <= 10 && !ok; attempt++) {
+            IOSleep(50);
+            ok = pciRestoreAfterWake() && gpuAnswers();
+        }
+        if (ok) LOG("S3 wake: GPU recovered after PCIe link settle delay");
+    }
+    if (ok && s3Wake) restoreS3PanelState();
+    else clearS3PanelState();
     if (ok && fIntSrc) fIntSrc->enable();
     NV_STATUS st = ok ? rm_power_management(NULL, &fNv, NV_PM_ACTION_RESUME) : NV_ERR_GPU_IS_LOST;
     ok = st == NV_OK;
@@ -2450,7 +2684,7 @@ bool NVRM::gpuResume()
     LOG("wake #%u: rm_power_management(RESUME) -> 0x%x, user channels restarted -> 0x%x, %llu ms - %s", fPmCycles,
         (unsigned)st, (unsigned)cst, ns / 1000000ULL,
         ok ? "GPU running, telling the framebuffers" : "GPU LOST: NVKMS refuses all display work until a restart");
-    notifyFramebuffers(ok ? 1 : 2);
+    notifyFramebuffers(ok ? 1 : 2, ok && s3Wake);
     return ok;
 }
 
@@ -2524,7 +2758,7 @@ nv_rtd3_ops NVRM::rtd3Ops()
         [](void *) { return 0; }, // Framebuffers hold demands just like RM clients.
         [](void *ctx) { return int(static_cast<NVRM *>(ctx)->rtd3HasClients()); },
         [](void *ctx) { return int(static_cast<NVRM *>(ctx)->gpuSuspend(true)); },
-        [](void *ctx) { return int(static_cast<NVRM *>(ctx)->gpuResume()); },
+        [](void *ctx) { return int(static_cast<NVRM *>(ctx)->gpuResume(true)); },
         [](void *ctx) { return int(static_cast<NVRM *>(ctx)->rtd3Resource("_OFF")); },
         [](void *ctx) { return int(static_cast<NVRM *>(ctx)->rtd3Resource("_ON")); },
     };
@@ -2719,7 +2953,7 @@ bool NVRM::gpuAnswers()
 }
 
 // state 0: the GPU goes to standby (NVKMS turns every head off); 1: resumed, re-light; 2: lost.
-void NVRM::notifyFramebuffers(uintptr_t state)
+void NVRM::notifyFramebuffers(uintptr_t state, bool s3Wake)
 {
     const OSSymbol *fn = OSSymbol::withCString("NVRMGpuPower");
     OSIterator *nubs = getChildIterator(gIOServicePlane);
@@ -2731,7 +2965,8 @@ void NVRM::notifyFramebuffers(uintptr_t state)
         while (fbs) {
             IOService *fb = OSDynamicCast(IOService, fbs->getNextObject());
             if (!fb) break;
-            if (fb->callPlatformFunction(fn, false, (void *)state, NULL, NULL, NULL) == kIOReturnSuccess) told++;
+            void *s3WakeParam = state == 1 && s3Wake ? (void *)1 : nullptr;
+            if (fb->callPlatformFunction(fn, false, (void *)state, s3WakeParam, NULL, NULL) == kIOReturnSuccess) told++;
         }
         OSSafeReleaseNULL(fbs);
     }

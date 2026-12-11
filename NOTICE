@@ -68,3 +68,7 @@ Local AI     Hackintosh-cuda by GeekAudio (https://github.com/GeekAudio),
              This driver does not redistribute Hackintosh-cuda; the optional package/ai_install.sh
              helper downloads releases from the author's GitHub releases on request and verifies
              GitHub's published SHA-256 digest.
+
+S3 eDP wake recovery includes work by Anh Tài (xnpty), from S3-eDP-Wake-Fix
+commit 55348bbeaddba50045cdd44acd5e268aa320863c, under the PolyForm Noncommercial
+License 1.0.0. See https://github.com/xnpty/S3-eDP-Wake-Fix.
