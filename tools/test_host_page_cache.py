@@ -14,6 +14,7 @@ source = (ROOT / 'plugin/nvmtl_vk.c').read_text()
 methods = '\n'.join(method(source, name) for name in [
     'static void nvmtl_host_pages_cap_init(', 'static uint64_t nvmtl_host_pages_cap(',
     'static bool nvmtl_host_pages_reserve(', 'void nvmtl_vk_host_pages_drop(',
+    'static int nvmtl_hp_share_on(', 'static void nvmtl_hp_expire(', 'static int nvmtl_hp_lease(',
     'static nvk_buffer *nvmtl_host_pages(', 'static void nvmtl_host_pages_done('])
 fixture = r'''
 #include <assert.h>
@@ -25,7 +26,14 @@ fixture = r'''
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
+#include "nvmtl_import_cache.h"
 typedef struct { void *buf,*map; size_t size; } nvk_buffer;
+static void nvlog(const char *fmt,...) { (void)fmt; }
+static nvmtl_ic g_hp_ic;
+static pthread_mutex_t g_hp_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread struct { int set; uint32_t sid; uint64_t cookie; } t_hp_key;
+static __thread void *t_hp_leased;
 static _Atomic uint64_t g_host_pages_kept;
 static uint64_t g_host_pages_cap;
 static _Atomic unsigned imports, drops;
