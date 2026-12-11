@@ -309,16 +309,16 @@ int main(int argc, char **argv) {
             @"same-backing-stencil-view", NO, nil, NULL);
 
         CaseOptions mismatchedMip = { .stencilLevel = 1 };
-        BOOL sameObjectMipRefused = runCase(device, queue, combined, combined,
+        BOOL sameObjectMipDepthOnly = runCase(device, queue, combined, combined,
             MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth32Float_Stencil8,
-            @"same-texture-mismatched-mip", YES, @"not representable by NVK's shared", &mismatchedMip);
+            @"same-texture-mismatched-mip", NO, nil, &mismatchedMip);
 
         id<MTLTexture> array = makeArrayTexture(device, MTLPixelFormatDepth32Float_Stencil8, 4, 4, 2, MTLTextureType2DArray);
         require(array != nil, @"create two-layer combined depth/stencil texture");
         CaseOptions mismatchedSlice = { .stencilSlice = 1 };
-        BOOL sameObjectSliceRefused = runCase(device, queue, array, array,
+        BOOL sameObjectSliceDepthOnly = runCase(device, queue, array, array,
             MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth32Float_Stencil8,
-            @"same-texture-mismatched-slice", YES, @"not representable by NVK's shared", &mismatchedSlice);
+            @"same-texture-mismatched-slice", NO, nil, &mismatchedSlice);
 
         CaseOptions overflowSlice = { .depthSlice = NSUIntegerMax };
         BOOL overflowSliceRefused = runCase(device, queue, combined, combined,
@@ -351,9 +351,9 @@ int main(int argc, char **argv) {
         require(otherCombined != nil, @"create second combined depth/stencil backing");
         id<MTLTexture> otherStencilView = [otherCombined newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
         require(otherStencilView != nil, @"create stencil view of separate backing");
-        BOOL separateRefused = runCase(device, queue, combined, otherStencilView,
+        BOOL separateDepthOnly = runCase(device, queue, combined, otherStencilView,
             MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatX32_Stencil8,
-            @"separate-backing", YES, @"not representable by NVK's shared", NULL);
+            @"separate-backing", NO, nil, NULL);
 
         id<MTLTexture> multisample = makeMultisampleTexture(device, MTLPixelFormatDepth32Float_Stencil8, 4, 4, 4);
         id<MTLTexture> resolveA = makeTexture(device, MTLPixelFormatDepth32Float_Stencil8, 4, 4, NO);
@@ -387,21 +387,21 @@ int main(int argc, char **argv) {
             MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth32Float_Stencil8,
             @"stencil-only-resolve", NO, nil, &stencilOnlyResolve);
 
-        printf("summary combined=%s same-backing-view=%s same-texture-mip-refused=%s same-texture-slice-refused=%s "
+        printf("summary combined=%s same-backing-view=%s same-texture-mip-depth-only=%s same-texture-slice-depth-only=%s "
                "overflow-slice-refused=%s overflow-layers-refused=%s cube-last-face=%s cube-oob-refused=%s cube-array=%s "
-               "separate-backing-refused=%s separate-resolve-refused=%s mismatched-resolve-slice-refused=%s "
+               "separate-backing-depth-only=%s separate-resolve-refused=%s mismatched-resolve-slice-refused=%s "
                "same-backing-resolve-view=%s "
                "depth-only-resolve=%s stencil-only-resolve-readback=%s\n",
                combinedPassed ? "PASS" : "FAIL", sameBackingPassed ? "PASS" : "FAIL",
-               sameObjectMipRefused ? "PASS" : "FAIL", sameObjectSliceRefused ? "PASS" : "FAIL",
+               sameObjectMipDepthOnly ? "PASS" : "FAIL", sameObjectSliceDepthOnly ? "PASS" : "FAIL",
                overflowSliceRefused ? "PASS" : "FAIL", overflowLayersRefused ? "PASS" : "FAIL",
                cubeFacePassed ? "PASS" : "FAIL", cubeOutOfRangeRefused ? "PASS" : "FAIL",
-               cubeArrayPassed ? "PASS" : "FAIL", separateRefused ? "PASS" : "FAIL", separateResolveRefused ? "PASS" : "FAIL",
+               cubeArrayPassed ? "PASS" : "FAIL", separateDepthOnly ? "PASS" : "FAIL", separateResolveRefused ? "PASS" : "FAIL",
                mismatchedResolveSliceRefused ? "PASS" : "FAIL", sharedResolveViewPassed ? "PASS" : "FAIL",
                depthOnlyResolvePassed ? "PASS" : "FAIL", stencilOnlyResolvePassed ? "PASS" : "FAIL");
-        return combinedPassed && sameBackingPassed && sameObjectMipRefused && sameObjectSliceRefused &&
+        return combinedPassed && sameBackingPassed && sameObjectMipDepthOnly && sameObjectSliceDepthOnly &&
             overflowSliceRefused && overflowLayersRefused && cubeFacePassed && cubeOutOfRangeRefused && cubeArrayPassed &&
-            separateRefused && separateResolveRefused && mismatchedResolveSliceRefused &&
+            separateDepthOnly && separateResolveRefused && mismatchedResolveSliceRefused &&
             sharedResolveViewPassed &&
             depthOnlyResolvePassed && stencilOnlyResolvePassed ? 0 : 1;
     }
