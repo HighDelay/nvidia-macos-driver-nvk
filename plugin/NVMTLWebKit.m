@@ -22,6 +22,8 @@ static const void *nvmtl_webkit_video_key;
 // changing compositing, WebGL, codec selection or GPU-process isolation.
 static id nvmtl_webkit_filter_feature;
 static const void *nvmtl_webkit_filter_key;
+static id nvmtl_webkit_vp9_feature;
+static const void *nvmtl_webkit_vp9_key;
 static void (*nvmtl_webkit_set_ephemeral_bool)(const void *, bool, const void *);
 static uint64_t (*nvmtl_webkit_type_id)(const void *);
 static uint64_t nvmtl_webkit_preferences_type_id;
@@ -55,6 +57,9 @@ static void nvmtl_webkit_apply(id preferences) {
     if (nvmtl_webkit_filter_feature &&
         ((BOOL (*)(id, SEL, id))objc_msgSend)(preferences, enabled, nvmtl_webkit_filter_feature))
         nvmtl_webkit_set_ephemeral_bool(ref, false, nvmtl_webkit_filter_key);
+    if (nvmtl_webkit_vp9_feature &&
+        !((BOOL (*)(id, SEL, id))objc_msgSend)(preferences, enabled, nvmtl_webkit_vp9_feature))
+        nvmtl_webkit_set_ephemeral_bool(ref, true, nvmtl_webkit_vp9_key);
 }
 
 static id nvmtl_webkit_preferences(id configuration, SEL selector) {
@@ -85,9 +90,16 @@ static void nvmtl_webkit_install_on_main(void) {
     if (nvmtl_webkit_preferences_class) return;
     const char *videoOption = getenv("NVMTL_WEBKIT_STABLE_VIDEO");
     const char *filterOption = getenv("NVMTL_WEBKIT_FILTERS");
+    const char *nvdecOption = getenv("NVMTL_WEBKIT_NVDEC");
+    const char *nvencvtOption = getenv("NVMTL_NVENCVT");
+    const char *vp9Option = getenv("NVMTL_WEBKIT_VP9");
     BOOL video = !videoOption || strcmp(videoOption, "0");
     BOOL filters = !filterOption || strcmp(filterOption, "0");
-    if (!video && !filters) return;
+    BOOL vp9 = nvdecOption && !strcmp(nvdecOption, "1") &&
+        !getenv("NVMTL_NO_NVDEC") &&
+        nvencvtOption && *nvencvtOption && strcmp(nvencvtOption, "0") &&
+        (!vp9Option || strcmp(vp9Option, "0"));
+    if (!video && !filters && !vp9) return;
     Class preferences = objc_getClass("WKPreferences"), configuration = objc_getClass("WKWebViewConfiguration");
     Class webView = objc_getClass("WKWebView"), appClass = objc_getClass("NSApplication");
     SEL features = sel_registerName("_features"), getter = sel_registerName("preferences");
@@ -100,7 +112,7 @@ static void nvmtl_webkit_install_on_main(void) {
         !nvmtl_webkit_signature(getMethod, @encode(id), @[]) ||
         !nvmtl_webkit_signature(setMethod, @encode(void), @[@"@"])) return;
 
-    id feature = nil, filterFeature = nil;
+    id feature = nil, filterFeature = nil, vp9Feature = nil;
     for (id candidate in ((id (*)(id, SEL))objc_msgSend)(preferences, features)) {
         if (!nvmtl_webkit_signature(class_getInstanceMethod([candidate class], sel_registerName("key")), @encode(id), @[])) continue;
         id key = ((id (*)(id, SEL))objc_msgSend)(candidate, sel_registerName("key"));
@@ -109,8 +121,10 @@ static void nvmtl_webkit_install_on_main(void) {
             feature = candidate;
         if (filters && [key isEqualToString:@"GraphicsContextFiltersEnabled"])
             filterFeature = candidate;
+        if (vp9 && [key isEqualToString:@"SWVPDecodersAlwaysEnabled"])
+            vp9Feature = candidate;
     }
-    if (!feature && !filterFeature) return; // An older or changed WebKit keeps its own behavior.
+    if (!feature && !filterFeature && !vp9Feature) return;
 
     const char *path = class_getImageName(preferences);
     void *webkit = path ? dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD) : NULL;
@@ -123,9 +137,11 @@ static void nvmtl_webkit_install_on_main(void) {
     if (!setBool || !makeString || !typeID || !preferencesTypeID || !release) { dlclose(webkit); return; }
     const void *key = feature ? makeString("MediaSourcePrefersDecompressionSession") : NULL;
     const void *filterKey = filterFeature ? makeString("GraphicsContextFiltersEnabled") : NULL;
-    if ((feature && !key) || (filterFeature && !filterKey)) {
+    const void *vp9Key = vp9Feature ? makeString("SWVPDecodersAlwaysEnabled") : NULL;
+    if ((feature && !key) || (filterFeature && !filterKey) || (vp9Feature && !vp9Key)) {
         if (key) release(key);
         if (filterKey) release(filterKey);
+        if (vp9Key) release(vp9Key);
         dlclose(webkit);
         return;
     }
@@ -135,6 +151,7 @@ static void nvmtl_webkit_install_on_main(void) {
         !dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE)) {
         if (key) release(key);
         if (filterKey) release(filterKey);
+        if (vp9Key) release(vp9Key);
         dlclose(webkit);
         return;
     }
@@ -143,6 +160,8 @@ static void nvmtl_webkit_install_on_main(void) {
     nvmtl_webkit_video_key = key;
     nvmtl_webkit_filter_feature = filterFeature;
     nvmtl_webkit_filter_key = filterKey;
+    nvmtl_webkit_vp9_feature = vp9Feature;
+    nvmtl_webkit_vp9_key = vp9Key;
     nvmtl_webkit_set_ephemeral_bool = setBool;
     nvmtl_webkit_type_id = typeID;
     nvmtl_webkit_preferences_type_id = preferencesTypeID();
@@ -161,6 +180,8 @@ static void nvmtl_webkit_install_on_main(void) {
         nvlog("Safari video: retaining MediaSource decoder/frames through visibility changes; codec registration unchanged");
     if (filterFeature)
         nvlog("Safari filters: using WebKit software CSS/SVG filters; GPU-process isolation unchanged");
+    if (vp9Feature)
+        nvlog("Safari video: enabling WebKit VP9 discovery for hardware NVDEC playback");
 }
 
 static void nvmtl_webkit_install(void) {
