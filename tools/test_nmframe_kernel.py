@@ -104,22 +104,7 @@ frame_trace_slots = fb[slot_start:slot_end]
 writer_harness = r'''#include <cassert>
 #include <cstdint>
 #include <cstdio>
-#define NVRM_SS_PLANE_GPU_GROUP 0x40000000u
-#define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 27u
-#define NVRM_SS_PLANE_GPU_GROUP_OP_MASK 0x38000000u
-#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT 1u
-#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK 0x07fffffeu
-#define NVRM_SS_PLANE_GPU_GROUP_PROBE 0u
-#define NVRM_SS_PLANE_GPU_GROUP_BEGIN 1u
-#define NVRM_SS_PLANE_GPU_GROUP_JOIN 2u
-#define NVRM_SS_PLANE_GPU_GROUP_READY 3u
-#define NVRM_SS_PLANE_GPU_GROUP_PUBLISH 4u
-#define NVRM_SS_PLANE_GPU_GROUP_ABORT 5u
-#define NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE 0x004e4d46u
-#define NVRM_SS_PLANE_GPU_GROUP_CAPABILITY 0x4e4d4632u
-#define NVRM_SS_PLANE_GPU_MARK 0x80000000u
-#define NVRM_SS_PLANE_GPU_MARK_TRACE 0x20000000u
-#define NVRM_SS_OFF 0x80000002u
+#include "nvrm_surfshare_abi.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -171,6 +156,8 @@ static void IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, un
     }
     IOLockLock(lock);
 }
+static bool nvSurfMarkUntraced(unsigned, bool) { return false; }
+static uint64_t nvSurfStaleDeadline() { return writerClock + 2000000000ull; }
 static bool nvSurfTraceIdentitySafe(unsigned) { return true; }  // the real predicate is exercised in test_surface_mark_dispatch.py
 static unsigned fakeSurfacePending[128] = {};
 static unsigned fakePendingMarks, fakeReadyMarks;
@@ -189,7 +176,6 @@ static void nvSurfMark(unsigned id, bool pending) {
 }
 #include "nvrm_caller_policy.h"
 static uint32_t kauth_getuid() { return kNvWindowServerUid; }
-struct NVRMSurfShareEsc { unsigned surfaceID = 0; unsigned plane = 0; };
 static int proc_selfname(char *name, size_t size) {
     std::strncpy(name, "WindowServer", size);
     if (size) name[size - 1] = '\0';
@@ -216,8 +202,8 @@ static unsigned writer_mark(unsigned id, bool pending, bool traced) {
     return nvSurfWriterMark(id, pending, traced, &markPending, &markReady);
 }
 static unsigned copy_group_step(unsigned id, unsigned op, unsigned cookie = 0) {
-    NVRMSurfShareEsc request{id, NVRM_SS_PLANE_GPU_GROUP | (op << NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) |
-        (cookie << NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT) | (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN ? 1u : 0u)};
+    NVRMSurfShareEsc request{}; request.surfaceID = id; request.plane = NVRM_SS_PLANE_GPU_GROUP | (op << NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) |
+        (cookie << NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT) | (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN ? 1u : 0u);
     return nvSurfGpuEscape(&request);
 }
 static unsigned awaitedCopyWriter;
