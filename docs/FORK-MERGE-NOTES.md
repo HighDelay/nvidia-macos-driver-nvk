@@ -1,5 +1,12 @@
 # Retained fork changes for upstream merges
 
+## Upstream main c14b4fed sync (v3.4-nvk)
+
+HighDelay tagged v3.4-nvk at c14b4fed, which adds only a README section
+pointing to the separate NVControl app (native control panel and menu-bar GPU
+monitor). No driver source, packaging input or binary changes; the GeekAudio
+package contents built from 354123f2 remain valid.
+
 ## Upstream main 354123f2 sync
 
 HighDelay 354123f2 adds nvconv convolution candidates: vectorized FP32
