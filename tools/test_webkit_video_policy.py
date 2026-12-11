@@ -51,19 +51,21 @@ static void set(id prefs,id f,BOOL value) {
 - (id)preferences { return @1; }
 @end
 int main(int argc,char **argv) { @autoreleasepool {
- assert(argc==4); [NSApplication sharedApplication];
- BOOL video=atoi(argv[2]),filters=atoi(argv[3]);
+ assert(argc==5); [NSApplication sharedApplication];
+ BOOL video=atoi(argv[2]),filters=atoi(argv[3]),vp9=atoi(argv[4]);
  id mode=feature(@"MediaSourcePrefersDecompressionSession");
  id filterMode=feature(@"GraphicsContextFiltersEnabled");
+ id vp9Mode=feature(@"SWVPDecodersAlwaysEnabled");
  id protectedMode=feature(@"VideoRendererUseDecompressionSessionForProtected");
- assert(mode&&filterMode&&protectedMode);
+ assert(mode&&filterMode&&vp9Mode&&protectedMode);
  WKWebViewConfiguration *before=[WKWebViewConfiguration new];
- BOOL nativeVideo=enabled(before.preferences,mode),nativeFilters=enabled(before.preferences,filterMode);
+ BOOL nativeVideo=enabled(before.preferences,mode),nativeFilters=enabled(before.preferences,filterMode),nativeVp9=enabled(before.preferences,vp9Mode);
  NSArray *unchangedKeys=@[@"UseGPUProcessForWebGLEnabled",@"UseGPUProcessForCanvasRenderingEnabled",@"UseGPUProcessForDOMRenderingEnabled",@"WebGLEnabled",@"AcceleratedFiltersEnabled"];
  NSMutableArray *unchangedValues=[NSMutableArray new];
  for(NSString *key in unchangedKeys){id f=feature(key);assert(f);[unchangedValues addObject:@(enabled(before.preferences,f))];}
  set(before.preferences,mode,NO);
  set(before.preferences,filterMode,YES);
+ set(before.preferences,vp9Mode,NO);
  BOOL originalProtected=enabled(before.preferences,protectedMode);
  before.preferences.minimumFontSize=17;
  WKWebView *view=[[WKWebView alloc]initWithFrame:NSMakeRect(0,0,320,200) configuration:before];
@@ -93,6 +95,8 @@ int main(int argc,char **argv) { @autoreleasepool {
  assert(enabled(view.configuration.preferences,mode)==video);
  assert(enabled(before.preferences,filterMode)==!filters);
  assert(enabled(view.configuration.preferences,filterMode)==!filters);
+ assert(enabled(before.preferences,vp9Mode)==vp9);
+ assert(enabled(view.configuration.preferences,vp9Mode)==vp9);
  assert(before.preferences==view.configuration.preferences);
  assert(enabled(before.preferences,protectedMode)==originalProtected);
  assert(before.preferences.minimumFontSize==17);
@@ -100,17 +104,21 @@ int main(int argc,char **argv) { @autoreleasepool {
  WKWebViewConfiguration *after=[WKWebViewConfiguration new];
  assert(enabled(after.preferences,mode)==(video?YES:nativeVideo));
  assert(enabled(after.preferences,filterMode)==(filters?NO:nativeFilters));
+ assert(enabled(after.preferences,vp9Mode)==(vp9?YES:nativeVp9));
  WKPreferences *replacement=[WKPreferences new];
  set(replacement,mode,NO);replacement.minimumFontSize=23;
  set(replacement,filterMode,YES);
+ set(replacement,vp9Mode,NO);
  after.preferences=replacement;
  assert(enabled(replacement,mode)==video && after.preferences==replacement);
  assert(enabled(replacement,filterMode)==!filters);
+ assert(enabled(replacement,vp9Mode)==vp9);
  assert(after.preferences.minimumFontSize==23);
  assert(enabled(replacement,protectedMode)==originalProtected);
  ((void(*)(id,SEL,id))objc_msgSend)(after,@selector(setPreferences:),nil); // Preserve WebKit's lazy creation contract.
  assert(enabled(after.preferences,mode)==(video?YES:nativeVideo));
  assert(enabled(after.preferences,filterMode)==(filters?NO:nativeFilters));
+ assert(enabled(after.preferences,vp9Mode)==(vp9?YES:nativeVp9));
  assert([[[NMUnrelatedConfiguration new]preferences]isEqual:@1]);
 
  // Named C-API preferences normally autosave setters. The adapter must use
@@ -128,6 +136,7 @@ int main(int argc,char **argv) { @autoreleasepool {
  after.preferences=named;
  assert(enabled(after.preferences,mode)==(video?YES:nativeVideo));
  assert(enabled(after.preferences,filterMode)==(filters?NO:nativeFilters));
+ assert(enabled(after.preferences,vp9Mode)==(vp9?YES:nativeVp9));
  assert([namedBefore isEqual:[[NSUserDefaults standardUserDefaults]dictionaryRepresentation]]);
  for(NSUInteger i=0;i<unchangedKeys.count;i++){
   id f=feature(unchangedKeys[i]);BOOL expected=[unchangedValues[i]boolValue];
@@ -139,9 +148,10 @@ int main(int argc,char **argv) { @autoreleasepool {
  [window close];
  // Runtime methods still point into this image after the caller closes it.
  dlclose(library);
- assert(enabled([WKWebViewConfiguration new].preferences,mode)==(video?YES:nativeVideo));
+  assert(enabled([WKWebViewConfiguration new].preferences,mode)==(video?YES:nativeVideo));
  assert(enabled([WKWebViewConfiguration new].preferences,filterMode)==(filters?NO:nativeFilters));
- printf("PASS: video=%d filters=%d; API signatures, Safari-only identity, live/new/copied/nil/replaced preferences, idempotency, protected-content flag, WebGL/GPU-process settings, independent opt-outs, unrelated classes, ephemeral named preferences and pinned hook lifetime\n",video,filters);
+ assert(enabled([WKWebViewConfiguration new].preferences,vp9Mode)==(vp9?YES:nativeVp9));
+ printf("PASS: video=%d filters=%d vp9=%d; API signatures, Safari-only identity, live/new/copied/nil/replaced preferences, idempotency, protected-content flag, WebGL/GPU-process settings, independent opt-outs, unrelated classes, ephemeral named preferences and pinned hook lifetime\n",video,filters,vp9);
 }return 0;}
 '''
 
@@ -158,13 +168,16 @@ with tempfile.TemporaryDirectory(prefix="nvmtl-webkit-policy-") as directory:
     subprocess.run(common + [str(root / "probe.m"), "-framework", "Cocoa", "-framework", "WebKit",
                             "-o", str(root / "probe")], check=True)
     for video, filters in [(True, True), (False, True), (True, False), (False, False)]:
-        env = dict(os.environ)
-        # The installed release driver can be loaded by AppKit before our test
-        # adapter. Keep this probe's explicit opt-outs through its env cleanup.
-        env["NVMTL_PROCESS_ENV"] = "1"
-        for name, enabled in [("NVMTL_WEBKIT_STABLE_VIDEO", video), ("NVMTL_WEBKIT_FILTERS", filters)]:
-            env.pop(name, None)
-            if not enabled:
-                env[name] = "0"
-        subprocess.run([str(root / "probe"), str(root / "adapter.dylib"), str(int(video)), str(int(filters))],
-                       env=env, check=True, timeout=45)
+        for vp9 in (True, False):
+            env = dict(os.environ)
+            # The installed release driver can be loaded by AppKit before our test
+            # adapter. Keep this probe's explicit opt-outs through its env cleanup.
+            env["NVMTL_PROCESS_ENV"] = "1"
+            for name, enabled in [("NVMTL_WEBKIT_STABLE_VIDEO", video), ("NVMTL_WEBKIT_FILTERS", filters),
+                                  ("NVMTL_WEBKIT_NVDEC", vp9), ("NVMTL_NVENCVT", vp9),
+                                  ("NVMTL_WEBKIT_VP9", vp9)]:
+                env.pop(name, None)
+                env[name] = "1" if enabled else "0"
+            subprocess.run([str(root / "probe"), str(root / "adapter.dylib"),
+                            str(int(video)), str(int(filters)), str(int(vp9))],
+                           env=env, check=True, timeout=45)
