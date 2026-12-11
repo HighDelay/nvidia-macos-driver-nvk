@@ -55,19 +55,41 @@ static void nvu_copy(void*d,const void*s,size_t n){std::memcpy(d,s,n);}
 static void clock_interval_to_deadline(unsigned ms,int,std::uint64_t*d){*d=ms;} static int kMillisecondScale=1;
 struct OSObject{int refs=1;void retain(){++refs;}void release(){--refs;}};
 class Base{public:IOReturn getAttributeForConnection(IOIndex,IOSelect,std::uintptr_t*){return 77;}};
-struct NVRMNVDAFramebuffer:OSObject,Base{
+class IOFramebuffer : public Base {
+public:
+IOReturn openResult=kIOReturnSuccess;
+IOReturn open();
+OSObject *getProperty(const char *key) {
+    return (!std::strcmp(key,"IOAccelIndex") || !std::strcmp(key,"IOAccelTypes"))
+        ? reinterpret_cast<OSObject *>(this) : nullptr;
+}
+};
+struct NVRMNVDAFramebuffer;
+class NVRMDisplayGate {
+public:
+bool valid() const { return true; }
+};
+static unsigned lateConnectionCalls=0;
+struct NVRMNVDAFramebuffer:OSObject,IOFramebuffer{
 volatile int fConnectOwed=0;
-using super=Base; bool fDpyLost=false,fHidden=false,fInternal=false,fConnectFired=false,fRotationEnabled=false; unsigned fEdidSize=0,fIndex=0; UInt8 fEdid[256]={};
+using super=Base; bool fDpyLost=false,fHidden=false,fInternal=false,fConnectFired=false,fRotationEnabled=false;
+bool fHotplugBorn=false,fHotplugStarted=false; std::uint64_t fEnableAbs=0;
+unsigned openCalls=0; unsigned fEdidSize=0,fIndex=0; UInt8 fEdid[256]={};
 volatile int fStopping=0; thread_call_t fConnectNotify=reinterpret_cast<void*>(1);
 bool fScan30=false, tenBit=false, hdr=false;
 int maxDepth() const { return tenBit ? 1 : 0; }
 bool hdrAllowed() const { return hdr; }
 struct{void(*proc)(void*,void*);void*target;void*ref;}fConnect{}; unsigned scheduled=0;std::uint64_t deadline=0;
 void scheduleCall(thread_call_t,std::uint64_t d){++scheduled;deadline=d;retain();}
+void installConnectHandler() { fConnect.proc=[](void*,void*){++lateConnectionCalls;}; }
 IOReturn getAttributeForConnection(IOIndex,IOSelect,std::uintptr_t*); IOReturn getDDCBlock(IOIndex,UInt32,IOSelect,IOOptionBits,UInt8*,IOByteCount*);
 void notifyConnectionChanged(unsigned); static void connectNotifyFire(thread_call_param_t,thread_call_param_t);
 };
 static NVRMNVDAFramebuffer *gFBs[2] = {};
+IOReturn IOFramebuffer::open(){if(openResult==kIOReturnSuccess){
+    static_cast<NVRMNVDAFramebuffer*>(this)->openCalls++;
+    static_cast<NVRMNVDAFramebuffer*>(this)->installConnectHandler();}
+    return openResult;}
 class NVRMCallReference{OSObject*p;public:explicit NVRMCallReference(OSObject*v):p(v){}~NVRMCallReference(){p->release();}};
 static int OSAddAtomic(int,volatile int*v){return *v;}
 static bool OSCompareAndSwap(int o,int n,volatile int*v){if(*v!=o)return false;*v=n;return true;}
@@ -100,10 +122,22 @@ assert(f.getDDCBlock(0,1,99,0,out,&n)==kIOReturnUnsupported);f.notifyConnectionC
 assert(f.scheduled==1&&f.deadline==500&&f.refs==2);unsigned calls=0;
 f.fConnect.proc=[](void*t,void*r){++*static_cast<unsigned*>(t);assert(r==reinterpret_cast<void*>(7));};
 f.fConnect.target=&calls;f.fConnect.ref=reinterpret_cast<void*>(7);NVRMNVDAFramebuffer::connectNotifyFire(&f,nullptr);
-assert(calls==1&&f.fConnectFired&&f.refs==1);puts("PASS: extracted production connection, DDC, scheduling, callback methods");}
+assert(calls==1&&f.fConnectFired&&f.refs==1);
+@@LATE_OPEN_CHECKS@@
+puts("PASS: extracted production connection, DDC, scheduling, callback methods");}
 '''
+late_open_checks = r'''
+NVRMNVDAFramebuffer late,primary;gFBs[0]=&primary;gFBs[1]=&late;
+late.fHotplugBorn=true;late.fHotplugStarted=true;
+NVRMNVDAFramebuffer::connectNotifyFire(&late,nullptr);
+assert(late.openCalls==1&&primary.scheduled==1&&late.scheduled==0&&!late.fConnectFired);
+NVRMNVDAFramebuffer::connectNotifyFire(&late,nullptr);
+assert(lateConnectionCalls==1&&late.fConnectFired);
+''' if 'fHotplugBorn' in callback else ''
 with tempfile.TemporaryDirectory() as td:
-    temp=pathlib.Path(td); cpp=temp/'check.cpp'; cpp.write_text(fixture+'\n'+attrs+'\n'+ddc+'\n'+notify+'\n'+callback+'\n'+checks,encoding='utf-8')
+    temp=pathlib.Path(td); cpp=temp/'check.cpp'; cpp.write_text(
+        fixture+'\n'+attrs+'\n'+ddc+'\n'+notify+'\n'+callback+'\n'+
+        checks.replace('@@LATE_OPEN_CHECKS@@',late_open_checks),encoding='utf-8')
     subprocess.run(['clang++','-std=c++17','-Wall','-Wextra',str(cpp),'-o',str(temp/'check')],check=True)
     subprocess.run([str(temp/'check')],check=True)
 print('PASS: hotplug transition path; omitted handles require successful offline query; callback and relight run outside display gate; scanout stays allocated')
@@ -123,7 +157,11 @@ using NvU64 = uint64_t;
 using IOReturn = int;
 constexpr unsigned kModeId = 1, kIOReturnSuccess = 0, kMillisecondScale = 1;
 #define FBLOG(...) ((void)0)
-struct NVRMDisplayGate { bool valid() const { return true; } };
+struct NVRMDisplayGate {
+    explicit NVRMDisplayGate(bool = true) {}
+    template<class T> explicit NVRMDisplayGate(T *) {}
+    bool valid() const { return true; }
+};
 struct NvKmsKapiDisplayMode { struct { unsigned hVisible, vVisible; } timings; };
 struct Sink { bool connected = true, internal = false, vrr = true; unsigned headMask = 3,
     handle = 21, connector = 3, edidSize = 128; unsigned char edid[128] = {}; };
@@ -141,6 +179,7 @@ struct NVRMNVDAFramebuffer {
     int fStopping=0, fNDT=3, result=0, submissions=0, publications=0;
     bool loseCompletion=false, haveMode=true;
     unsigned fW=640, fH=480, fPitch=2560, fBootW=0, fBootH=0, fBootPitch=0;
+    void *fDdcSinkLock = nullptr;
     unsigned fScalerMaxW=0, fScalerMaxH=0, fRasterMaxW=0;
     NvU64 fMemBytes=32ull<<20, fAllocSize=fMemBytes, fSize=0, fModesAllocSize=0, fBlackLutDeadline=0;
     NvKmsKapiDisplayMode fMode{}, fBootMode{}, fKmsMode{};
@@ -168,6 +207,9 @@ standby_checks = r'''
 int main() {
     NVRMNVDAFramebuffer fb;
     gFBs[1] = &fb;
+    gFBs[1] = nullptr;
+    assert(!fb.activateStandby());
+    gFBs[1] = &fb;
     gDpy[1].connected = false;
     assert(!fb.activateStandby());
     gDpy[1].connected = true;
@@ -181,8 +223,13 @@ int main() {
     assert(!fb.activateStandby() && fb.fDpyLost && !fb.fOwnsHead && gHeadsTaken == 1);
     assert(fb.fDisplay == 0 && fb.fConnector == 0 && fb.publications == 0);
     fb.result = 0;
+    assert(gDpy[1].vrr && fb.vrrAllowed());
     assert(fb.activateStandby() && fb.fOwnsHead && !fb.fDpyLost && fb.fDisplay == 21);
-    assert(fb.fBootW == 1920 && fb.fBootH == 1080 && fb.fBlackLutDeadline && fb.fVrrSupported);
+    assert(fb.fBootW == 1920);
+    assert(fb.fBootH == 1080);
+    assert(fb.fBlackLutDeadline);
+    assert(fb.fVrrSupported);
+    assert(fb.fSize == nvrmfb_scanout_bytes(fb.fW, fb.fH, fb.fPitchAlign));
     assert(fb.fAllocSize == fb.fMemBytes && fb.fScalerMaxW == 1920);
     assert(!fb.activateStandby() && fb.submissions == 2 && fb.publications == 1);
 
