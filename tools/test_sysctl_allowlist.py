@@ -25,6 +25,7 @@ WRITABLE = {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nv
             "nvrmfb_flip_latch_auto", "nvrmfb_backlight_disk",
             # Reviewed 2.7.2: the display-link switch the boot guard manages, and the Intel panel's test attach. Both root-only.
             "nvrmfb_agdc_k5", "nmintelfb_attach",
+            "nvaccel_nmframe_trace", "nvrmfb_copy_present_gpu",
             # Fork Intel-panel controls: root-only; copy/blank options default off,
             # and RAM scanout still requires an explicit lease/activation choice.
             "nvaccel_iop_memcpy", "nvaccel_iop_direct", "nvaccel_iop_blank_hold",
