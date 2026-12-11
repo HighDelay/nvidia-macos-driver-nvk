@@ -15,6 +15,13 @@ assert 'PE_parse_boot_argn("nvrmfbddc"' in fb and 'PE_parse_boot_argn("nvrmfbddc
 assert fb.index('publishDdcBus();') < fb.index('if (!super::start(provider))'), 'the bus must be published before super::start'
 assert 'isEqualTo(NVRM_DDC_FN)' in hook and 'nvrm_ddc_transfer' in hook, 'NVRM does not answer NVRMDdcTransfer'
 assert 'ddcSetPowered(ordinal != 0)' in fb, 'isPowered() is never made true'
+start_source = fb[fb.index('bool NVRMNVDAFramebuffer::start(IOService *provider)'):]
+start_source = start_source[:start_source.index('\n}\n')]
+sink_alloc = 'fDdcSinkLock = IORecursiveLockAlloc();\n    if (!fDdcSinkLock) return false;'
+assert start_source.count(sink_alloc) == 1 and fb.count('fDdcSinkLock = IORecursiveLockAlloc()') == 1
+assert start_source.index(sink_alloc) < start_source.index('kapiInit()'), 'the sink lock must exist before the first display work'
+assert fb.count('explicit NVRMDisplayGate(IORecursiveLock *gate)') == 1
+assert 'IORecursiveLockFree(fDdcSinkLock)' in fb
 direct = rm[rm.index('if (isDirectDisplayPort'):rm.index('// The display\'s DDC port')]
 assert 'displayPortI2cTransfer(nv, r)' in direct
 assert 'if (r->status != NV_ERR_NOT_SUPPORTED)' in direct

@@ -3781,6 +3781,7 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fFlipCacheLock = IOSimpleLockAlloc();
     if (!fFlipCacheLock) return false;
     fDdcSinkLock = IORecursiveLockAlloc();
+    if (!fDdcSinkLock) return false;
     struct NVRMDisplayPointers displayPtrs = {};
     displayPtrs.version = NVRM_DISPLAY_PTRS_ABI_VERSION;
     {
