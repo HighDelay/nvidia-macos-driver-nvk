@@ -49,7 +49,7 @@ struct NvKmsKapiDisplayMode{NvKmsKapiDisplayModeTimings timings;};
 struct Kms{bool allowed=true;bool validateDisplayMode(void *,unsigned,NvKmsKapiDisplayMode *){return allowed;}};
 struct NVRMNVDAFramebuffer{
  bool fRotationEnabled=true,fModeSet=true,fBootInDT=false;unsigned fIndex=0,fNDT=0,fValidateCalls=0,fValidateOk=0,fEdidHits=0;
- bool fHdrActive=false,fVrrSupported=false,fHidden=false,fConsoleCopied=false;
+ bool fStandby=false,fHdrActive=false,fVrrSupported=false,fHidden=false,fConsoleCopied=false;
  bool fTenBitEnabled=false,fDviModeValidation=false;
  IOIndex fModeDepth=0;
  IODetailedTimingInformationV2 fSurTiming{};
