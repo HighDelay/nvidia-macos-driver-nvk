@@ -13,11 +13,12 @@
 /* Opt-in NMFRAME mark: returns a bounded writer token in status; all ordinary GPU_MARK calls keep status=0. */
 #define NVRM_SS_PLANE_GPU_MARK_TRACE 0x20000000u
 /* Optional qualified writer-group protocol, interpreted only with GPU_MARK set. */
-#define NVRM_SS_PLANE_GPU_GROUP 0x40000000u
-#define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 27u
-#define NVRM_SS_PLANE_GPU_GROUP_OP_MASK 0x38000000u
+#define NVRM_SS_PLANE_GPU_GROUP 0x02000000u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 26u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_MASK 0x1c000000u
 #define NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT 1u
-#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK 0x07fffffeu
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK 0x01fffffeu
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MAX 0x00ffffffu
 #define NVRM_SS_PLANE_GPU_GROUP_PROBE 0u
 #define NVRM_SS_PLANE_GPU_GROUP_BEGIN 1u
 #define NVRM_SS_PLANE_GPU_GROUP_JOIN 2u

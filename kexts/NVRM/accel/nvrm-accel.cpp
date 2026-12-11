@@ -2114,7 +2114,7 @@ static unsigned int nvSurfWriterTokenLocked()
 static unsigned int nvSurfWriterGroupCookieLocked()
 {
     // Cookies are one-shot identities. Exhaustion fails closed instead of wrapping into a stale async request.
-    if (gSurfGroupNextCookie >= 0x03ffffffu) return 0;
+    if (gSurfGroupNextCookie >= NVRM_SS_PLANE_GPU_GROUP_COOKIE_MAX) return 0;
     return ++gSurfGroupNextCookie;
 }
 static unsigned int nvSurfWriterMark(unsigned int id, bool pending, bool traced,
