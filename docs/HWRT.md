@@ -281,6 +281,8 @@ Larger builds add as many box levels as the build requires within the device's
 advertised acceleration-structure limits. Each level uses the exact bounds saved
 by the previous level. Box links and parent links are relative to the current box.
 Builds with inactive entries or unsupported geometry fall back to software.
+Shaders that read uncommitted candidate geometry also use software traversal,
+which preserves candidate state when a shader rejects a hit.
 
 The hardware result for a hierarchical TLAS returns its one-based instance ID in
 word 4. Hierarchical BLAS leaves report a flat input index. NVK uses that index to
@@ -296,6 +298,12 @@ software traversal. The strict Vulkan benchmark passed through 16,384 triangles,
 and the standalone Proton D3D12 inline query passed at 1,024, 4,096 and 16,384
 triangles. The monitored dispatches completed without device loss, GPU recovery,
 or a WindowServer restart.
+
+The repository's Vulkan strip probe checks every triangle and the gap between
+each pair under four ray flag settings. Run `strip-n96` and `strip-n97` with
+`NVK_HWRT_QUERY=1` to check both sides of the flat-to-hierarchical transition,
+and `strip-n16384` to check a multi-level BLAS. The probe requires the
+expected hardware layouts and compares the hit and miss result words.
 
 **P1 fit the measured rows.** Capture bottom-level structures for the cases `A`, `B`, `n02` .. `n64` and the nine `poke_*`
 cases (definitions in the header of `hwrt_layout_check.py`) with the vendor driver on the Linux boot, copy the dumps into
