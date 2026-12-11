@@ -2877,7 +2877,11 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     // Optional kernel-to-kernel query. No user client selector or shared ABI change.
     if (fn && fn->isEqualTo("nvReadLinkBpc")) {
         if (!p1 || !p2 || !p3 || !p4) return kIOReturnBadArgument;
-        unsigned int bpc = nvrm_kapi_link_bpc(p1, *(unsigned int *)p2, *(unsigned int *)p3);
+        int counted = 0;
+        if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
+        const bool ready = !isInactive() && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
+        unsigned int bpc = ready ? nvrm_kapi_link_bpc(p1, *(unsigned int *)p2, *(unsigned int *)p3) : 0;
+        nv_xnu_pm_exit(counted);
         *(unsigned int *)p4 = bpc;
         return bpc ? kIOReturnSuccess : kIOReturnNotReady;
     }

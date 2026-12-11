@@ -9,6 +9,13 @@ root = Path(__file__).resolve().parents[1]
 src = (root / 'kexts/NVRM/nvrm_kapi_fields.c').read_text()
 begin = src.index('unsigned int nvrm_kapi_link_bpc(')
 readback = src[begin:src.index('\n}', begin) + 2]
+nvrm = (root / 'kexts/NVRM/NVRM.cpp').read_text()
+handler = nvrm[nvrm.index('fn->isEqualTo("nvReadLinkBpc")'):]
+handler = handler[:handler.index('NVRM_DISPLAY_PTRS_FN')]
+assert handler.index('nv_xnu_pm_try_enter(&counted)') < handler.index('nvrm_kapi_link_bpc(') < handler.index('nv_xnu_pm_exit(counted)')
+assert 'if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;' in handler
+assert 'OSAddAtomic(0, &fGpuPm) == kGpuPmRunning' in handler and 'isInactive()' in handler
+assert handler.index('ready ? nvrm_kapi_link_bpc(') < handler.index('nv_xnu_pm_exit(counted)')
 mock = r'''
 #include <assert.h>
 struct NvKmsKapiDevice { unsigned pKmsOpen, hKmsDevice, hKmsDisp; };
