@@ -67,7 +67,6 @@ public:
 class NVRMDisplayGate {
     IORecursiveLock *lock;
 public:
-    explicit NVRMDisplayGate(IORecursiveLock *gate) : lock(gate) { if (lock) IORecursiveLockLock(lock); }
     explicit NVRMDisplayGate(bool needed = true) : lock(needed ? startLock() : nullptr)
         { if (lock) IORecursiveLockLock(lock); }
     ~NVRMDisplayGate() { if (lock) IORecursiveLockUnlock(lock); }
@@ -796,7 +795,6 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IONotifier *fSleepTap = nullptr;
     volatile SInt32 fWillSleepOff = 0;
     static IOReturn sleepTap(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info);
-    IORecursiveLock *fDdcSinkLock = nullptr;
     bool fDpyLost = false;   // the connector is disconnected; re-sense after its EDID is restored
     // macOS pushes an all-black output LUT right after a display comes back; only that window is ignored so a
     // deliberate fade or blackout still applies.
@@ -1227,6 +1225,12 @@ void NVRMNVDAFramebuffer::surveyBar1()
     if (!shown) FBLOG("  BAR survey: NO structured region found in %llu MB", fBarLen >> 20);
     else        FBLOG("  BAR survey: %u structured region(s) listed above", shown);
 }
+static bool nvrmStandbyRequested()
+{
+    UInt32 enabled = 0;
+    return PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1;
+}
+
 bool NVRMNVDAFramebuffer::kapiInit()
 {
     struct NvKmsKapiAllocateDeviceParams ap = {}; ap.gpuId = fGpuId; ap.privateData = this; ap.eventCallback = eventCallback;
@@ -1377,7 +1381,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
         fSpareIndex = gNDpy > 0;
         // Tahoe opens the controller's framebuffers at boot. Publish one offline slot
         // so its first real monitor can be brought online through the same framebuffer.
-        fStandby = version_major == 25 && !gSurroundMask && gNDpy > 0 && gNDpy == gNDpyBoot &&
+        fStandby = version_major == 25 && nvrmStandbyRequested() && !gSurroundMask && gNDpy > 0 && gNDpy == gNDpyBoot &&
                    fIndex == (unsigned)gNDpy && fIndex < fNumHeads;
         if (!fStandby) return false;
         fHotplugBorn = false;
@@ -2232,8 +2236,16 @@ bool NVRMNVDAFramebuffer::activateStandby()
     fOwnsHead = true;
     fDisplay = sink.handle;
     fConnector = sink.connector;
+    const NvKmsKapiDisplayMode standbyMode = fMode, standbyKmsMode = fKmsMode;
+    const bool standbyHaveKmsMode = fHaveKmsMode;
+    fMode = mode;
+    validateInitialDviMode();
+    mode = fMode;
     const IOReturn result = switchMode(kModeId, mode, mode.timings.hVisible, mode.timings.vVisible, 0);
     if (result != kIOReturnSuccess) {
+        fMode = standbyMode;
+        fKmsMode = standbyKmsMode;
+        fHaveKmsMode = standbyHaveKmsMode;
         // A rejected transaction hasn't bound the head. An accepted
         // transaction with a lost completion keeps its surfaces pinned.
         if (!fSubmissionFaulted) {
@@ -2264,10 +2276,7 @@ bool NVRMNVDAFramebuffer::activateStandby()
     // The standby framebuffer is about to become visible to WindowServer.
     clock_interval_to_deadline(15000, kMillisecondScale, &fBlackLutDeadline);
     takeEdid(sink.edid, sink.edidSize);
-    {
-        NVRMDisplayGate ddc(fDdcSinkLock);
-        fDpyLost = false;
-    }
+    fDpyLost = false;
     fStandby = false;
     publishTimingCaps();
     publishStartupTiming();

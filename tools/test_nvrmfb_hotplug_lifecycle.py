@@ -148,8 +148,10 @@ activation = extract(src, 'bool NVRMNVDAFramebuffer::activateStandby()')
 enable = extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController()')
 assert hotplug.index('IORecursiveLockUnlock(sl);') < hotplug.index('standby->activateStandby()')
 assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' in hotplug
-assert 'NVRMDisplayGate ddc(fDdcSinkLock);' in activation
-assert activation.index('NVRMDisplayGate ddc(fDdcSinkLock);') < activation.index('fDpyLost = false;')
+assert activation.index('validateInitialDviMode();') < activation.index('switchMode(kModeId, mode,')
+init = extract(src, 'bool NVRMNVDAFramebuffer::kapiInit()')
+assert 'fStandby = version_major == 25 && nvrmStandbyRequested() &&' in init
+assert 'PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1' in src
 if 'if (fDdcBrightness && !fDdcBrightnessGate)' in enable:
     assert enable.index('if (fDdcBrightness && !fDdcBrightnessGate)') < enable.index('if (fStandby) return kIOReturnSuccess;')
 standby_fixture = r'''
@@ -167,7 +169,7 @@ struct NVRMDisplayGate {
     template<class T> explicit NVRMDisplayGate(T *) {}
     bool valid() const { return true; }
 };
-struct NvKmsKapiDisplayMode { struct { unsigned hVisible, vVisible; } timings; };
+struct NvKmsKapiDisplayMode { struct { unsigned hVisible, vVisible, refreshRate; } timings; };
 struct Sink { bool connected = true, internal = false, vrr = true; unsigned headMask = 3,
     handle = 21, connector = 3, edidSize = 128; unsigned char edid[128] = {}; };
 static Sink gDpy[2];
@@ -184,21 +186,28 @@ struct NVRMNVDAFramebuffer {
     int fStopping=0, fNDT=3, result=0, submissions=0, publications=0;
     bool loseCompletion=false, haveMode=true;
     unsigned fW=640, fH=480, fPitch=2560, fBootW=0, fBootH=0, fBootPitch=0;
-    void *fDdcSinkLock = nullptr;
+    int dviChecks = 0;
+    unsigned dviRefresh = 0;
     unsigned fScalerMaxW=0, fScalerMaxH=0, fRasterMaxW=0;
     NvU64 fMemBytes=32ull<<20, fAllocSize=fMemBytes, fSize=0, fModesAllocSize=0, fBlackLutDeadline=0;
     NvKmsKapiDisplayMode fMode{}, fBootMode{}, fKmsMode{};
     bool rmGpuReady() const { return true; }
     bool vrrAllowed() const { return true; }
     bool selectInitialMode(unsigned, NvU64 bytes, unsigned, NvKmsKapiDisplayMode &mode) {
-        assert(bytes == fMemBytes); mode.timings = {1920,1080}; return haveMode;
+        assert(bytes == fMemBytes); mode.timings = {1920,1080,144}; return haveMode;
     }
     int switchMode(unsigned, NvKmsKapiDisplayMode mode, unsigned w, unsigned h, unsigned) {
         ++submissions;
-        assert(fDpyLost && fStandby && fOwnsHead && fHead == 1 && gHeadsTaken == 3);
+        assert(fDpyLost && fStandby && fOwnsHead && fHead == 1 && gHeadsTaken == 3 && dviChecks == submissions);
+        assert(mode.timings.refreshRate == (dviRefresh ? dviRefresh : 144u));
         if (loseCompletion) fSubmissionFaulted = true;
         if (!result) { fMode = mode; fW = w; fH = h; fPitch = w*4; }
         return result;
+    }
+    void validateInitialDviMode() {
+        ++dviChecks;
+        assert(fDisplay == 21 && fConnector == 3 && fMode.timings.hVisible == 1920);
+        if (dviRefresh) fMode.timings.refreshRate = dviRefresh;
     }
     void computeScanoutCaps(unsigned) { fScalerMaxW=7680; fScalerMaxH=4320; fAllocSize=256ull<<20; }
     void takeEdid(const unsigned char *, unsigned bytes) { assert(fDpyLost && bytes == 128); }
@@ -227,10 +236,12 @@ int main() {
     fb.result = -1;
     assert(!fb.activateStandby() && fb.fDpyLost && !fb.fOwnsHead && gHeadsTaken == 1);
     assert(fb.fDisplay == 0 && fb.fConnector == 0 && fb.publications == 0);
+    assert(fb.fMode.timings.hVisible == 0 && !fb.fHaveKmsMode);
     fb.result = 0;
+    fb.dviRefresh = 60;
     assert(gDpy[1].vrr && fb.vrrAllowed());
     assert(fb.activateStandby() && fb.fOwnsHead && !fb.fDpyLost && fb.fDisplay == 21);
-    assert(fb.fBootW == 1920);
+    assert(fb.fBootW == 1920 && fb.fMode.timings.refreshRate == 60);
     assert(fb.fBootH == 1080);
     assert(fb.fBlackLutDeadline);
     assert(fb.fVrrSupported);
