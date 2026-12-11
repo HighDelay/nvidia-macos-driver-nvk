@@ -1,0 +1,45 @@
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -51,6 +51,23 @@
+    .exportFromImportedHandleTypes = 0,
+    .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+ };
++
++static struct nvk_memory_heap *
++nvk_accounting_heap(struct nvk_physical_device *pdev,
++                    const struct nvk_device_memory *mem)
++{
++   const VkMemoryType *type = &pdev->mem_types[mem->vk.memory_type_index];
++#ifdef __APPLE__
++   if ((type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++       (mem->mem->flags & NVKMD_MEM_GART)) {
++      for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
++         if (!(pdev->mem_heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
++            return &pdev->mem_heaps[i];
++      }
++   }
++#endif
++   return &pdev->mem_heaps[type->heapIndex];
++}
+ 
+ static enum nvkmd_mem_flags
+ nvk_memory_type_flags(const VkMemoryType *type,
+@@ -371,7 +388,7 @@
+       close(fd_info->fd);
+    }
+ 
+-   struct nvk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
++   struct nvk_memory_heap *heap = nvk_accounting_heap(pdev, mem);
+    p_atomic_add(&heap->used, mem->mem->size_B);
+ 
+    *pMem = nvk_device_memory_to_handle(mem);
+@@ -397,8 +414,7 @@
+    if (!mem)
+       return;
+ 
+-   const VkMemoryType *type = &pdev->mem_types[mem->vk.memory_type_index];
+-   struct nvk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
++   struct nvk_memory_heap *heap = nvk_accounting_heap(pdev, mem);
+    p_atomic_add(&heap->used, -((int64_t)mem->mem->size_B));
+ 
+    nvkmd_mem_unref(mem->mem);
