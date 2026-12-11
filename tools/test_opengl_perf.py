@@ -54,8 +54,8 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
 }
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t hi,
         const uint64_t *mask, const uint64_t *tb, VkDescriptorSet from, const uint64_t *cm,
-        const VkDescriptorBufferInfo *uniform, uint32_t storage16_bias) {
-    (void)storage16_bias;   // the 16-bit storage offset is not modelled by this fake
+        const VkDescriptorBufferInfo *uniform, const uint32_t *storage_bias) {
+    (void)storage_bias;   // the storage offsets are not modelled by this fake
     if (uniform) assert(uniform->buffer && uniform->range && uniform->offset==0);
     allocations++; copies += from != VK_NULL_HANDLE;
     memset(copied_bindings,0,sizeof copied_bindings);
