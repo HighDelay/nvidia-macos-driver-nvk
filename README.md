@@ -1,5 +1,7 @@
 # NullMoth NVIDIA Driver for macOS — NVK fork
 
+English · [Tiếng Việt](README.vi.md) · [简体中文](README.zh-CN.md)
+
 Metal driver with native Zink OpenGL and Vulkan runtimes for **Intel macOS Sequoia 15.5+
 and Tahoe 26**, with **NVIDIA Turing or newer** GPUs (GTX 16, RTX 20–50,
 Quadro RTX). Based on [NullMoth's driver](https://github.com/nullmoth/nvidia-macos-driver).
