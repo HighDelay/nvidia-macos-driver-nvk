@@ -49,8 +49,14 @@ while [ $# -gt 0 ]; do
   esac; shift
 done
 [ -n "$DEST" ] || { echo "usage: fw_fetch.sh --dest DIR [--run FILE] [--installed DIR]" >&2; exit 2; }
-T=""
-cleanup() { [ -z "$T" ] || rm -rf "$T"; }
+T=""; cpid=""
+cleanup() {
+  if [ -n "$cpid" ]; then
+    kill "$cpid" 2>/dev/null || true
+    wait "$cpid" 2>/dev/null || true
+  fi
+  [ -z "$T" ] || rm -rf "$T"
+}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 fail() {
@@ -117,7 +123,9 @@ else
       have=$(stat -f %z "$T/driver.run" 2>/dev/null || echo 0)
       echo "   downloaded $((have / 1048576)) MB of about 550 MB"
     done
-    if wait "$cpid"; then ok=1; break; fi
+    if wait "$cpid"; then ok=1; fi
+    cpid=""
+    [ "$ok" = 0 ] || break
     echo "   the download stopped (try $i of 8); continuing it"
     [ -n "${FW_TEST_PINS:-}" ] || sleep $((i * 3))
   done
