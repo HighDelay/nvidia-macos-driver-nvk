@@ -15,7 +15,7 @@ def function(text, signature):
 trace_submit=function(objects,'void nvmtl_frame_trace_submit(')
 ahead=source[source.index('- (BOOL)nvmtlSubmitAhead'):source.index('- (BOOL)nvmtlAdvancePart')]
 idx=ahead.index('const NSUInteger submitPartIndex = _nextSubmit;')
-submit=ahead.index('const int r = nvmtl_vk_submit_begin',idx)
+submit=ahead.index('const int r = nvmtl_compositor_wait_trace_enabled()',idx)
 advance=ahead.index('_nextSubmit++;',submit)
 trace=ahead.index('nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq)',advance)
 assert idx < submit < advance < trace, 'ahead trace registry must retain the selected part index across _nextSubmit++'
@@ -31,11 +31,26 @@ fixture=r'''
 #include <stdlib.h>
 #include <time.h>
 #include <pthread.h>
-// the process is WindowServer; the kernel's answer to the marks is markAnswer (-1 = an accelerator without them, the
-// default for the first arms; 0 = taken), and every mark is logged as "id:pending"
+#include <sys/sysctl.h>
+#ifndef NVRM_SS_PLANE_GPU_GROUP
+#define NVRM_SS_PLANE_GPU_GROUP 0x40000000u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 27u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_MASK 0x38000000u
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT 1u
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK 0x07fffffeu
+#define NVRM_SS_PLANE_GPU_GROUP_PROBE 0u
+#define NVRM_SS_PLANE_GPU_GROUP_BEGIN 1u
+#define NVRM_SS_PLANE_GPU_GROUP_JOIN 2u
+#define NVRM_SS_PLANE_GPU_GROUP_READY 3u
+#define NVRM_SS_PLANE_GPU_GROUP_PUBLISH 4u
+#define NVRM_SS_PLANE_GPU_GROUP_ABORT 5u
+#define NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE 0x004e4d46u
+#define NVRM_SS_PLANE_GPU_GROUP_CAPABILITY 0x4e4d4632u
+#endif
+// the process is WindowServer; the kernel accepts the marks and every mark is logged as "id:pending"
 static const char *test_progname(void){return "WindowServer";}
 #define getprogname() test_progname()
-static int markAnswer=-1; static NSMutableArray *markLog;
+static int markAnswer=0; static NSMutableArray *markLog;
 // whether NVAccel publishes NVAccelSurfaceWait (its page-off waits for a pending surface): KERNEL_HALF=1 or 0
 static int nvmtl_vk_accel_surface_wait(void){return getenv("KERNEL_HALF")&&!strcmp(getenv("KERNEL_HALF"),"1");}
 static int nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending){if(sid&&markLog)[markLog addObject:[NSString stringWithFormat:@"%u:%d",sid,pending]];return markAnswer;}
@@ -306,4 +321,6 @@ with tempfile.TemporaryDirectory() as d:
  subprocess.run(['clang','-fobjc-arc','-framework','Foundation','-I',str(root/'plugin'),
                  '-I',str(root/'kexts/NVRM'),str(p/'test.m'),'-o',str(p/'test')],check=True)
  import os
- for half in ('1','0'): subprocess.run([str(p/'test')],check=True,env=dict(os.environ,KERNEL_HALF=half))
+ for half in ('1','0'):
+  env=dict(os.environ,KERNEL_HALF=half);env.pop('NVMTL_WS_WAIT_COMPLETION',None)
+  subprocess.run([str(p/'test')],check=True,env=env)

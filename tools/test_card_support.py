@@ -92,10 +92,17 @@ SUBMIT = r'''
 #import <Foundation/Foundation.h>
 #include <string.h>
 #include <stdio.h>
+#include <mach/mach_time.h>
 static const char *program;
 static const char *fixture_program(void) { return program; }
 #define getprogname fixture_program
 #define MTLCommandBufferStatusError 5
+static BOOL nvmtl_compositor_wait_trace_enabled(void) { return NO; }
+static uint64_t nvmtl_global_trace_id(id object) { (void)object; return 0; }
+static void nvmtl_compositor_wait_trace_cpu(uint64_t token, uint64_t entry,
+        uint64_t commit_return, uint64_t wait_end, const char *mode) {
+    (void)token; (void)entry; (void)commit_return; (void)wait_end; (void)mode;
+}
 // an NVAccel without frame marks: WindowServer keeps its own wait for each composite
 static BOOL nvmtl_ws_kernel_waits(void) { return NO; }
 static BOOL nvmtl_ws_waits_for_gpu_completion(void) {

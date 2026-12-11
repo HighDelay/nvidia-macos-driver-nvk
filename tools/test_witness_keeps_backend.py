@@ -18,7 +18,7 @@ def check(name, ok):
     fails += 0 if ok else 1
 
 
-i = src.index('int nvmtl_vk_submit_finish(nvmtl_inflight *f)')
+i = src.index('static int nvmtl_vk_submit_finish_traced(nvmtl_inflight *f, nvmtl_p010_fence_context *trace)\n{')
 fin = src[i:src.index('\n}\n', i)]
 w = fin.index('if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND)')
 wit = fin[w:fin.index('c->timing.host_after_ns', w)]
