@@ -64,6 +64,7 @@ P010_HELPERS = [
     extract_function(OBJECTS, "static void nvmtl_p010_note_queued("),
     extract_function(OBJECTS, "static nvmtl_p010_upload_result nvmtl_p010_upload_locked("),
     extract_function(OBJECTS, "static void nvmtl_p010_trace_binding("),
+    extract_function(OBJECTS, "static BOOL nvmtl_p010_async_enabled("),
     extract_function(OBJECTS, "static nvmtl_p010_upload_result nvmtl_upload_p010_binding("),
 ]
 P010_HOST_IMPORT_CAP = next(
@@ -528,6 +529,24 @@ int main(int argc, char **argv) { @autoreleasepool {
         puts("P010 surface-in CPU flag: PASS");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--async-off")) {
+        assert(!nvmtl_p010_async_enabled());
+        Surface off_surface=make_surface(); mark_pool_frame(&off_surface);
+        NVMTLTexture *off_y=make_texture(&off_surface,0,MTLPixelFormatR16Unorm,MTLTextureUsageShaderRead);
+        NVMTLTexture *off_uv=make_texture(&off_surface,1,MTLPixelFormatRG16Unorm,MTLTextureUsageShaderRead);
+        off_y->_biplanarCompanion=off_uv; off_uv->_biplanarCompanion=off_y;
+        NVMTLCommandBuffer *off_cb=[NVMTLCommandBuffer new]; reset_counts();
+        nvmtl_surface_in_for_cb(off_cb,off_y);
+        assert(direct_uploads==0 && async_uploads==0 && mapping_requests==0 && legacy_pair_uploads==1);
+        assert(off_surface.use_count==0 && marker_lookups==0);
+        Surface batch_surface=make_surface(); mark_pool_frame(&batch_surface);
+        NVMTLTexture *batch_y=make_texture(&batch_surface,0,MTLPixelFormatR16Unorm,MTLTextureUsageShaderRead);
+        reset_counts(); nvmtl_surface_in_for_cb(off_cb,batch_y);
+        assert(direct_uploads==0 && async_uploads==0 && sync_uploads==0 && [off_cb->_surfInPending containsObject:batch_y]);
+        puts("P010 async upload default off: PASS");
+        return 0;
+    }
+    assert(nvmtl_p010_async_enabled());
     assert(nvmtl_surfin_import());  // default keeps imported surface-in enabled
     // The production cache-pair helper must link only the matching P010 plane.
     Surface surface=make_surface();
@@ -856,5 +875,8 @@ with tempfile.TemporaryDirectory() as temporary:
     test_env = os.environ.copy()
     test_env.pop("NVMTL_SURFIN_UPLOAD", None)
     test_env.pop("NVMTL_SURFIN_BATCH", None)
+    test_env.pop("NVMTL_P010_ASYNC", None)
+    subprocess.run([str(executable), "--async-off"], check=True, env=test_env)
+    test_env["NVMTL_P010_ASYNC"] = "1"
     subprocess.run([str(executable)], check=True, env=test_env)
     subprocess.run([str(executable), "--cpu-gate"], check=True, env=test_env)

@@ -2127,6 +2127,7 @@ typedef enum {
 static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb, NVMTLTexture *t);
 static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t);
 static bool nvmtl_surfin_import(void);
+static BOOL nvmtl_p010_async_enabled(void);
 static pthread_once_t g_surfin_batch_once = PTHREAD_ONCE_INIT;
 static int g_surfin_batch_enabled;
 static void nvmtl_surfin_batch_init(void) {
@@ -2166,7 +2167,7 @@ static void nvmtl_surface_in_for_cb(__unsafe_unretained NVMTLCommandBuffer *cb, 
         if (r->_biplanarCompanion && nvmtl_upload_biplanar_pair(cb, r)) return;
     }
     if (cb && nvmtl_surfin_batch_on() && nvmtl_surfin_import() && !r->_surfaceLinear.img
-        && !nvmtl_p010_windowserver_texture(r) && r->_i.bw <= 1 && r->_i.bh <= 1 && r->_i.samples <= 1 && [r nvmtlSurfaceCopyable]) {
+        && !(nvmtl_p010_async_enabled() && nvmtl_p010_windowserver_texture(r)) && r->_i.bw <= 1 && r->_i.bh <= 1 && r->_i.samples <= 1 && [r nvmtlSurfaceCopyable]) {
         const uint32_t now = IOSurfaceGetSeed(r->_surf);
         const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
         if (__atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE)
@@ -3592,7 +3593,18 @@ static void nvmtl_p010_trace_binding(NVMTLCommandBuffer *cb, NVMTLTexture *textu
     nvmtl_compositor_wait_trace_p010_bind(nvmtl_global_trace_id(cb),
                                          (uint32_t)IOSurfaceGetID(texture->_surf), seed);
 }
+static BOOL nvmtl_p010_async_enabled(void) {
+    static _Atomic int state;
+    int current = atomic_load_explicit(&state, memory_order_acquire);
+    if (!current) {
+        const char *setting = getenv("NVMTL_P010_ASYNC");
+        current = setting && !strcmp(setting, "1") ? 2 : 1;
+        atomic_store_explicit(&state, current, memory_order_release);
+    }
+    return current == 2;
+}
 static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+    if (!nvmtl_p010_async_enabled()) return NVMTL_P010_UPLOAD_FALLBACK;
     NVMTLTexture *root = nvmtl_p010_binding_root(t);
     if (!cb || !root || !root->_q || !nvmtl_surfin_import()) return NVMTL_P010_UPLOAD_FALLBACK;
     NVMTLTexture *companion = root->_biplanarCompanion;
