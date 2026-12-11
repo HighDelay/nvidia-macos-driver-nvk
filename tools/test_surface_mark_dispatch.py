@@ -28,11 +28,15 @@ locked_escape = locked_escape.replace('NVRMUserClient::esc(', 'LockedClient::esc
 locked_escape = locked_escape.replace('\n{\n', '\n{\n    Gate g(fGate);\n', 1)
 mark_dispatch = method(accel, 'static IOReturn nvAccelSurfVram(')
 mark_dispatch = mark_dispatch[mark_dispatch.index('    if (p->version'):mark_dispatch.index('    // The plugin re-marks')]
-pending = accel[accel.index('static int gSurfGpuOn ='):accel.index('SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu,')]
+pending = accel[accel.index('static int gSurfGpuOn ='):accel.index('static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS\n{')]
+mark_functions = '\n'.join(method(accel, signature) for signature in (
+    'static void nvSurfMark(unsigned int id, bool pending)\n{',
+    'static bool nvSurfWaitReady(unsigned int id, bool keepPending)\n{'))
 
 fixture = r'''
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -54,7 +58,21 @@ using task_t = void *;
 enum { kIOReturnSuccess=0, kIOReturnNotAttached=1, kIOReturnNotReady=2,
        kIOReturnBadArgument=3, kIOReturnError=4, NV_OK=0, NV_TRUE=1, NV_FALSE=0,
        NV_ESC_CARD_INFO=0xc8, NV_ESC_CHECK_VERSION_STR=0xd2,
-       NV_GPU_BAR_INDEX_REGS=0, NV_GPU_BAR_INDEX_FB=1, kMillisecondScale=1, THREAD_UNINT=0 };
+       NV_GPU_BAR_INDEX_REGS=0, NV_GPU_BAR_INDEX_FB=1, kMillisecondScale=1, kMicrosecondScale=2, THREAD_UNINT=0 };
+struct sysctl_oid {};
+struct sysctl_req { int *newptr; };
+#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+static int sysctl_handle_int(sysctl_oid *, void *value, int, sysctl_req *req) {
+    if (req->newptr) *static_cast<int *>(value)=*req->newptr;
+    return 0;
+}
+static volatile SInt32 gNmFrameTraceFlips, gNmFrameTraceLines;
+static int gNmFrameTrace;
+struct IOSimpleLock { std::mutex mutex; };
+static IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock; }
+static void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
+static void IOSimpleLockLock(IOSimpleLock *l) { l->mutex.lock(); }
+static void IOSimpleLockUnlock(IOSimpleLock *l) { l->mutex.unlock(); }
 #define kprintf(...) ((void)0)
 #define nvu_memset std::memset
 struct Latch {
@@ -72,23 +90,28 @@ static thread_local unsigned gateDepth, pmDepth;
 static thread_local const char *caller="WindowServer";
 enum Role { Main, Capture, Ordinary, Completion };
 static thread_local Role role=Main;
-static IOLock familyLock, *observedGate;
+static IOLock familyLock, *observedGate, *countedLock;
+static std::atomic<unsigned> countedAcquisitions;
+static std::atomic<uint64_t> clockSkew;
 static Latch *gateAttempt, *dirtyEntered, *captureSleeping, *markEntered, *releaseMark;
 static bool blockMark;
 static IOLock *IOLockAlloc() { return new IOLock; }
 static void IOLockFree(IOLock *l) { delete l; }
 static void IOLockLock(IOLock *l) {
     if (l==observedGate && role==Ordinary && gateAttempt) gateAttempt->signal();
+    if (l==countedLock) countedAcquisitions++;
     l->mutex.lock();
 }
 static void IOLockUnlock(IOLock *l) { l->mutex.unlock(); }
 static void IOLockWakeup(IOLock *l, void *, bool) { l->cv.notify_all(); }
 static uint64_t mach_absolute_time() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::chrono::steady_clock::now().time_since_epoch()).count() + clockSkew;
 }
-static void clock_interval_to_deadline(unsigned ms, unsigned scale, uint64_t *deadline) {
-    assert(scale==kMillisecondScale); *deadline=mach_absolute_time()+uint64_t(ms)*1000000;
+static void advanceMs(unsigned ms) { clockSkew += uint64_t(ms)*1000000; }
+static void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64_t *deadline) {
+    assert(scale==kMillisecondScale || scale==kMicrosecondScale);
+    *deadline=mach_absolute_time()+uint64_t(interval)*(scale==kMillisecondScale ? 1000000 : 1000);
 }
 static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *ns) { *ns=time; }
 static void IOLockSleepDeadline(IOLock *l, void *, uint64_t deadline, unsigned) {
@@ -108,7 +131,9 @@ static void proc_selfname(char *name, int length) { std::snprintf(name, length, 
 static task_t current_task() { return reinterpret_cast<void *>(1); }
 static uint32_t kauth_getuid() { return kNvWindowServerUid; }
 static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
+static void nvSurfMark(unsigned int id, bool pending);
 @@PENDING@@
+@@MARK_FUNCTIONS@@
 @@GPU_ESCAPE@@
 static bool isPending(unsigned id) {
     IOLockLock(gSurfPendLock);
@@ -340,8 +365,13 @@ static void dispatchChecks() {
     caller="OBS"; p=request(9);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
     caller="WindowServer"; gSurfGpuOn=0;
-    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
-    gSurfGpuOn=1; assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
+    auto disabled=request(10,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&disabled,sizeof disabled) && disabled.status==NVRM_SS_OFF && !isPending(10));
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && !isPending(9));
+    gSurfGpuOn=1;
+    auto again=request(9,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&again,sizeof again) && !again.status && isPending(9));
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
     // An already-running stateless mark can finish while real clientClose
     // tears down RM/mappings. New marks after close never enter the service.
     Latch entered, released; markEntered=&entered; releaseMark=&released; blockMark=true;
@@ -392,7 +422,7 @@ int main(int argc,char **argv) {
     }
 }
 '''
-fixture = fixture.replace('@@PENDING@@', pending).replace('@@GPU_ESCAPE@@', method(accel, 'static unsigned nvSurfGpuEscape('))
+fixture = fixture.replace('@@PENDING@@', pending).replace('@@MARK_FUNCTIONS@@', mark_functions).replace('@@GPU_ESCAPE@@', method(accel, 'static unsigned nvSurfGpuEscape('))
 fixture = fixture.replace('@@MARK_DISPATCH@@', mark_dispatch)
 fixture = fixture.replace('@@PM_USE@@', method(pm, 'struct NvXnuPmUse {'))
 fixture = fixture.replace('@@MAP_SCOPE@@', method(nvrm, 'struct NvMapPendingScope {'))
