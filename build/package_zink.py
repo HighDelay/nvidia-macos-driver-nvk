@@ -54,10 +54,69 @@ def copy_file(source, destination):
     destination.chmod(source.stat().st_mode & 0o777)
 
 
-def stage_optional_audio(payload):
-    """Keep the verified upstream audio payload outside default extensions."""
+def verify_audio_build(build):
+    build = Path(build).resolve(strict=True)
+    kext = build / 'NMXAudio.kext'
+    binary = kext / 'Contents/MacOS/NMXAudio'
+    record = build / 'BUILD-INFO.txt'
+    sums = build / 'SHA256SUMS'
+    for path in (kext, record, sums):
+        if path.is_symlink() or not path.exists():
+            raise ValueError(f'NMXAudio build is missing {path.name}')
+    base_tools.validate_links(kext)
+    listed = {}
+    for line in sums.read_text().splitlines():
+        digest, _, name = line.partition('  ')
+        if not digest or not name or name in listed:
+            raise ValueError('malformed NMXAudio build checksums')
+        listed[name] = digest
+    expected = {'NMXAudio.kext/Contents/MacOS/NMXAudio': binary, 'BUILD-INFO.txt': record}
+    if set(listed) != set(expected):
+        raise ValueError('NMXAudio build checksums must cover exactly the kernel binary and BUILD-INFO.txt')
+    for name, path in expected.items():
+        if base_tools.digest(path) != listed[name]:
+            raise ValueError(f'NMXAudio build checksum mismatch: {name}')
+    fields = {}
+    for line in record.read_text().splitlines():
+        key, sep, value = line.partition(': ')
+        if sep:
+            fields[key] = value.strip()
+    info = plistlib.loads((kext / 'Contents/Info.plist').read_bytes())
+    if info.get('CFBundleIdentifier') != 'com.nullmoth.NMXAudio':
+        raise ValueError('unexpected optional audio bundle identity')
+    if fields.get('Version') != info.get('CFBundleVersion'):
+        raise ValueError('NMXAudio build record does not match the bundle version')
+    if fields.get('Kernel binary SHA-256') != base_tools.digest(binary):
+        raise ValueError('NMXAudio build record does not match the kernel binary')
+    if fields.get('Architecture') != 'x86_64':
+        raise ValueError('NMXAudio build record is not x86_64')
+    for key in ('Liberator source', 'FreeBSD sound source', 'Feature patch SHA-256'):
+        if not fields.get(key):
+            raise ValueError(f'NMXAudio build record lacks {key}')
+    run('codesign', '--verify', '--deep', '--strict', kext)
+    return kext, {
+        'source': 'kexts/NMXAudio source build',
+        'build_record_sha256': base_tools.digest(record),
+        'liberator_source': fields['Liberator source'].split()[0],
+        'freebsd_source': fields['FreeBSD sound source'].split()[0],
+        'feature_patch_sha256': fields['Feature patch SHA-256'],
+    }
+
+
+def stage_optional_audio(payload, audio_build=None):
+    """Keep the verified audio payload outside default extensions."""
     active = payload / 'Library/Extensions/NMXAudio.kext'
     optional = payload / 'Optional/NMXAudio.kext'
+    built = None
+    if audio_build is not None:
+        built_kext, built = verify_audio_build(audio_build)
+        for existing in (active, optional):
+            if existing.is_symlink() or existing.is_file():
+                existing.unlink()
+            elif existing.exists():
+                shutil.rmtree(existing)
+        optional.parent.mkdir(exist_ok=True)
+        shutil.copytree(built_kext, optional, symlinks=True)
     if not active.exists() and not optional.exists():
         return None
     if active.exists() and optional.exists():
@@ -74,9 +133,12 @@ def stage_optional_audio(payload):
         optional.parent.mkdir(exist_ok=True)
         active.rename(optional)
     shutil.copy2(ROOT/'docs/OPTIONAL-AUDIO.md', optional.parent/'Audio.md')
-    return {'bundle_version': info.get('CFBundleVersion'), 'binary_sha256': binary_hash,
-            'default_install': False, 'minimum_macos_major': 26,
-            'provenance': 'unchanged audio payload from the checksum-verified base package'}
+    identity = {'bundle_version': info.get('CFBundleVersion'), 'binary_sha256': binary_hash,
+                'default_install': False, 'minimum_macos_major': 26,
+                'provenance': 'unchanged audio payload from the checksum-verified base package'}
+    if built:
+        identity['provenance'] = built
+    return identity
 
 
 def stage_amd_panel(payload, build_dir):
@@ -125,7 +187,7 @@ def stage_amd_panel(payload, build_dir):
     }
 
 
-def stage(base, zink, output, components=None, native_gld=False, records=None, webkit_fixup_build=None):
+def stage(base, zink, output, components=None, native_gld=False, records=None, webkit_fixup_build=None, audio_build=None):
     if components is not None:
         raise ValueError("Stage matched driver components with build/stage_package.py first; arbitrary Library overlays are unsupported")
     base = base.resolve(strict=True)
@@ -202,7 +264,7 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         shutil.copy2(ROOT / 'video/INSTALL.md', payload / 'VIDEO-CODECS.md')
         shutil.copy2(ROOT / 'docs/NOTEBOOK-TGP.md', payload / 'NOTEBOOK-TGP.md')
         shutil.copy2(ROOT / 'docs/LOCAL-AI.md', payload / 'LOCAL-AI.md')
-        audio_identity = stage_optional_audio(payload)
+        audio_identity = stage_optional_audio(payload, audio_build)
         amd_panel_identity = stage_amd_panel(payload, Path(temp)/'amd-panel')
         keeper = payload/'Optional/Panel-Brightness'
         keeper.mkdir(parents=True, exist_ok=True)
@@ -463,11 +525,12 @@ def main():
     ap.add_argument('--archive', required=True, type=Path)
     ap.add_argument('--build-records', type=Path, help='New external build-record directory (default: <stage>-build-records)')
     ap.add_argument('--webkit-fixup-build', required=True, type=Path, help='Matched optional NVWebKitFixup build directory, including BUILD.json')
+    ap.add_argument('--audio-build', required=True, type=Path, help='NMXAudio build directory from kexts/NMXAudio/build.sh, with BUILD-INFO.txt and SHA256SUMS')
     ap.add_argument('--native-gld', action='store_true', default=True, help='Select native Zink OpenGL for applications (default; Intel Sequoia/Tahoe accelerators)')
     ap.add_argument('--explicit-cgl-only', action='store_false', dest='native_gld', help='Developer-only package: do not select a system GLD')
     args = ap.parse_args()
     if args.archive.exists(): raise SystemExit('Archive already exists')
-    payload = stage(args.base, args.zink, args.stage, args.components, args.native_gld, args.build_records, args.webkit_fixup_build)
+    payload = stage(args.base, args.zink, args.stage, args.components, args.native_gld, args.build_records, args.webkit_fixup_build, args.audio_build)
     args.archive.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.archive.with_name('.' + args.archive.name + '.tmp')
     try:

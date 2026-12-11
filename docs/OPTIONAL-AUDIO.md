@@ -1,12 +1,8 @@
 # Optional HD Audio (Tahoe)
 
-The complete driver package carries NMXAudio under `Optional/`. The
+The complete driver package carries NMXAudio 1.0.2 under `Optional/`. The
 installer asks separately and defaults to **No**. Skip it if your audio already
 works. This component supports PCI HD Audio controllers on macOS 26.
-
-The display audio and jack labels below need NMXAudio 1.0.2, built from
-[`kexts/NMXAudio`](../kexts/NMXAudio/README.md); check the bundled
-`Optional/NMXAudio.kext` version before relying on them.
 
 HDMI and DisplayPort playback devices appear when the connected monitor
 reports stereo audio support. macOS can adjust output volume, mute and balance

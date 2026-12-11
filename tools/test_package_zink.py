@@ -3,6 +3,7 @@
 from pathlib import Path
 import hashlib
 import json
+import shutil
 import plistlib
 import os
 import subprocess
@@ -123,10 +124,34 @@ class PackageZinkTests(unittest.TestCase):
         if args[0] == 'sw_vers': return '26.7.1\n'
         return ''
 
-    def stage(self, native_gld=False, release_dxvk=None):
+    def stage(self, native_gld=False, release_dxvk=None, audio_build=None):
         check = release_dxvk or self.dxvk_checked.append
         with patch.object(pkg, 'run', side_effect=self.fake_run), patch.object(pkg.base_tools, 'require_release_dxvk', check):
-            return pkg.stage(self.base, self.zink, self.out, native_gld=native_gld, webkit_fixup_build=self.webkit)
+            return pkg.stage(self.base, self.zink, self.out, native_gld=native_gld, webkit_fixup_build=self.webkit,
+                             audio_build=audio_build)
+
+    def audio_build(self, version='1.0.2'):
+        build=self.root/'nmxaudio-build'
+        kext=build/'NMXAudio.kext'
+        self.bundle(kext,'NMXAudio')
+        info=plistlib.loads((kext/'Contents/Info.plist').read_bytes())
+        info.update(CFBundleIdentifier='com.nullmoth.NMXAudio',CFBundleVersion=version)
+        (kext/'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+        (kext/'Contents/MacOS/NMXAudio').write_bytes(b'source-built audio '+version.encode())
+        binary=pkg.base_tools.digest(kext/'Contents/MacOS/NMXAudio')
+        (build/'BUILD-INFO.txt').write_text(
+            f'NMXAudio build\nVersion: {version}\nArchitecture: x86_64\n'
+            f'Liberator source: {"a"*40} (PolyForm Noncommercial 1.0.0; source LICENSE retained)\n'
+            f'FreeBSD sound source: {"b"*40} (BSD-2-Clause notices retained in source files)\n'
+            f'Feature patch SHA-256: {"c"*64}\nKernel binary SHA-256: {binary}\n')
+        self.write_audio_sums(build)
+        return build
+
+    @staticmethod
+    def write_audio_sums(build):
+        (build/'SHA256SUMS').write_text(
+            pkg.base_tools.digest(build/'NMXAudio.kext/Contents/MacOS/NMXAudio')+'  NMXAudio.kext/Contents/MacOS/NMXAudio\n'+
+            pkg.base_tools.digest(build/'BUILD-INFO.txt')+'  BUILD-INFO.txt\n')
 
     def test_linkage_refuses_libraries_from_the_build_mac(self):
         root = self.root / 'linkage'
@@ -200,6 +225,47 @@ class PackageZinkTests(unittest.TestCase):
         self.assertEqual(identity['components_sha256']['Optional/NMXAudio.kext/Contents/MacOS/NMXAudio'],
                          pkg.base_tools.digest(audio/'Contents/MacOS/NMXAudio'))
         pkg.base_tools.verify_manifest(self.out)
+
+    def test_source_built_audio_replaces_the_base_payload(self):
+        self.add_audio()
+        build=self.audio_build()
+        self.stage(audio_build=build)
+        self.assertFalse((self.out/'Library/Extensions/NMXAudio.kext').exists())
+        self.assertEqual(self.snapshot(build/'NMXAudio.kext'),self.snapshot(self.out/'Optional/NMXAudio.kext'))
+        self.assertTrue(json.loads((self.out/'PACKAGE-IDENTITY.json').read_text())['optional_audio']['bundled'])
+        record=self.out.with_name(self.out.name+'-build-records')/'PACKAGE-IDENTITY.json'
+        identity=json.loads(record.read_text())
+        self.assertEqual(identity['optional_audio']['bundle_version'],'1.0.2')
+        provenance=identity['optional_audio']['provenance']
+        self.assertEqual(provenance['source'],'kexts/NMXAudio source build')
+        self.assertEqual(provenance['liberator_source'],'a'*40)
+        self.assertEqual(provenance['freebsd_source'],'b'*40)
+        self.assertEqual(provenance['build_record_sha256'],pkg.base_tools.digest(build/'BUILD-INFO.txt'))
+        self.assertIn(('codesign','--verify','--deep','--strict',str((build/'NMXAudio.kext').resolve())),self.commands)
+        pkg.base_tools.verify_manifest(self.out)
+
+    def test_source_built_audio_is_staged_without_a_base_payload(self):
+        self.stage(audio_build=self.audio_build())
+        self.assertTrue((self.out/'Optional/NMXAudio.kext/Contents/MacOS/NMXAudio').is_file())
+
+    def test_tampered_audio_build_is_refused_atomically(self):
+        for damage in ('binary','record','version','extra'):
+            with self.subTest(damage=damage):
+                shutil.rmtree(self.root/'nmxaudio-build',ignore_errors=True)
+                shutil.rmtree(self.out,ignore_errors=True)
+                build=self.audio_build()
+                if damage=='binary':
+                    (build/'NMXAudio.kext/Contents/MacOS/NMXAudio').write_bytes(b'changed')
+                elif damage=='record':
+                    (build/'BUILD-INFO.txt').write_text((build/'BUILD-INFO.txt').read_text().replace('a'*40,'d'*40))
+                elif damage=='version':
+                    info=build/'NMXAudio.kext/Contents/Info.plist'
+                    data=plistlib.loads(info.read_bytes());data['CFBundleVersion']='1.0.0'
+                    info.write_bytes(plistlib.dumps(data));self.write_audio_sums(build)
+                else:
+                    with (build/'SHA256SUMS').open('a') as sums:sums.write('0'*64+'  extra.txt\n')
+                with self.assertRaises(ValueError):self.stage(audio_build=build)
+                self.assertFalse(self.out.exists())
 
     def test_existing_optional_audio_is_kept(self):
         audio=self.add_audio(optional=True);before=self.snapshot(audio)
@@ -537,7 +603,8 @@ class PackageZinkTests(unittest.TestCase):
         self.native_bundle()
         archive = self.root/'local-test.tar.gz'
         argv = ['package_zink.py','--base',str(self.base),'--zink',str(self.zink),
-                '--stage',str(self.out),'--archive',str(archive),'--webkit-fixup-build',str(self.webkit)]
+                '--stage',str(self.out),'--archive',str(archive),'--webkit-fixup-build',str(self.webkit),
+                '--audio-build',str(self.audio_build())]
         with patch.object(sys,'argv',argv),patch.object(pkg,'run',side_effect=self.fake_run):
             pkg.main()
         with tarfile.open(archive) as stream:
