@@ -732,7 +732,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     NvU64 prezeroMaxBlock() const { return fBarLen >= kPrezeroLargeBar1 ? (36ull << 20) : (8ull << 20); }
     NvU64 prezeroMaxBytes() const {
         if (fBarLen < kPrezeroLargeBar1) return 64ull << 20;
-        const NvU64 scaled = fBarLen / 16ull;
+        const NvU64 scaled = fBarLen / 32ull;
         return scaled < (256ull << 20) ? scaled : (256ull << 20);
     }
     struct NVPrezeroSlot {
@@ -1996,7 +1996,6 @@ void NVRMNVDAFramebuffer::hotplugPollFire(thread_call_param_t, thread_call_param
     clock_interval_to_deadline(gHotplugPollSec, kSecondScale, &deadline);
     thread_call_enter_delayed(gHotplugPoll, deadline);
 }
-
 void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
 {
     IORecursiveLock *sl = startLock();
