@@ -32,6 +32,8 @@ def extract_function(source: str, signature: str) -> str:
 
 
 logger = extract_function(SOURCE, "static os_log_t nvmtl_p010_upload_log(")
+gating_start = SOURCE.index("static BOOL g_process_is_windowserver;")
+gating = SOURCE[gating_start:SOURCE.index("static void nvmtl_frame_p010_upload(", gating_start)]
 cache = extract_function(SOURCE, "static void nvmtl_frame_p010_cache_use(")
 observer = extract_function(SOURCE, "static void nvmtl_frame_p010_upload(")
 queued = extract_function(SOURCE, "static void nvmtl_p010_note_queued(")
@@ -49,6 +51,7 @@ fixture = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
 #include <mach/mach_time.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdarg.h>
 #include <string.h>
@@ -63,6 +66,8 @@ struct __IOSurface { uint32_t id, format, planes; };
 typedef struct { Surface *_surf; uint32_t _plane; } NVMTLTexture;
 
 static const char *process_name="WindowServer";
+static uint64_t fake_now_ns=1000000000ull;
+#define clock_gettime_nsec_np(clock) (fake_now_ns)
 static int frame_trace_enabled, debug_category_enabled;
 static unsigned format_checks, generation_queries, debug_events, frame_events;
 static const char *last_format;
@@ -121,6 +126,7 @@ int main(void) {
 
     // Enabling only the dedicated DEBUG category observes the real helper path.
     debug_category_enabled=1;
+    fake_now_ns+=300000000ull;
     nvmtl_frame_p010_upload(&texture, 9002, NVMTL_SURFACE_UPLOAD_UV, "pool_warm", NULL, "queued");
     assert(format_checks==1 && generation_queries==2 && debug_events==1 && frame_events==0);
     assert(last_sid==surface.id && last_seed==9002 && !strcmp(last_plane,"uv") &&
@@ -130,8 +136,11 @@ int main(void) {
            strstr(last_format,"seed=") && strstr(last_format,"plane=") &&
            strstr(last_format,"route=") && strstr(last_format,"stage="));
 
-    // Dynamic disable takes effect on the next event without changing the frame gate.
+    // Dynamic disable takes effect once the cached gate is due again, without changing the frame gate.
     debug_category_enabled=0;
+    nvmtl_frame_p010_upload(&texture, 9002, NVMTL_SURFACE_UPLOAD_UV, "pool_warm", NULL, "queued");
+    assert(debug_events==2);
+    fake_now_ns+=300000000ull;
     const unsigned oldChecks=format_checks, oldQueries=generation_queries, oldEvents=debug_events;
     nvmtl_frame_p010_upload(&texture, 9003, NVMTL_SURFACE_UPLOAD_Y, "legacy_host", NULL, "uploaded");
     assert(format_checks==oldChecks && generation_queries==oldQueries && debug_events==oldEvents);
@@ -147,6 +156,7 @@ int main(void) {
     nvmtl_frame_p010_cache_use(&texture, 9004, YES, "binding_cache", "reused");
     assert(frame_events==1 && debug_events==oldEvents && generation_queries==oldQueries);
     debug_category_enabled=1;
+    fake_now_ns+=300000000ull;
     nvmtl_frame_p010_cache_use(&texture, 9004, YES, "binding_cache", "reused");
     assert(frame_events==1 && debug_events==oldEvents+1 && generation_queries==oldQueries);
     assert(!strcmp(last_plane,"pair") && !strcmp(last_stage,"reused") && last_seed==9004);
@@ -160,7 +170,7 @@ int main(void) {
 with tempfile.TemporaryDirectory() as temporary:
     test_source = Path(temporary) / "test.m"
     executable = Path(temporary) / "test"
-    test_source.write_text("\n".join((fixture, logger, observer, cache, harness)))
+    test_source.write_text("\n".join((fixture, logger, gating, observer, cache, harness)))
     subprocess.run(
         ["clang", "-fobjc-arc", "-framework", "Foundation", str(test_source), "-o", str(executable)],
         check=True,

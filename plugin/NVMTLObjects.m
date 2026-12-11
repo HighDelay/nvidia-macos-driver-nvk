@@ -68,16 +68,36 @@ static os_log_t nvmtl_p010_upload_log(void) {
     return log;
 }
 
+static BOOL g_process_is_windowserver;
+__attribute__((constructor)) static void nvmtl_process_identity_init(void) {
+    const char *process = getprogname();
+    g_process_is_windowserver = process && !strcmp(process, "WindowServer");
+}
+typedef struct {
+    _Atomic uint64_t next_poll_ns;
+    _Atomic int enabled;
+} nvmtl_debug_log_gate;
+static BOOL nvmtl_debug_log_enabled(nvmtl_debug_log_gate *gate, os_log_t (*logFor)(void)) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
+    if (now >= atomic_load_explicit(&gate->next_poll_ns, memory_order_relaxed)) {
+        atomic_store_explicit(&gate->enabled, os_log_type_enabled(logFor(), OS_LOG_TYPE_DEBUG), memory_order_relaxed);
+        atomic_store_explicit(&gate->next_poll_ns, now + UINT64_C(250000000), memory_order_relaxed);
+    }
+    return atomic_load_explicit(&gate->enabled, memory_order_relaxed) != 0;
+}
+static BOOL nvmtl_p010_debug_log_enabled(void) {
+    static nvmtl_debug_log_gate gate;
+    return nvmtl_debug_log_enabled(&gate, nvmtl_p010_upload_log);
+}
 static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
                                     nvmtl_surface_upload_plane plane, const char *route,
                                     const uint32_t generations[2],
                                     const char *stage) {
-    const char *process = getprogname();
-    if (!process || strcmp(process, "WindowServer")) return;
+    if (!g_process_is_windowserver) return;
     const BOOL frameTraceOn = nvmtl_frame_trace_on();
-    os_log_t uploadLog = nvmtl_p010_upload_log();
-    const BOOL debugLogOn = os_log_type_enabled(uploadLog, OS_LOG_TYPE_DEBUG);
+    const BOOL debugLogOn = nvmtl_p010_debug_log_enabled();
     if (!frameTraceOn && !debugLogOn) return;
+    os_log_t uploadLog = nvmtl_p010_upload_log();
     if (!nvmtl_p010_windowserver_texture(texture)) return;
     const uint32_t yGeneration = generations ? generations[0] : nvmtl_vram_gen(texture->_surf, 0);
     const uint32_t uvGeneration = generations ? generations[1] : nvmtl_vram_gen(texture->_surf, 1);
@@ -99,15 +119,13 @@ static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
 // These paths resolve a current backing without queuing a fresh P010 upload.
 static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOOL pair,
                                        const char *route, const char *stage) {
-    const char *process = getprogname();
-    if (!process || strcmp(process, "WindowServer")) return;
+    if (!g_process_is_windowserver || !nvmtl_p010_debug_log_enabled() || !nvmtl_p010_windowserver_texture(texture)) return;
     os_log_t log = nvmtl_p010_upload_log();
-    if (!os_log_type_enabled(log, OS_LOG_TYPE_DEBUG) || !nvmtl_p010_windowserver_texture(texture)) return;
     const nvmtl_surface_upload_plane plane = pair ? NVMTL_SURFACE_UPLOAD_PAIR :
         (texture->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV);
     os_log_with_type(log, OS_LOG_TYPE_DEBUG,
         "NMFRAME event=p010_upload t=%{public}llu pid=%{public}d proc=%{public}s session=%{public}llu sid=%{public}u seed=%{public}u plane=%{public}s route=%{public}s stage=%{public}s",
-        (unsigned long long)mach_absolute_time(), getpid(), process,
+        (unsigned long long)mach_absolute_time(), getpid(), nvmtl_frame_process(),
         (unsigned long long)nvmtl_frame_session(), (unsigned)IOSurfaceGetID(texture->_surf), seed,
         nvmtl_surface_upload_plane_name(plane), route, stage);
 }
@@ -504,10 +522,11 @@ static os_log_t g_compositor_wait_log;
 __attribute__((constructor)) static void nvmtl_compositor_wait_log_init(void) {
     g_compositor_wait_log = os_log_create("org.nullmoth.nvmtl", "compositor-wait");
 }
+static os_log_t nvmtl_compositor_wait_log(void) { return g_compositor_wait_log; }
 int nvmtl_compositor_wait_trace_enabled(void) {
-    const char *process = getprogname();
-    return process && !strcmp(process, "WindowServer") && g_compositor_wait_log &&
-        os_log_type_enabled(g_compositor_wait_log, OS_LOG_TYPE_DEBUG);
+    static nvmtl_debug_log_gate gate;
+    return g_process_is_windowserver && g_compositor_wait_log &&
+        nvmtl_debug_log_enabled(&gate, nvmtl_compositor_wait_log);
 }
 static uint64_t nvmtl_compositor_wait_tid(void) {
     uint64_t tid = 0;
