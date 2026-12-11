@@ -1733,10 +1733,10 @@ static int nvmtl_surf_wrap_whole(IOSurfaceRef surf, uint32_t w, uint32_t h, uint
     return h == IOSurfaceGetHeight(surf) && (size_t)w * pixel >= elements * bytes;
 }
 
-#define NVMTL_VRAM_KEEP_N       64
+#define NVMTL_VRAM_KEEP_N       256
 #define NVMTL_VRAM_KEEP_IDLE_NS (250ull * 1000 * 1000)
 #define NVMTL_VRAM_KEEP_AGE_NS  (2000ull * 1000 * 1000)
-typedef struct { IOSurfaceRef surf; NSUInteger plane; size_t need; nvk_buffer vb; uint64_t born, parked; int host; } nvmtl_vram_kept;
+typedef struct { IOSurfaceRef surf; uint32_t sid; NSUInteger plane; size_t need; nvk_buffer vb; uint64_t born, parked; int host; uint32_t refs; uint8_t retired; } nvmtl_vram_kept;
 static nvmtl_vram_kept g_vram_kept[NVMTL_VRAM_KEEP_N];
 static unsigned g_vram_kept_n, g_vram_kept_sweep;
 static uint64_t g_vram_kept_bytes;
@@ -1759,44 +1759,33 @@ static uint64_t nvmtl_vram_keep_cap(void) {
     return cap;
 }
 static uint64_t nvmtl_vram_keep_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
-// The cache owns at most one idle import for this key; a live texture
-// exclusively owns its import until it returns it.
-static int nvmtl_vram_keep_find(int host, IOSurfaceRef surf, NSUInteger plane, size_t need) {
-    for (unsigned k = 0; k < g_vram_kept_n; k++) {
-        const nvmtl_vram_kept *entry = &g_vram_kept[k];
-        if (entry->host == host && entry->surf == surf && entry->plane == plane && entry->need == need)
-            return (int)k;
-    }
-    return -1;
-}
-static bool nvmtl_vram_keep_expired(const nvmtl_vram_kept *entry, uint64_t now) {
-    return now - entry->parked >= NVMTL_VRAM_KEEP_IDLE_NS || now - entry->born >= NVMTL_VRAM_KEEP_AGE_NS;
-}
-// Removes entry k under the lock and hands it back to be released outside it.
 static nvmtl_vram_kept nvmtl_vram_keep_take_at(unsigned k) {
     nvmtl_vram_kept e = g_vram_kept[k];
-    g_vram_kept_bytes -= e.vb.size;
+    if (!e.refs) g_vram_kept_bytes -= e.vb.size;
     g_vram_kept[k] = g_vram_kept[--g_vram_kept_n];
     return e;
 }
+static int nvmtl_vram_keep_oldest_idle(void) {
+    int best = -1;
+    for (unsigned k = 0; k < g_vram_kept_n; k++) {
+        if (g_vram_kept[k].refs) continue;
+        if (best < 0 || g_vram_kept[k].parked < g_vram_kept[best].parked) best = (int)k;
+    }
+    return best;
+}
 static void nvmtl_vram_keep_drop(int host, nvk_buffer *vb) { if (host) nvmtl_vk_host_pages_drop(vb); else nvmtl_vk_buffer_destroy(vb); }
 static void nvmtl_vram_keep_release(nvmtl_vram_kept *e) { nvmtl_vram_keep_drop(e->host, &e->vb); if (e->surf) CFRelease(e->surf); }
-static void nvmtl_vram_keep_note_duplicate(int host) {
-    static _Atomic unsigned counts[2];
-    const unsigned n = atomic_fetch_add_explicit(&counts[!!host], 1, memory_order_relaxed);
-    if (!n || (n & 2047) == 0)
-        nvlog("IOSurface import reuse: %s duplicate idle returns released (%u total)", host ? "host-page" : "family-VRAM", n + 1);
-}
 static void nvmtl_vram_keep_schedule(void);
 static void nvmtl_vram_keep_sweep(void) {
     nvmtl_vram_kept gone[NVMTL_VRAM_KEEP_N]; unsigned ng = 0;
-    pthread_mutex_lock(&g_vram_kept_lock);
     const uint64_t now = nvmtl_vram_keep_now();
-    for (unsigned k = 0; k < g_vram_kept_n; ) {
-        if (nvmtl_vram_keep_expired(&g_vram_kept[k], now)) gone[ng++] = nvmtl_vram_keep_take_at(k);
-        else k++;
-    }
-    const int more = g_vram_kept_n != 0;
+    pthread_mutex_lock(&g_vram_kept_lock);
+    for (unsigned k = 0; k < g_vram_kept_n; )
+        if (!g_vram_kept[k].refs &&
+            (now - g_vram_kept[k].parked >= NVMTL_VRAM_KEEP_IDLE_NS ||
+             now - g_vram_kept[k].born >= NVMTL_VRAM_KEEP_AGE_NS)) gone[ng++] = nvmtl_vram_keep_take_at(k); else k++;
+    int more = 0;
+    for (unsigned k = 0; k < g_vram_kept_n; k++) if (!g_vram_kept[k].refs) { more = 1; break; }
     g_vram_kept_sweep = 0;
     pthread_mutex_unlock(&g_vram_kept_lock);
     for (unsigned k = 0; k < ng; k++) nvmtl_vram_keep_release(&gone[k]);
@@ -1804,71 +1793,175 @@ static void nvmtl_vram_keep_sweep(void) {
 }
 static void nvmtl_vram_keep_schedule(void) {
     pthread_mutex_lock(&g_vram_kept_lock);
-    const int go = !g_vram_kept_sweep && g_vram_kept_n; if (go) g_vram_kept_sweep = 1;
+    int has_idle = 0;
+    for (unsigned k = 0; k < g_vram_kept_n; k++) if (!g_vram_kept[k].refs) { has_idle = 1; break; }
+    const int go = !g_vram_kept_sweep && has_idle; if (go) g_vram_kept_sweep = 1;
     pthread_mutex_unlock(&g_vram_kept_lock);
     if (go) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_VRAM_KEEP_IDLE_NS),
                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ nvmtl_vram_keep_sweep(); });
 }
-// A kept import of this surface and size, or an import made now. born is the import's time, for nvmtl_vram_keep_put.
-// host: kept surface pages of any size (nvmtl_host_pages checks them), never imported here.
 static int nvmtl_vram_keep_get(int host, IOSurfaceRef surf, NSUInteger plane, size_t need, nvk_buffer *out, uint64_t *born) {
-    if (nvmtl_vram_keep_cap()) {
-        nvmtl_vram_kept e = { 0 };
+    const uint64_t cap = nvmtl_vram_keep_cap();
+    const uint32_t sid = (!host && surf) ? (uint32_t)IOSurfaceGetID(surf) : 0u;
+    if (cap) {
+        const uint64_t now = nvmtl_vram_keep_now();
+        nvmtl_vram_kept e = { 0 }, old = { 0 };
+        IOSurfaceRef drop_surf = NULL;
+        int found = 0, stale = 0;
         pthread_mutex_lock(&g_vram_kept_lock);
-        const int slot = nvmtl_vram_keep_find(host, surf, plane, need);
-        if (slot >= 0) e = nvmtl_vram_keep_take_at((unsigned)slot);
-        const bool found = e.surf && !nvmtl_vram_keep_expired(&e, nvmtl_vram_keep_now());
+        for (unsigned k = 0; k < g_vram_kept_n; k++) {
+            if (g_vram_kept[k].retired || g_vram_kept[k].host != host ||
+                g_vram_kept[k].plane != plane || g_vram_kept[k].need != need) continue;
+            if (host ? (g_vram_kept[k].surf != surf) : (!sid || g_vram_kept[k].sid != sid)) continue;
+            if (host) {
+                if (g_vram_kept[k].refs) continue;
+                if (now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS &&
+                    now - g_vram_kept[k].parked < NVMTL_VRAM_KEEP_IDLE_NS) { e = nvmtl_vram_keep_take_at(k); drop_surf = e.surf; found = 1; }
+                else { old = nvmtl_vram_keep_take_at(k); stale = 1; }
+                break;
+            }
+            if (g_vram_kept[k].refs) {
+                if (now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS) {
+                    g_vram_kept[k].refs++;
+                    e = g_vram_kept[k];
+                    found = 1;
+                } else {
+                    g_vram_kept[k].retired = 1;
+                }
+                break;
+            }
+            if (now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS &&
+                now - g_vram_kept[k].parked < NVMTL_VRAM_KEEP_IDLE_NS) {
+                g_vram_kept_bytes -= g_vram_kept[k].vb.size;
+                g_vram_kept[k].refs = 1;
+                drop_surf = g_vram_kept[k].surf;
+                g_vram_kept[k].surf = NULL;
+                e = g_vram_kept[k];
+                found = 1;
+            } else {
+                old = nvmtl_vram_keep_take_at(k);
+                stale = 1;
+            }
+            break;
+        }
         if (!host) { if (found) g_vram_kept_hit++; else g_vram_kept_miss++; }
         const unsigned long long hit = g_vram_kept_hit, miss = g_vram_kept_miss;
         pthread_mutex_unlock(&g_vram_kept_lock);
+        if (stale) nvmtl_vram_keep_release(&old);
+        if (drop_surf) CFRelease(drop_surf);
         if (!host) { static _Atomic unsigned n; const unsigned count = atomic_fetch_add(&n, 1);
             if (count < 4 || count % 20000 == 0) nvlog("IOSurface VRAM import %s (%llu reused, %llu imported)", found ? "reused" : "missed", hit, miss); }
-        if (found) { *out = e.vb; *born = e.born; CFRelease(e.surf); return 0; }
-        if (e.surf) nvmtl_vram_keep_release(&e);
+        if (found) { *out = e.vb; *born = e.born; return 0; }
     }
     memset(out, 0, sizeof *out);
     *born = nvmtl_vram_keep_now();
-    if (host) return -1;
-    return nvmtl_vk_surface_vram(IOSurfaceGetID(surf), (uint32_t)plane, need, out);
+    if (host) { memset(out, 0, sizeof *out); return -1; }
+    const int rc = nvmtl_vk_surface_vram(sid, (uint32_t)plane, need, out);
+    if (!rc && surf && sid && cap && out->size && out->size <= cap) {
+        nvmtl_vram_kept gone = { 0 };
+        int evicted = 0;
+        pthread_mutex_lock(&g_vram_kept_lock);
+        int dup = 0;
+        for (unsigned k = 0; k < g_vram_kept_n; k++) {
+            if (!g_vram_kept[k].retired && !g_vram_kept[k].host && g_vram_kept[k].sid == sid &&
+                g_vram_kept[k].plane == plane && g_vram_kept[k].need == need) { dup = 1; break; }
+        }
+        if (!dup) {
+            if (g_vram_kept_n == NVMTL_VRAM_KEEP_N) {
+                int o = nvmtl_vram_keep_oldest_idle();
+                if (o >= 0) { gone = nvmtl_vram_keep_take_at((unsigned)o); evicted = 1; }
+            }
+            if (g_vram_kept_n < NVMTL_VRAM_KEEP_N) {
+                nvmtl_vram_kept ins = { NULL, sid, plane, need, *out, *born, 0, 0, 1, 0 };
+                g_vram_kept[g_vram_kept_n++] = ins;
+            }
+        }
+        pthread_mutex_unlock(&g_vram_kept_lock);
+        if (evicted) nvmtl_vram_keep_release(&gone);
+    }
+    return rc;
 }
-// The texture's import, kept for the surface's next wrapper or released. Clears *vb either way.
 static void nvmtl_vram_keep_put(int host, IOSurfaceRef surf, NSUInteger plane, nvk_buffer *vb, uint64_t born) {
     if (!vb->buf) { memset(vb, 0, sizeof *vb); return; }
+    const uint64_t now = nvmtl_vram_keep_now();
     const uint64_t cap = nvmtl_vram_keep_cap();
-    if (!surf || !vb->size || vb->size > cap) {
-        nvmtl_vram_keep_drop(host, vb); memset(vb, 0, sizeof *vb); return;
-    }
-    nvmtl_vram_kept e = { surf, plane, host ? 0 : vb->size, *vb, born, 0, host };
-    nvmtl_vram_kept gone[NVMTL_VRAM_KEEP_N];
-    unsigned ng = 0;
-    CFRetain(surf);
-    memset(vb, 0, sizeof *vb);
-    pthread_mutex_lock(&g_vram_kept_lock);
-    e.parked = nvmtl_vram_keep_now();
-    const int slot = nvmtl_vram_keep_find(host, surf, plane, e.need);
-    const bool keep_existing = slot >= 0 && g_vram_kept[slot].born > e.born &&
-                               !nvmtl_vram_keep_expired(&g_vram_kept[slot], e.parked);
-    if (nvmtl_vram_keep_expired(&e, e.parked) || keep_existing) {
+    if (!host) {
+        nvmtl_vram_kept gone[NVMTL_VRAM_KEEP_N];
+        unsigned ng = 0;
+        int tracked = 0, still_live = 0, parked = 0;
+        pthread_mutex_lock(&g_vram_kept_lock);
+        for (unsigned k = 0; k < g_vram_kept_n; k++) {
+            if (g_vram_kept[k].host || g_vram_kept[k].vb.buf != vb->buf || !g_vram_kept[k].refs) continue;
+            tracked = 1;
+            if (g_vram_kept[k].refs > 1) { g_vram_kept[k].refs--; still_live = 1; break; }
+            nvmtl_vram_kept e = nvmtl_vram_keep_take_at(k);
+            e.refs = 0;
+            if (!e.retired && surf && cap && e.vb.size && e.vb.size <= cap && now - e.born < NVMTL_VRAM_KEEP_AGE_NS) {
+                while (g_vram_kept_bytes > cap - e.vb.size) {
+                    int o = nvmtl_vram_keep_oldest_idle();
+                    if (o < 0) break;
+                    gone[ng++] = nvmtl_vram_keep_take_at((unsigned)o);
+                }
+                if (g_vram_kept_n < NVMTL_VRAM_KEEP_N && g_vram_kept_bytes <= cap - e.vb.size) {
+                    CFRetain(surf);
+                    e.surf = surf;
+                    e.sid = (uint32_t)IOSurfaceGetID(surf);
+                    e.parked = now;
+                    e.refs = 0;
+                    g_vram_kept[g_vram_kept_n++] = e;
+                    g_vram_kept_bytes += e.vb.size;
+                    parked = 1;
+                }
+            }
+            break;
+        }
         pthread_mutex_unlock(&g_vram_kept_lock);
-        nvmtl_vram_keep_release(&e);
-        if (keep_existing) nvmtl_vram_keep_note_duplicate(host);
+        for (unsigned k = 0; k < ng; k++) nvmtl_vram_keep_release(&gone[k]);
+        if (still_live || parked) {
+            memset(vb, 0, sizeof *vb);
+            if (parked) nvmtl_vram_keep_schedule();
+            return;
+        }
+        nvmtl_vram_keep_drop(0, vb);
+        memset(vb, 0, sizeof *vb);
         return;
     }
-    // Several live wrappers can return the same key in either order. Keep
-    // the younger import before applying pressure to unrelated entries.
-    if (slot >= 0) gone[ng++] = nvmtl_vram_keep_take_at((unsigned)slot);
-    // Both host-page and family imports hold the surface alive. Bound their combined
-    // bytes as well as their count, particularly on small-BAR1 and multi-display systems.
-    while (g_vram_kept_n && (g_vram_kept_n == NVMTL_VRAM_KEEP_N || g_vram_kept_bytes > cap - e.vb.size)) {
-        unsigned o = 0; for (unsigned k = 1; k < g_vram_kept_n; k++) if (g_vram_kept[k].parked < g_vram_kept[o].parked) o = k;
-        gone[ng++] = nvmtl_vram_keep_take_at(o);
+    if (!surf || !cap || !vb->size || vb->size > cap || now - born >= NVMTL_VRAM_KEEP_AGE_NS) {
+        nvmtl_vram_keep_drop(host, vb); memset(vb, 0, sizeof *vb); return;
     }
-    g_vram_kept[g_vram_kept_n++] = e;
-    g_vram_kept_bytes += e.vb.size;
+    nvmtl_vram_kept e = { surf, 0, plane, 0, *vb, born, now, host, 0, 0 }, gone[NVMTL_VRAM_KEEP_N];
+    unsigned ng = 0;
+    int parked = 0;
+    CFRetain(surf);
+    pthread_mutex_lock(&g_vram_kept_lock);
+    for (unsigned k = 0; k < g_vram_kept_n; k++) {
+        if (!g_vram_kept[k].host || g_vram_kept[k].surf != surf || g_vram_kept[k].plane != plane) continue;
+        if (g_vram_kept[k].born > e.born && now - g_vram_kept[k].parked < NVMTL_VRAM_KEEP_IDLE_NS &&
+            now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS) {
+            pthread_mutex_unlock(&g_vram_kept_lock);
+            CFRelease(surf);
+            nvmtl_vram_keep_drop(1, vb);
+            memset(vb, 0, sizeof *vb);
+            return;
+        }
+        gone[ng++] = nvmtl_vram_keep_take_at(k);
+        break;
+    }
+    while (g_vram_kept_n == NVMTL_VRAM_KEEP_N || g_vram_kept_bytes > cap - vb->size) {
+        int o = nvmtl_vram_keep_oldest_idle();
+        if (o < 0) break;
+        gone[ng++] = nvmtl_vram_keep_take_at((unsigned)o);
+    }
+    if (g_vram_kept_n < NVMTL_VRAM_KEEP_N && g_vram_kept_bytes <= cap - vb->size) {
+        g_vram_kept[g_vram_kept_n++] = e;
+        g_vram_kept_bytes += vb->size;
+        parked = 1;
+    }
     pthread_mutex_unlock(&g_vram_kept_lock);
     for (unsigned k = 0; k < ng; k++) nvmtl_vram_keep_release(&gone[k]);
-    if (slot >= 0) nvmtl_vram_keep_note_duplicate(host);
-    nvmtl_vram_keep_schedule();
+    if (!parked) { CFRelease(surf); nvmtl_vram_keep_drop(host, vb); }
+    memset(vb, 0, sizeof *vb);
+    if (parked) nvmtl_vram_keep_schedule();
 }
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
