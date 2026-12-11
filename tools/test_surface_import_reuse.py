@@ -126,6 +126,20 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(!nvmtl_vram_keep_get(1,&surfaces[1],1,0,&b,&born));
     assert(b.map==(void *)0x40000 && b.size==8192);
     nvmtl_vram_keep_put(1,&surfaces[1],1,&b,born); drain(); assert(host_drops==1);
+    for (unsigned newer_first = 0; newer_first < 2; newer_first++) {
+        b = (nvk_buffer){.buf=(void *)0x1234, .map=(void *)0x40000, .size=4096}; born = now;
+        other = (nvk_buffer){.buf=(void *)0x1235, .map=(void *)0x50000, .size=8192}; other_born = ++now;
+        unsigned old_host_drops = host_drops;
+        if (newer_first) nvmtl_vram_keep_put(1, &surfaces[2], 1, &other, other_born);
+        nvmtl_vram_keep_put(1, &surfaces[2], 1, &b, born);
+        if (!newer_first) nvmtl_vram_keep_put(1, &surfaces[2], 1, &other, other_born);
+        assert(!b.buf && !other.buf && host_drops == old_host_drops + 1);
+        assert(g_vram_kept_n == 1 && g_vram_kept_bytes == 8192 && surfaces[2].refs == 2);
+        assert(!nvmtl_vram_keep_get(1, &surfaces[2], 1, 0, &other, &other_born));
+        assert(other.map == (void *)0x50000 && surfaces[2].refs == 1);
+        nvmtl_vk_host_pages_drop(&other);
+        drain();
+    }
     // Size and entry limits independently evict the oldest parked import.
     for (unsigned i=0;i<3;i++) {
         assert(!nvmtl_vram_keep_get(0,&surfaces[i],0,600*1024,&b,&born));

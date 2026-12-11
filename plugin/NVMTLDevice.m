@@ -227,6 +227,8 @@ static void nvmtl_alloc_failed(const char *what) {
 }
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+- (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
@@ -599,6 +601,47 @@ static bool nvmtl_can_register_decoder(const char *me)
     return (nvmtl_is_chromium_gpu_process() || nvmtl_is_gecko_decoder_process() || nvmtl_sandboxed_app_opted_in(me))
         && nvmtl_sandbox_decoder_bridge_available(me);
 }
+static bool nvmtl_read_pci_value(io_service_t device, CFStringRef key, uint32_t *value)
+{
+    CFTypeRef data = IORegistryEntryCreateCFProperty(device, key, kCFAllocatorDefault, 0);
+    bool ok = data && CFGetTypeID(data) == CFDataGetTypeID() && CFDataGetLength(data) >= sizeof(*value);
+    if (ok) CFDataGetBytes(data, CFRangeMake(0, sizeof(*value)), (UInt8 *)value);
+    if (data) CFRelease(data);
+    return ok;
+}
+static bool nvmtl_only_ampere_display_gpu(void)
+{
+    // Check PCI display controllers, including an iGPU without a Metal driver.
+    // A second display GPU or an incomplete inventory retains the system route.
+    io_iterator_t devices = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &devices) != KERN_SUCCESS)
+        return false;
+    bool found = false, valid = true;
+    for (io_service_t device; valid && (device = IOIteratorNext(devices)); IOObjectRelease(device)) {
+        uint32_t deviceClass;
+        valid = nvmtl_read_pci_value(device, CFSTR("class-code"), &deviceClass);
+        if (!valid || (deviceClass >> 16) != 0x03) continue;
+        uint32_t vendor, model;
+        valid = !found && nvmtl_read_pci_value(device, CFSTR("vendor-id"), &vendor) &&
+                nvmtl_read_pci_value(device, CFSTR("device-id"), &model) &&
+                vendor == 0x10de && model >= 0x2200 && model <= 0x25ff;
+        found = valid;
+    }
+    valid = valid && IOIteratorIsValid(devices);
+    IOObjectRelease(devices);
+    return valid && found;
+}
+static bool nvmtl_nvencvt_can_register_decoder(const char *me)
+{
+    if (nvmtl_can_register_decoder(me)) return true;
+    if (!me || strcmp(me, "QuickTime Player")) return false;
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef identifier = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    if (!identifier || !CFEqual(identifier, CFSTR("com.apple.QuickTimePlayerX"))) return false;
+    // NVEncVT on GA10x checks the C7B0 decoder itself and uses the client's
+    // pixel-buffer requirements. Keep the exception away from the built-in factories.
+    return nvmtl_only_ampere_display_gpu() && nvmtl_sandbox_decoder_bridge_available(me);
+}
 static void nvmtl_nvdec_register(void)
 {
     static dispatch_once_t once;
@@ -698,7 +741,7 @@ static void nvmtl_nvencvt_register(void)
             if (!named) return;
         }
         if (!nvmtl_video_has_codecs()) return;
-        unsigned scope = nvmtl_nvencvt_scope(me, nvmtl_can_register_decoder(me));
+        unsigned scope = nvmtl_nvencvt_scope(me, nvmtl_nvencvt_can_register_decoder(me));
         if (!scope) return;
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
@@ -1891,6 +1934,19 @@ static void nvmtl_vram_keep_put(int host, IOSurfaceRef surf, NSUInteger plane, n
     int parked = 0;
     CFRetain(surf);
     pthread_mutex_lock(&g_vram_kept_lock);
+    for (unsigned k = 0; k < g_vram_kept_n; k++) {
+        if (!g_vram_kept[k].host || g_vram_kept[k].surf != surf || g_vram_kept[k].plane != plane) continue;
+        if (g_vram_kept[k].born > e.born && now - g_vram_kept[k].parked < NVMTL_VRAM_KEEP_IDLE_NS &&
+            now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS) {
+            pthread_mutex_unlock(&g_vram_kept_lock);
+            CFRelease(surf);
+            nvmtl_vram_keep_drop(1, vb);
+            memset(vb, 0, sizeof *vb);
+            return;
+        }
+        gone[ng++] = nvmtl_vram_keep_take_at(k);
+        break;
+    }
     while (g_vram_kept_n == NVMTL_VRAM_KEEP_N || g_vram_kept_bytes > cap - vb->size) {
         int o = nvmtl_vram_keep_oldest_idle();
         if (o < 0) break;
@@ -2007,6 +2063,54 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
 }
 
 static char nvmtl_surface_cache_key;
+static void nvmtl_pair_p010_textures(NVMTLTexture *t, NSMapTable *cache) {
+    if (!t || !t->_surf || t->_plane > 1 || !nvmtl_p010_windowserver_texture(t)) return;
+    const NSUInteger plane = t->_plane == 0 ? 1 : 0;
+    const MTLPixelFormat siblingFormat = plane == 0 ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm;
+    const uint64_t key[] = {
+        IOSurfaceGetID(t->_surf), plane, IOSurfaceGetWidthOfPlane(t->_surf, (uint32_t)plane),
+        IOSurfaceGetHeightOfPlane(t->_surf, (uint32_t)plane), siblingFormat, t->_ropt, 0
+    };
+    NVMTLTexture *sibling = [cache objectForKey:[NSData dataWithBytes:key length:sizeof key]];
+    if (!nvmtl_p010_windowserver_texture(sibling) || sibling->_plane != plane || sibling->_surf != t->_surf ||
+        sibling->_ropt != t->_ropt) return;
+    t->_biplanarCompanion = sibling;
+    sibling->_biplanarCompanion = t;
+}
+static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
+    if (!t->_surf || t->_fbo || t->_usage != MTLTextureUsageShaderRead ||
+        IOSurfaceGetPlaneCount(t->_surf) != 2 || t->_plane > 1) return;
+    const uint32_t format = IOSurfaceGetPixelFormat(t->_surf);
+    MTLPixelFormat lumaFormat, chromaFormat;
+    switch (format) {
+    case 0x34323076u: // '420v'
+    case 0x34323066u: // '420f'
+        lumaFormat = MTLPixelFormatR8Unorm;
+        chromaFormat = MTLPixelFormatRG8Unorm;
+        break;
+    case 0x78343230u: // 'x420'
+    case 0x78663230u: // 'xf20'
+        lumaFormat = MTLPixelFormatR16Unorm;
+        chromaFormat = MTLPixelFormatRG16Unorm;
+        break;
+    default:
+        return;
+    }
+    const bool luma = t->_plane == 0;
+    if (t->_fmt != (luma ? lumaFormat : chromaFormat) ||
+        t->_i.w != IOSurfaceGetWidthOfPlane(t->_surf, t->_plane) ||
+        t->_i.h != IOSurfaceGetHeightOfPlane(t->_surf, t->_plane)) return;
+    const NSUInteger plane = luma ? 1 : 0;
+    const uint64_t key[] = {
+        IOSurfaceGetID(t->_surf), plane, IOSurfaceGetWidthOfPlane(t->_surf, plane),
+        IOSurfaceGetHeightOfPlane(t->_surf, plane),
+        luma ? chromaFormat : lumaFormat, t->_ropt, 0
+    };
+    NVMTLTexture *sibling = [cache objectForKey:[NSData dataWithBytes:key length:sizeof key]];
+    if (!sibling || sibling->_usage != MTLTextureUsageShaderRead || sibling->_surf != t->_surf) return;
+    t->_biplanarCompanion = sibling;
+    sibling->_biplanarCompanion = t;
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
@@ -2053,6 +2157,8 @@ static char nvmtl_surface_cache_key;
         if (alias) {
             alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
             nvmtl_texture_desc_swizzle(alias, d);
+            // Cache hits must pair the retained P010 roots too; the wrapper alias itself is short-lived.
+            if (nvmtl_p010_windowserver_texture(backing)) nvmtl_pair_p010_textures(backing, cache);
             return alias;
         }
     }
@@ -2065,7 +2171,12 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && (!t->_vramOn || t->_surfaceLinear.img)) [cache setObject:t forKey:key];
+    if (key && (!t->_vramOn || t->_surfaceLinear.img)) {
+        [cache setObject:t forKey:key];
+        // Preserve the broader NV12 pairing while using the strict P010 predicate for Main10.
+        if (nvmtl_p010_windowserver_texture(t)) nvmtl_pair_p010_textures(t, cache);
+        else if (!nvmtl_surface_widen_usage(NO)) nvmtl_pair_biplanar_textures(t, cache);
+    }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
     return t; }
@@ -2996,8 +3107,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return t;
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h {
-    nvlog("newSharedEventWithHandle: %p -> nil (cross-process shared events are not built; apps3)", (__bridge void *)h);
-    return nil;
+    return h ? [super newSharedEventWithHandle:h] : nil;
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)dd {
@@ -3233,7 +3343,15 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     nvlog("newResidencySetWithDescriptor: -> %p (residency is implicit here)", (__bridge void *)r); return r;
 }
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; return e; }
-- (id<MTLSharedEvent>)newSharedEvent { NVMTLSharedEvent *e = [NVMTLSharedEvent new]; e->_dev = self; return e; }
+- (id<MTLSharedEvent>)newSharedEvent {
+    // Native Metal command buffers require a kernel-backed event for cross-GPU waits and signals.
+    id<MTLSharedEvent> nativeEvent = nil;
+    if ([MTLIOAccelDevice instancesRespondToSelector:@selector(newSharedEvent)]) nativeEvent = [super newSharedEvent];
+    if (nativeEvent) return nativeEvent;
+    NVMTLSharedEvent *event = [NVMTLSharedEvent new];
+    event->_dev = self;
+    return event;
+}
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 // Whether this process is a game, by what macOS's own Game Mode daemon reads from the app's Info.plist: the games category, or
 // LSSupportsGameMode. Used only by the opt-in Game Mode GPU priority (nvmtl_game_priority.h).
