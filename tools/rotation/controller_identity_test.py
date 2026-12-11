@@ -12,6 +12,9 @@ assert start.index('configureRotation();') < start.index('configureControllerIde
 assert start.count('"IOFBDependentIndex"') == 0
 accel_start = method(accel, 'bool start(IOService *provider)')
 assert accel_start.index('fPCI = ') < accel_start.index('fFBNote = ')
+assert 'PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1' in method(accel, 'static bool nvAccelLateRegistrationRequested(')
+assert accel_start.index('nvAccelLateRegistrationRequested()') < accel_start.index('IOWorkLoop::workLoop()') < accel_start.index('fFBNote = ')
+assert accel_start.count('fLateFramebufferTimer = IOTimerEventSource::timerEventSource') == 1
 
 constants = '\n'.join(re.findall(r'^#define NVRM_[^\n]+', header, re.M))
 helpers = '\n'.join(method(header, name) for name in (
@@ -169,6 +172,13 @@ int main(){
   NVAccel::fbPublished(&accelerator,nullptr,&panel,nullptr);assert(timer.queued==0);
   NVAccel::fbPublished(&accelerator,nullptr,heads[2],nullptr);assert(timer.queued==1);
   NVAccel::fbPublished(&accelerator,nullptr,heads[2],nullptr);assert(timer.queued==1);
+ }
+ {
+  // Without the nvfbstandby opt-in no worker exists, so a late head waits for the sysctl as on main.
+  Timer timer;NVAccel accelerator(&gpu);
+  gNvAccelArmed=1;gNvScanout=1;
+  for(auto *fb:heads)NVAccel::fbPublished(&accelerator,nullptr,fb,nullptr);
+  assert(timer.queued==0&&!accelerator.fLateFramebufferTimer&&accelerator.fFBs[3]==heads[3]);
  }
  registry.clear();
  // Property failure refuses startup; it cannot publish a partially usable split.

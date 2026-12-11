@@ -66,6 +66,11 @@ static bool nvAccelLogGate(uint32_t *dropped);
 // system log (#242). They print only with the -nvaccelverbose boot-arg.
 static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = PE_parse_boot_argn("-nvaccelverbose", &x, sizeof x) ? 1 : 0; } return v == 1; }
 #define ALOGV(fmt, ...) do { if (nvaccel_verbose()) ALOG(fmt, ##__VA_ARGS__); } while (0)
+static bool nvAccelLateRegistrationRequested()
+{
+    uint32_t enabled = 0;
+    return PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1;
+}
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm_copy_present.h"
@@ -402,6 +407,11 @@ public:
         // machine. Boot registration still owns the initial set of pipes.
         if (added && idx < kNvMaxFB - 1 && gNvAccelArmed && gNvScanout && me->fLateFramebufferTimer)
             me->fLateFramebufferTimer->setTimeoutMS(50);
+        else if (gNvAccelArmed)
+            ALOG("  index %u published AFTER the arm: it gets a pipe only when debug.nvaccelfb=3 is written again, "
+                 "and WindowServer composites it only after a WindowServer restart", idx);
+        else
+            ALOG("  to register it:  sudo sysctl -w debug.nvaccelfb=1   (2 = re-run the family's own sweep)");
         return true;
     }
     IOService *gopPanel() const {
@@ -895,7 +905,7 @@ public:
             OSDictionary *fbm = serviceMatching("NVRMNVDAFramebuffer");
 #endif
             if (fbm) {
-                if (fRegLock && (fLateFramebufferLoop = IOWorkLoop::workLoop())) {
+                if (fRegLock && nvAccelLateRegistrationRequested() && (fLateFramebufferLoop = IOWorkLoop::workLoop())) {
                     fLateFramebufferTimer = IOTimerEventSource::timerEventSource(this, registerLateFramebuffers);
                     if (!fLateFramebufferTimer ||
                         fLateFramebufferLoop->addEventSource(fLateFramebufferTimer) != kIOReturnSuccess) {
