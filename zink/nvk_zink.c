@@ -2,7 +2,11 @@
 #include "nvk_zink.h"
 #include "nvk_zink_private.h"
 #include "nvk_present.h"
+#include "zink/zink_batch.h"
+#include "zink/zink_fence.h"
 #include "zink/zink_screen.h"
+#include "util/os_time.h"
+#include "util/timespec.h"
 #include <stdio.h>
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
@@ -68,6 +72,38 @@ static unsigned skip_flush_interval(void)
    return end != v ? (unsigned)n : 16;
 }
 
+static bool wait_fence_submitted(struct pipe_screen *pscreen,
+                                 struct pipe_fence_handle *pfence,
+                                 uint64_t timeout_ns)
+{
+   struct zink_screen *screen = zink_screen(pscreen);
+   if (!pfence || screen->device_lost) return false;
+   struct zink_tc_fence *mfence = zink_tc_fence(pfence);
+   const int64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
+   if (!util_queue_fence_is_signalled(&mfence->ready) &&
+       !util_queue_fence_wait_timeout(&mfence->ready, abs_timeout))
+      return false;
+   if (!mfence->fence) return !screen->device_lost;
+   struct zink_fence *fence = mfence->fence;
+   struct zink_batch_state *bs = zink_batch_state(fence);
+   mtx_lock(&bs->usage.mtx);
+   while (bs->usage.submit_count == mfence->submit_count && !p_atomic_read(&fence->submitted)) {
+      if (abs_timeout <= os_time_get_nano()) {
+         mtx_unlock(&bs->usage.mtx);
+         return false;
+      }
+      struct timespec ts;
+      timespec_from_nsec(&ts, abs_timeout);
+      u_cnd_monotonic_timedwait(&bs->usage.flush, &bs->usage.mtx, &ts);
+   }
+   const uint32_t submit_diff = bs->usage.submit_count - mfence->submit_count;
+   const bool submitted = p_atomic_read(&fence->submitted);
+   const bool lost = bs->is_device_lost || screen->device_lost;
+   mtx_unlock(&bs->usage.mtx);
+   if (lost) return false;
+   return submit_diff > 1 || (submit_diff == 1 && submitted);
+}
+
 static void *async_present_main(void *arg)
 {
    struct nvk_zink_context *ctx = arg;
@@ -84,20 +120,37 @@ static void *async_present_main(void *arg)
       }
       job = ctx->async_job;
       memset(&ctx->async_job, 0, sizeof(ctx->async_job));
+      ctx->async_active_slot = job.slot;
+      p_atomic_set(&ctx->async_busy, 1);
+      pthread_cond_broadcast(&ctx->async_done);
       pthread_mutex_unlock(&ctx->async_lock);
 
       bool ok = !p_atomic_read(&ctx->screen->uncertain) && job.fence &&
-                screen->fence_finish(screen, NULL, job.fence, 5000000000ull);
-      if (job.fence) screen->fence_reference(screen, &job.fence, NULL);
+                wait_fence_submitted(screen, job.fence, 5000000000ull);
       if (!ok) {
+         if (job.fence) screen->fence_reference(screen, &job.fence, NULL);
          p_atomic_set(&ctx->screen->uncertain, 1);
          fprintf(stderr, "NVK Zink: asynchronous completion uncertain; share group quarantined\n");
       } else {
          int copied = nvk_zink_copy_vram(screen, job.image, job.surface);
          if (copied < 0) {
+            screen->fence_reference(screen, &job.fence, NULL);
             p_atomic_set(&ctx->screen->uncertain, 1);
+         } else if (copied == 0) {
+            bool finished = screen->fence_finish(screen, NULL, job.fence, 5000000000ull);
+            screen->fence_reference(screen, &job.fence, NULL);
+            if (!finished) {
+               p_atomic_set(&ctx->screen->uncertain, 1);
+               fprintf(stderr, "NVK Zink: asynchronous completion uncertain; share group quarantined\n");
+            } else {
+               if (job.release) job.release(job.frame);
+               CFRelease(job.surface);
+               pipe_resource_reference(&job.image, NULL);
+            }
          } else {
-            if (copied > 0 && job.publish) job.publish(job.frame);
+            screen->fence_finish(screen, NULL, job.fence, 0);
+            screen->fence_reference(screen, &job.fence, NULL);
+            if (job.publish) job.publish(job.frame);
             if (job.release) job.release(job.frame);
             CFRelease(job.surface);
             pipe_resource_reference(&job.image, NULL);
@@ -105,7 +158,8 @@ static void *async_present_main(void *arg)
       }
 
       pthread_mutex_lock(&ctx->async_lock);
-      p_atomic_set(&ctx->async_busy, 0);
+      if (!ctx->async_job.pending)
+         p_atomic_set(&ctx->async_busy, 0);
       pthread_cond_broadcast(&ctx->async_done);
       pthread_mutex_unlock(&ctx->async_lock);
    }
@@ -430,7 +484,8 @@ NVK_EXPORT void nvk_zink_present_release(struct nvk_zink_context *ctx)
    /* Drain even when this Mesa context is not current (GLD teardown). The
     * imports retain the surface while NVK can still access its pinned pages. */
    if (!finish(ctx)) return;
-   pipe_resource_reference(&ctx->native_image, NULL);
+   for (unsigned i = 0; i < 2; ++i)
+      pipe_resource_reference(&ctx->native_image[i], NULL);
    for (unsigned i = 0; i < 2; ++i) {
       if (!nvk_zink_present_wait(ctx, i)) return;
       pipe_resource_reference(&ctx->present[i].buffer, NULL);
@@ -637,20 +692,26 @@ NVK_EXPORT int nvk_zink_present_native_async(struct nvk_zink_context *ctx, IOSur
       return 0;
    if (p_atomic_read(&ctx->screen->uncertain)) return -1;
    if (!async_present_enabled() || nvk_zink_has_present_observer()) return 0;
-   async_present_drain(ctx, false);
-   if (p_atomic_read(&ctx->screen->uncertain)) return -1;
 
    if (!ctx->async_started) {
       if (pthread_create(&ctx->async_thread, NULL, async_present_main, ctx) != 0)
          return 0;
       ctx->async_started = true;
    }
+
+   pthread_mutex_lock(&ctx->async_lock);
+   while (ctx->async_job.pending)
+      pthread_cond_wait(&ctx->async_done, &ctx->async_lock);
+   const unsigned slot = p_atomic_read(&ctx->async_busy) ? (ctx->async_active_slot ^ 1u) : 0u;
+   pthread_mutex_unlock(&ctx->async_lock);
+   if (p_atomic_read(&ctx->screen->uncertain)) return -1;
+
    struct pipe_resource templ = {.target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM,
       .width0 = ctx->width, .height0 = ctx->height, .depth0 = 1, .array_size = 1,
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW};
-   if (!ctx->native_image)
-      ctx->native_image = ctx->screen->fscreen.screen->resource_create(ctx->screen->fscreen.screen, &templ);
-   struct pipe_resource *image = ctx->native_image;
+   if (!ctx->native_image[slot])
+      ctx->native_image[slot] = ctx->screen->fscreen.screen->resource_create(ctx->screen->fscreen.screen, &templ);
+   struct pipe_resource *image = ctx->native_image[slot];
    if (!image) return 0;
    if (!blit_default(ctx, image, 0, opaque)) return 0;
 
@@ -664,6 +725,7 @@ NVK_EXPORT int nvk_zink_present_native_async(struct nvk_zink_context *ctx, IOSur
    pipe_resource_reference(&retained_image, image);
    pthread_mutex_lock(&ctx->async_lock);
    ctx->async_job.pending = true;
+   ctx->async_job.slot = slot;
    ctx->async_job.image = retained_image;
    ctx->async_job.fence = fence;
    ctx->async_job.surface = (IOSurfaceRef)CFRetain(surface);
@@ -685,16 +747,34 @@ NVK_EXPORT int nvk_zink_present_native(struct nvk_zink_context *ctx, IOSurfaceRe
    struct pipe_resource templ = {.target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM,
       .width0 = ctx->width, .height0 = ctx->height, .depth0 = 1, .array_size = 1,
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW};
-   if (!ctx->native_image)
-      ctx->native_image = ctx->screen->fscreen.screen->resource_create(ctx->screen->fscreen.screen, &templ);
-   struct pipe_resource *image = ctx->native_image;
+   if (!ctx->native_image[0])
+      ctx->native_image[0] = ctx->screen->fscreen.screen->resource_create(ctx->screen->fscreen.screen, &templ);
+   struct pipe_resource *image = ctx->native_image[0];
    if (!image) return 0;
    int result = 0;
-   /* Mesa already stores this default drawable with its top row first.
-    * Apple GL presentation needs a flip; CAMetalLayer presentation does not. */
-   if (blit_default(ctx, image, 0, opaque) && finish(ctx))
-      result = nvk_zink_copy_vram(ctx->screen->fscreen.screen, image, surface);
-   if (result < 0) p_atomic_set(&ctx->screen->uncertain, 1);
+   struct pipe_screen *screen = ctx->screen->fscreen.screen;
+   if (blit_default(ctx, image, 0, opaque)) {
+      struct pipe_fence_handle *fence = NULL;
+      st_context_flush(ctx->st, ST_FLUSH_END_OF_FRAME, &fence, NULL, NULL);
+      if (!fence || !wait_fence_submitted(screen, fence, 5000000000ull)) {
+         if (fence) screen->fence_reference(screen, &fence, NULL);
+         p_atomic_set(&ctx->screen->uncertain, 1);
+         fprintf(stderr, "NVK Zink: completion uncertain; share group quarantined\n");
+         return -1;
+      }
+      result = nvk_zink_copy_vram(screen, image, surface);
+      if (result > 0) {
+         screen->fence_finish(screen, NULL, fence, 0);
+      } else if (result == 0) {
+         if (!screen->fence_finish(screen, ctx->st->pipe, fence, 5000000000ull)) {
+            p_atomic_set(&ctx->screen->uncertain, 1);
+            fprintf(stderr, "NVK Zink: completion uncertain; share group quarantined\n");
+         }
+      } else {
+         p_atomic_set(&ctx->screen->uncertain, 1);
+      }
+      screen->fence_reference(screen, &fence, NULL);
+   }
    return p_atomic_read(&ctx->screen->uncertain) ? -1 : result;
 }
 
