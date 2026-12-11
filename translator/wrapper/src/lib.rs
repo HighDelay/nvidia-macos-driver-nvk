@@ -1377,19 +1377,7 @@ define internal void @_GLOBAL__sub_I_fc.metal() #3 section "air.static_init" {
 }
 
 
-#[no_mangle]
-pub unsafe extern "C" fn nvmtl_rebase_storage16(
-    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
-) -> i32 {
-    if mask.is_null() { return -1; }
-    let mut masks = [0; 3];
-    let result = nvmtl_rebase_storage(data, len, out, out_len, masks.as_mut_ptr(), 0);
-    if result == 0 { *mask = masks[1]; }
-    result
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nvmtl_rebase_storage(
+unsafe fn rebase_storage_impl(
     data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, masks: *mut u32,
     include_image_formats: u32,
 ) -> i32 {
@@ -1412,6 +1400,29 @@ pub unsafe extern "C" fn nvmtl_rebase_storage(
         Ok(None) => 1,
         Err(_) => -1,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage16(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        if mask.is_null() { return -1; }
+        let mut masks = [0; 3];
+        let result = rebase_storage_impl(data, len, out, out_len, masks.as_mut_ptr(), 0);
+        if result == 0 { *mask = masks[1]; }
+        result
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, masks: *mut u32,
+    include_image_formats: u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        rebase_storage_impl(data, len, out, out_len, masks, include_image_formats)
+    })
 }
 // No Rust source under translator/ may hold a path that begins with the shell variable HOME followed by a slash: Rust does not
 // expand it, and a test reading such a path can only fail. The literal is assembled here so this file does not match itself.
