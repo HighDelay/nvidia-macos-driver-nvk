@@ -15,6 +15,10 @@ assert 'PE_parse_boot_argn("nvrmfbddc"' in fb and 'PE_parse_boot_argn("nvrmfbddc
 assert fb.index('publishDdcBus();') < fb.index('if (!super::start(provider))'), 'the bus must be published before super::start'
 assert 'isEqualTo(NVRM_DDC_FN)' in hook and 'nvrm_ddc_transfer' in hook, 'NVRM does not answer NVRMDdcTransfer'
 assert 'ddcSetPowered(ordinal != 0)' in fb, 'isPowered() is never made true'
+direct = rm[rm.index('if (isDirectDisplayPort'):rm.index('// The display\'s DDC port')]
+assert 'displayPortI2cTransfer(nv, r)' in direct
+assert 'if (r->status != NV_ERR_NOT_SUPPORTED)' in direct
+assert 'NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO' in rm and 'NV0073_CTRL_CMD_DP_AUXCH_I2C_TRANSFER_CTRL' in rm
 
 def extract(signature):
     start = fb.index('IOReturn NVRMNVDAFramebuffer::' + signature + '(')
