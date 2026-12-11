@@ -2697,7 +2697,10 @@ bool NVRMNVDAFramebuffer::activateStandby()
     // The standby framebuffer is about to become visible to WindowServer.
     clock_interval_to_deadline(15000, kMillisecondScale, &fBlackLutDeadline);
     takeEdid(sink.edid, sink.edidSize);
-    fDpyLost = false;
+    {
+        NVRMDisplayGate ddc(fDdcSinkLock);
+        fDpyLost = false;
+    }
     fStandby = false;
     publishTimingCaps();
     publishStartupTiming();

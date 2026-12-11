@@ -149,6 +149,9 @@ enable = extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController()')
 assert hotplug.index('IORecursiveLockUnlock(sl);') < hotplug.index('standby->activateStandby()')
 assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' in hotplug
 assert activation.index('validateInitialDviMode();') < activation.index('switchMode(kModeId, mode,')
+sink_release = '{\n        NVRMDisplayGate ddc(fDdcSinkLock);\n        fDpyLost = false;\n    }'
+assert activation.count(sink_release) == 1 and activation.count('fDpyLost = false;') == 1
+assert activation.index('takeEdid(sink.edid, sink.edidSize);') < activation.index(sink_release) < activation.index('fStandby = false;')
 init = extract(src, 'bool NVRMNVDAFramebuffer::kapiInit()')
 assert 'fStandby = version_major == 25 && nvrmStandbyRequested() &&' in init
 assert 'PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1' in src
@@ -164,9 +167,10 @@ using NvU64 = uint64_t;
 using IOReturn = int;
 constexpr unsigned kModeId = 1, kIOReturnSuccess = 0, kMillisecondScale = 1;
 #define FBLOG(...) ((void)0)
+static int gSinkGates;
 struct NVRMDisplayGate {
     explicit NVRMDisplayGate(bool = true) {}
-    template<class T> explicit NVRMDisplayGate(T *) {}
+    template<class T> explicit NVRMDisplayGate(T *lock) { assert(lock); ++gSinkGates; }
     bool valid() const { return true; }
 };
 struct NvKmsKapiDisplayMode { struct { unsigned hVisible, vVisible, refreshRate; } timings; };
@@ -180,6 +184,7 @@ static NVRMNVDAFramebuffer *gFBs[2];
 static int OSAddAtomic(int, int *v) { return *v; }
 static void clock_interval_to_deadline(unsigned ms, unsigned, NvU64 *value) { *value = ms; }
 struct NVRMNVDAFramebuffer {
+    int sinkLock = 0, *fDdcSinkLock = &sinkLock;
     unsigned fIndex=1, fHead=0, fDisplay=0, fConnector=0, fPitchAlign=256;
     bool fStandby=true, fSubmissionFaulted=false, fOwnsHead=false, fDpyLost=true;
     bool fHaveKmsMode=false, fBootInDT=true, fInternal=false, fVrrSupported=false;
@@ -237,6 +242,7 @@ int main() {
     assert(!fb.activateStandby() && fb.fDpyLost && !fb.fOwnsHead && gHeadsTaken == 1);
     assert(fb.fDisplay == 0 && fb.fConnector == 0 && fb.publications == 0);
     assert(fb.fMode.timings.hVisible == 0 && !fb.fHaveKmsMode);
+    assert(gSinkGates == 0);
     fb.result = 0;
     fb.dviRefresh = 60;
     assert(gDpy[1].vrr && fb.vrrAllowed());
@@ -247,7 +253,8 @@ int main() {
     assert(fb.fVrrSupported);
     assert(fb.fSize == nvrmfb_scanout_bytes(fb.fW, fb.fH, fb.fPitchAlign));
     assert(fb.fAllocSize == fb.fMemBytes && fb.fScalerMaxW == 1920);
-    assert(!fb.activateStandby() && fb.submissions == 2 && fb.publications == 1);
+    assert(gSinkGates == 1);
+    assert(!fb.activateStandby() && fb.submissions == 2 && fb.publications == 1 && gSinkGates == 1);
 
     NVRMNVDAFramebuffer fault;
     gFBs[1] = &fault;
