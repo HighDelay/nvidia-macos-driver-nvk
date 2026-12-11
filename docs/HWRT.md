@@ -86,7 +86,7 @@ self-consistent and the walk in `hwrt_ref.c` agrees with it, but P0 missed on th
 | R04 | u64 at 0x20 is the root offset, 0x380 in every build | MEASURED | 8 recorded builds |
 | R05 | u64 at 0x40 is all ones | MEASURED | 8 recorded builds |
 | R06 | u32 at 0x48 is 0x180 | MEASURED | 8 recorded builds |
-| R07 | u32 at 0x58 is the geometry count | MEASURED | 8 recorded builds (always 1: one geometry passed); needs a two-geometry capture to confirm positively (P3) |
+| R07 | u32 at 0x58 is the reachable box count | MEASURED | The original single-box captures have 1. The Windows RTX 5070 and RTX 4050 hierarchy captures match the count reached by the box walk. |
 | R08 | u32 at 0x60 is the primitive count | MEASURED | 8 recorded builds (1, 2, 4, 8, 16, 32, 64) |
 | R09 | u64 at 0xd0 is the structure's own address | MEASURED | 8 recorded builds |
 | R10 | size law: 1..8 prims 2560 B, 16 prims 3584, 32 prims 3712, 64 prims 5632 | MEASURED | 8 recorded builds |
@@ -235,6 +235,67 @@ leaves grouped under eight children. Windows used 13 leaves.
 All 23 captured queries matched Windows in all four words. Twenty-two used hardware traversal. The
 zero-mask instance used software and missed as expected. A separate 65-triangle BLAS and an eight-triangle
 BLAS with one inactive primitive both selected software and preserved the expected hit on primitive 0.
+
+### RTX 5070 single-root layouts through 96 primitives
+
+The flat root uses up to 12 child slots and up to eight triangles per child. A build
+with one triangle geometry can now use this encoding through 96 primitives. The same
+eligibility checks apply to inactive primitives and unsupported instance layouts.
+
+On the RTX 5070 with macOS 15.7.7, all 23 cases from the Windows NVIDIA 621.47 capture
+through 64 triangles matched all four result words. With software triangle hits disabled
+in a test renderer, each size from 65 to 96 passed the strip probe under four ray flag
+sets, with 20,480 hit and miss checks. The standalone Vulkan and D3D12 inline-query
+benchmark also passed at 65, 72, 95 and 96 triangles. The 97- and 1,024-triangle
+controls retained software traversal. The monitors recorded no GPU fault or WindowServer
+restart during those runs.
+
+### Windows hierarchy references
+
+On the RTX 5070 with NVIDIA 621.47, the hierarchy capture passed 20,011 Vulkan ray
+queries and the smaller scene capture passed 2,082. The 19 overlapping layouts matched
+between captures. All hierarchy ray rows matched the RTX 4050 Laptop GPU on NVIDIA
+581.86 and the NVK software baseline. The original ray hit primitive 0 at exactly
+`t = 1`.
+
+Run `python3 nvk/hwrt/hwrt_hierarchy_check.py <capture.zip>` to walk the 128-byte
+boxes from the recorded root. An active child record with a zero descriptor links
+to another box. Add the node-relative offset at `0x1c` to the current box index to
+find the first box child, then advance one box for each successive box child. The
+check verifies the visited count against `0x58` and checks each child's origin
+against the parent slot's quantized bounds.
+
+| RTX 5070 Windows layout | Structure | Boxes | Levels |
+| --- | --- | ---: | ---: |
+| 96-triangle strip | BLAS | 3 | 2 |
+| 1,024-triangle strip | BLAS | 27 | 3 |
+| 4,096-triangle strip | BLAS | 125 | 3 |
+| 4,096 triangles in two clusters | BLAS | 157 | 3 |
+| 1,024 instances | TLAS | 205 | 4 |
+
+### RTX 5070 hierarchy encoder
+
+NVK builds larger triangle structures and multi-instance structures in 128-byte
+boxes with up to 12 children. A leaf box groups up to 96 triangles or 12 instances.
+Larger builds add as many box levels as the build requires within the device's
+advertised acceleration-structure limits. Each level uses the exact bounds saved
+by the previous level. Box links and parent links are relative to the current box.
+Builds with inactive entries or unsupported geometry fall back to software.
+
+The hardware result for a hierarchical TLAS returns its one-based instance ID in
+word 4. Hierarchical BLAS leaves report a flat input index. NVK uses that index to
+recover the original primitive and geometry IDs and the per-geometry flags from
+the software BVH's triangle record. This also preserves separate geometry IDs
+when adjacent input triangles share a hardware leaf block.
+
+On the RTX 5070 with macOS 15.7.7, all 20,011 Windows ray rows matched the NVK
+replay. With software triangle hits disabled in a diagnostic renderer, 20,009 of
+those rows passed using the RT cores, including the 4,096-triangle clustered
+layouts and the 1,024-instance layout. The two masked-overlap rays passed with
+software traversal. The strict Vulkan benchmark passed through 16,384 triangles,
+and the standalone Proton D3D12 inline query passed at 1,024, 4,096 and 16,384
+triangles. The monitored dispatches completed without device loss, GPU recovery,
+or a WindowServer restart.
 
 **P1 fit the measured rows.** Capture bottom-level structures for the cases `A`, `B`, `n02` .. `n64` and the nine `poke_*`
 cases (definitions in the header of `hwrt_layout_check.py`) with the vendor driver on the Linux boot, copy the dumps into

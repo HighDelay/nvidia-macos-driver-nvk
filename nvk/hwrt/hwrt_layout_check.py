@@ -65,7 +65,7 @@ def rows(dumps):
         each("R04", "the u64 at 0x20 is 0x380: the root node sits at a fixed offset", lambda k, b: u64(b, 0x20) == 0x380),
         each("R05", "the u64 at 0x40 is all ones", lambda k, b: u64(b, 0x40) == 0xFFFFFFFFFFFFFFFF),
         each("R06", "the u32 at 0x48 is 0x180", lambda k, b: u32(b, 0x48) == 0x180),
-        each("R07", "the u32 at 0x58 is the geometry count (1: one geometry was passed)", lambda k, b: u32(b, 0x58) == 1),
+        each("R07", "the u32 at 0x58 is 1 in the original single-box captures", lambda k, b: u32(b, 0x58) == 1),
         each("R08", "the u32 at 0x60 is the primitive count", lambda k, b: u32(b, 0x60) == PRIMS[k]),
         each("R09", "the u64 at 0xd0 is the structure's own 256-aligned device address (nonzero, low 8 bits clear)",
              lambda k, b: u64(b, 0xD0) != 0 and u64(b, 0xD0) & 0xFF == 0),

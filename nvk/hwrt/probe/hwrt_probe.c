@@ -30,7 +30,7 @@ static VkPhysicalDeviceMemoryProperties memprops;
 
 struct buf { VkBuffer b; VkDeviceMemory m; VkDeviceAddress addr; void *map; VkDeviceSize size; };
 
-static int has_gb205_triangle_layout(const struct buf *as, const char *level)
+static int has_gb205_triangle_layout(const struct buf *as, const char *level, uint32_t generation)
 {
    uint32_t offset, appendix[6];
    if (as->size < 48)
@@ -41,7 +41,7 @@ static int has_gb205_triangle_layout(const struct buf *as, const char *level)
       return 0;
    memcpy(appendix, bytes + offset, sizeof(appendix));
    printf("%s generation=%u structure=%u flags=%u\n", level, appendix[1], appendix[2], appendix[5]);
-   return appendix[0] == 0x54525748u && appendix[1] == 2 && appendix[2] != 0 &&
+   return appendix[0] == 0x54525748u && appendix[1] == generation && appendix[2] != 0 &&
           appendix[2] <= as->size - offset - 256 && appendix[5] == 0;
 }
 
@@ -70,7 +70,8 @@ static struct buf mkbuf(VkDeviceSize size, VkBufferUsageFlags usage)
 }
 
 /* ---- the scene and the CPU reference ------------------------------------------------------------------------------- */
-static float tris[64 * 9]; static int ntri;
+enum { MAX_FLAT_TRIANGLES = 96, MAX_STRIP_TRIANGLES = 16384 };
+static float tris[MAX_STRIP_TRIANGLES * 9]; static int ntri;
 
 static void scene(const char *c)
 {
@@ -81,7 +82,10 @@ static void scene(const char *c)
    } else if (c[0] == 'n') {
       char *end;
       long count = strtol(c + 1, &end, 10);
-      if (*end || count < 1 || count > 64) { fprintf(stderr, "case n1..n64\n"); exit(2); }
+      if (*end || count < 1 || count > MAX_STRIP_TRIANGLES) {
+         fprintf(stderr, "case n1..n%d\n", MAX_STRIP_TRIANGLES);
+         exit(2);
+      }
       ntri = (int)count;
       for (int i = 0; i < ntri; i++) { float x = 2.f * i; float t[9] = { x, 0, 0, x + 1, 0, 0, x, 1, 0 }; memcpy(tris + 9 * i, t, sizeof t); }
    } else { fprintf(stderr, "unknown case %s\n", c); exit(2); }
@@ -223,8 +227,10 @@ int main(int argc, char **argv)
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                                0, 1, &built, 0, NULL, 0, NULL));
 
-   if (hardware_strip && (!has_gb205_triangle_layout(&bstore, "BLAS") || !has_gb205_triangle_layout(&tstore, "TLAS"))) {
-      fprintf(stderr, "FAIL hardware strip: both structures must select generation-2 hardware traversal.\n");
+   const uint32_t blas_generation = ntri > MAX_FLAT_TRIANGLES ? 3 : 2;
+   if (hardware_strip && (!has_gb205_triangle_layout(&bstore, "BLAS", blas_generation) ||
+                          !has_gb205_triangle_layout(&tstore, "TLAS", 2))) {
+      fprintf(stderr, "FAIL hardware strip: expected generation-%u BLAS and generation-2 TLAS.\n", blas_generation);
       return 1;
    }
 
@@ -281,7 +287,7 @@ int main(int argc, char **argv)
    const uint32_t flagsets[4] = { 0x01 /* opaque */, 0x01 | 0x10 /* cull back */, 0x01 | 0x20 /* cull front */, 0x02 /* no-opaque, every candidate confirmed */ };
    VkMemoryBarrier readback = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
    int bad = 0, hits = 0;
-   const int flag_count = (p0 || hardware_strip) ? 1 : 4;
+   const int flag_count = p0 ? 1 : 4;
    for (int fs = 0; fs < flag_count; fs++) {
       uint32_t pc[3] = { flagsets[fs], 0xff, ray_count };
       memset(ob.map, 0xa5, ray_count * 16);
@@ -291,16 +297,25 @@ int main(int argc, char **argv)
       uint32_t (*o)[4] = ob.map; int badf = 0;
       for (int i = 0; i < ray_count; i++) {
          float t = 0; uint32_t prim = 0; int front = 0;
-         int rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &front);
+         int rh;
+         if (hardware_strip) {
+            rh = i < ntri && !(flagsets[fs] & 0x20);
+            t = 1.f;
+            prim = (uint32_t)i;
+            front = 1;
+         } else {
+            rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &front);
+         }
          int gh = o[i][0] != 0xffffffffu; float gt; memcpy(&gt, &o[i][0], 4);
          int ok = rh == gh && (!rh || (fabsf(gt - t) <= 4e-6f * fmaxf(1.f, fabsf(t)) && o[i][1] == prim && (int)((o[i][3] >> 8) & 1) == front));
          if (p0 || hardware_strip) {
-            int expect_miss = p0_miss || (hardware_strip && i >= ntri);
+            int expect_miss = p0_miss || (hardware_strip && !rh);
             uint32_t expected_t = expect_miss ? 0xffffffffu : 0x3f800000u;
             uint32_t expected_prim = hardware_strip && !expect_miss ? (uint32_t)i : 0u;
             ok = ok && o[i][0] == expected_t && o[i][1] == expected_prim && o[i][2] == 0 &&
                  o[i][3] == (expect_miss ? 0u : 0x101u);
-            printf("Result words %08x %08x %08x %08x\n", o[i][0], o[i][1], o[i][2], o[i][3]);
+            if (ntri <= MAX_FLAT_TRIANGLES || i == 0)
+               printf("Result words %08x %08x %08x %08x\n", o[i][0], o[i][1], o[i][2], o[i][3]);
          }
          hits += rh; badf += !ok;
          if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u front=%d, device %s t=%g prim=%u front=%u\n", i, rh ? "hit" : "miss", t, prim, front, gh ? "hit" : "miss", gt, o[i][1], (o[i][3] >> 8) & 1);
