@@ -191,6 +191,9 @@ class StagePackage(unittest.TestCase):
         elif tool.endswith("/bin/nvk-runtime"):
             self.assertEqual(args[1], "check")
             self.assertEqual(Path(args[2]) / "bin/nvk-runtime", Path(tool))
+        elif tool == "/bin/bash" and len(args) == 3 and args[1].endswith("tools/display-brightness-sync/build.sh"):
+            program = self.put(Path(args[2]), b"brightness helper")
+            program.chmod(0o755)
         else:
             self.fail("unexpected command: " + repr(args))
         result = subprocess.CompletedProcess(args, status, stdout, "simulated failure" if status else "")
