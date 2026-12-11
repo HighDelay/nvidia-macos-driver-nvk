@@ -1,5 +1,19 @@
 # Retained fork changes for upstream merges
 
+## Direct DisplayPort DDC over AUX I2C, 2026-12-11
+
+Keep the [HighDelay PR #57](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/57) route for chip-connected
+DisplayPort DDC. The registered RM I2C adapter can acknowledge a transfer without reaching the monitor. Use
+`NV0073_CTRL_CMD_DP_AUXCH_I2C_TRANSFER_CTRL` for that display, and preserve the existing adapter path for other
+connectors and for an explicit `NV_ERR_NOT_SUPPORTED` result. DDC reply delay, per-display serialization, surface
+lifetime checks, readback and verification stay unchanged.
+
+On RTX 3080 / Tahoe 26.7.4, the rebuilt NVRM loaded with UUID `7FF04D68-87F4-3D31-85AC-90D01D6AB085`. A T2751U
+connected over DisplayPort changed physical brightness after previously returning an invalid VCP `0x10` reply. The
+HDMI-attached secondary display remained independent. A later rapid-write boot entered a nonresponding AUX state;
+a controlled run of two spaced changes completed and read back correctly. High-rate DDC stress and a dedicated
+sleep/wake matrix remain unqualified.
+
 ## Upstream main c14b4fed sync (v3.4-nvk)
 
 HighDelay tagged v3.4-nvk at c14b4fed, which adds only a README section
