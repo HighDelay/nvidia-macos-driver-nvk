@@ -53,4 +53,9 @@ cp "$HERE/sums_complete.sh" "$ROOT/sums_complete.sh"
 bash "$HERE/sums_refresh.sh" "$ROOT" sums_complete.sh
 cp "$HERE/ai_install.sh" "$ROOT/ai_install.sh" && chmod 755 "$ROOT/ai_install.sh"
 bash "$HERE/sums_refresh.sh" "$ROOT" ai_install.sh
+mkdir -p "$ROOT/lang"
+for code in en zh vi; do
+  cp "$HERE/lang/$code.sh" "$ROOT/lang/$code.sh" && chmod 644 "$ROOT/lang/$code.sh"
+  bash "$HERE/sums_refresh.sh" "$ROOT" "lang/$code.sh"
+done
 bash "$HERE/check_package.sh" "$ROOT"

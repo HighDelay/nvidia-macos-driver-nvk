@@ -347,6 +347,7 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         for name in ('install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
             shutil.copy2(ROOT / 'package' / name, payload / name)
             (payload / name).chmod(0o755)
+        base_tools.stage_installer_languages(payload)
         native_dlss = None
         if (payload / 'dlss_fetch.sh').is_file():
             run('/bin/bash', ROOT / 'build/build_dlss_cache.sh', payload)

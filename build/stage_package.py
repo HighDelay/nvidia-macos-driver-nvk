@@ -28,6 +28,7 @@ AIR_RUNTIME = PLUGIN / "Contents/MacOS/air-runtime"
 AIR_RUNTIME_LICENSE = PLUGIN / "Contents/Resources/air-runtime/LLVM-LICENSE.txt"
 FRAMEBUFFER = Path("Library/Extensions/NVRMFB.kext")
 NVRM = Path("Library/Extensions/NVRM.kext")
+INSTALLER_LANGUAGES = ("en.sh", "zh.sh", "vi.sh")
 AGDC = Path("Library/Extensions/NVRMAGDC.kext")
 ACCEL = {v: Path("Library/NullMoth/kexts") / v / "NVAccel.kext" for v in ("15", "26")}
 ACTIVE_ACCEL = Path("Library/Extensions/NVAccel.kext")
@@ -89,6 +90,18 @@ def validate_links(root):
 
 def regular(path):
     require(path.is_file() and not path.is_symlink(), "missing regular file: " + str(path))
+
+
+def stage_installer_languages(work):
+    languages = work / "lang"
+    require(not languages.is_symlink() and not languages.is_file(), "installer language folder must be a real folder")
+    languages.mkdir(exist_ok=True)
+    for name in INSTALLER_LANGUAGES:
+        regular(REPO / "package/lang" / name)
+        replace_file(REPO / "package/lang" / name, languages / name)
+        (languages / name).chmod(0o644)
+    extra = sorted(entry.name for entry in languages.iterdir() if entry.name not in INSTALLER_LANGUAGES)
+    require(not extra, "unexpected installer language files: " + ", ".join(extra))
 
 
 def bundle(path, executable):
@@ -676,6 +689,7 @@ def stage(args):
                 write_manifest(work / ACCEL[major].parent)
         replace_file(REPO / "package/sums_complete.sh", work / "sums_complete.sh")
         replace_file(REPO / "package/ai_install.sh", work / "ai_install.sh")
+        stage_installer_languages(work)
         for name in ("install.sh", "uninstall.sh", "ai_install.sh"):
             (work / name).chmod(0o755)
         validate_links(work)

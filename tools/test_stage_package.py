@@ -82,6 +82,33 @@ class StagePackage(unittest.TestCase):
         self.assertFalse((self.output / STAGE.RUNTIME / "air-opt").exists())
         STAGE.verify_manifest(self.output)
 
+    def test_installer_language_files_are_staged_and_listed(self):
+        self.plugin.write_bytes(b"new plugin using nvmtl-air-dis")
+        helper=self.put(self.build / "nvmtl-air-dis", b"open-source decoder")
+        helper.chmod(0o755)
+        self.args.air_dis=helper
+        self.put(self.base / "lang/zh.sh", b"MSG_STALE='old'\n")
+        self.seal_base()
+        with mock.patch.object(STAGE, "run", self.fake_run), mock.patch.object(STAGE.sys, "platform", "darwin"), redirect_stdout(io.StringIO()):
+            STAGE.stage(self.args)
+        listed = (self.output / "SHA256SUMS").read_text()
+        for name in ("en.sh", "zh.sh", "vi.sh"):
+            self.assertEqual((self.output / "lang" / name).read_bytes(), (ROOT / "package/lang" / name).read_bytes())
+            self.assertIn("./lang/" + name, listed)
+        STAGE.verify_manifest(self.output)
+
+    def test_unexpected_installer_language_file_is_not_published(self):
+        self.plugin.write_bytes(b"new plugin using nvmtl-air-dis")
+        helper=self.put(self.build / "nvmtl-air-dis", b"open-source decoder")
+        helper.chmod(0o755)
+        self.args.air_dis=helper
+        self.put(self.base / "lang/xx.sh", b"MSG_X='x'\n")
+        self.seal_base()
+        with mock.patch.object(STAGE, "run", self.fake_run), mock.patch.object(STAGE.sys, "platform", "darwin"):
+            with self.assertRaisesRegex(ValueError, "unexpected installer language files"):
+                STAGE.stage(self.args)
+        self.assertFalse(self.output.exists())
+
     def add_inherited_video_runtime(self, config):
         pin = json.loads((ROOT / "video/nvenc-source.json").read_text())
         records = self.base / STAGE.VIDEO_RECORDS

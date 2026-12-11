@@ -15,7 +15,8 @@ inst = (root / 'package/install.sh').read_text()
 if '# >>> audio-only' in inst:
     inst = inst[:inst.index('# >>> audio-only')] + inst[inst.index('# <<< audio-only'):]
 i = inst.find('libnvencvt.dylib" ] ||')
-check('install.sh stops when the package has no libnvencvt.dylib', i > 0 and 'die "this package has no libnvencvt.dylib' in inst[i:i + 300])
+check('install.sh stops when the package has no libnvencvt.dylib', i > 0 and 'die "$(msg NO_NVENCVT)"' in inst[i:i + 300]
+      and "MSG_NO_NVENCVT='this package has no libnvencvt.dylib" in (root / 'package/lang/en.sh').read_text())
 first_change = min(x for x in (inst.find('INSTALLING=1'), inst.find('ditto "$HERE/Library/GPUBundles/$b"')) if x > 0)
 check('the check comes before the install changes anything', 0 < i < first_change)
 stage = root / 'package/stage_nvencvt.sh'
@@ -48,11 +49,12 @@ if stage.exists() and platform.system() == 'Darwin' and shutil.which('clang'):
                         hashlib.sha256(b'b').hexdigest(), str(pkg)], check=True, capture_output=True)
         # install.sh runs sums_complete.sh, so the gate wants it in the tree and listed (as finish_package.sh does)
         shutil.copy(root / 'package/sums_complete.sh', pkg / 'sums_complete.sh')
+        shutil.copytree(root / 'package/lang', pkg / 'lang')
         (m / 'nvmtl-air-dis').write_bytes(b'#!/bin/sh\n'); (m / 'nvmtl-air-dis').chmod(0o755)
         subprocess.run(['bash', str(root / 'package/sums_refresh.sh'), str(pkg), 'Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis'], check=True, capture_output=True)
         (pkg / 'other').write_text('o')
         (pkg / 'SHA256SUMS').write_text((pkg / 'SHA256SUMS').read_text().replace('0000  ./other', hashlib.sha256(b'o').hexdigest() + '  ./other'))
-        subprocess.run(['bash', str(root / 'package/sums_refresh.sh'), str(pkg), 'sums_complete.sh'], check=True, capture_output=True)
+        subprocess.run(['bash', str(root / 'package/sums_refresh.sh'), str(pkg), 'sums_complete.sh', 'lang/en.sh', 'lang/zh.sh', 'lang/vi.sh'], check=True, capture_output=True)
         r = subprocess.run(['bash', str(chk), str(pkg)], capture_output=True, text=True)
         check('the package check passes a staged tree', r.returncode == 0, r.stdout.strip()[-80:])
         (m / 'libnvencvt.dylib').write_bytes((m / 'libnvencvt.dylib').read_bytes() + b'x')
