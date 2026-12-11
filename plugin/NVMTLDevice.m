@@ -3345,10 +3345,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; return e; }
 - (id<MTLSharedEvent>)newSharedEvent {
     // Native Metal command buffers require a kernel-backed event for cross-GPU waits and signals.
-    id<MTLSharedEvent> nativeEvent = [super newSharedEvent];
+    id<MTLSharedEvent> nativeEvent = nil;
+    if ([MTLIOAccelDevice instancesRespondToSelector:@selector(newSharedEvent)]) nativeEvent = [super newSharedEvent];
     if (nativeEvent) return nativeEvent;
-    // A software event cannot be passed to a command buffer on a native device.
-    if (nvmtl_other_metal_gpu()) return nil;
     NVMTLSharedEvent *event = [NVMTLSharedEvent new];
     event->_dev = self;
     return event;
