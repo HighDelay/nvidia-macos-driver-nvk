@@ -1001,6 +1001,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IONotifier *fSleepTap = nullptr;
     volatile SInt32 fWillSleepOff = 0;
     static IOReturn sleepTap(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info);
+    IORecursiveLock *fDdcSinkLock = nullptr;
     bool fDpyLost = false;   // the connector is disconnected; re-sense after its EDID is restored
     // macOS can send an all-black output LUT while a connector is coming online.
     // After the connection settles, deliberate fades and blackouts work normally.
@@ -1117,7 +1118,6 @@ public:
     thread_call_t fDdcCheckCall = nullptr;
     NVRMBrightnessCheck fDdcCheck;
     UInt64 fDdcBatchUntil = 0;
-    IORecursiveLock *fDdcSinkLock = nullptr; // native DDC writes and changes to the sink; never taken by flips
     bool fDdcInFlight = false;
     bool fDdcPowered = false;
     bool fDdcSinkHasAudio = false;
@@ -4151,7 +4151,6 @@ void NVRMNVDAFramebuffer::free()
 
 IOReturn NVRMNVDAFramebuffer::enableController()
 {
-    FBLOG("enableController");
     if (fDdcBrightness && !fDdcBrightnessGate) {
         if (IOWorkLoop *loop = getWorkLoop()) {
             IOCommandGate *gate = IOCommandGate::commandGate(this);
@@ -4164,6 +4163,7 @@ IOReturn NVRMNVDAFramebuffer::enableController()
             }
         }
     }
+    FBLOG("enableController");
     fEnableAbs = mach_absolute_time();
     const bool ok = applyMode();
     // IOFramebuffer marks the controller dead if this open fails. Keep it
