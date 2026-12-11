@@ -19,6 +19,7 @@ def function(marker):
     raise AssertionError(f"unclosed function: {marker}")
 
 
+requested = function("bool NVRM::nvrmS3FixRequested() const")
 enabled = function("bool NVRM::nvrmS3FixEnabled() const")
 suspend = function("bool NVRM::gpuSuspend(bool runtime)")
 resume = function("bool NVRM::gpuResume(bool runtime)")
@@ -29,12 +30,14 @@ rtd3 = function("nv_rtd3_ops NVRM::rtd3Ops()")
 stop = function("void NVRM::stop(IOService *provider)")
 free = function("void NVRM::free()")
 
-assert 'PE_parse_boot_argn("nvrms3fix"' in enabled
-assert 'PE_parse_boot_argn("nvrmloqs3"' in enabled
-assert 'fPCI->configRead16(0x00) != 0x10de' in enabled
-assert 'getProperty("IOPMDeepIdleSupported") == kOSBooleanFalse' in enabled
+assert 'PE_parse_boot_argn("nvrms3fix"' in requested
+assert 'PE_parse_boot_argn("nvrmloqs3"' in requested
+assert 'getProperty("IOPMDeepIdleSupported") == kOSBooleanFalse' in requested
+assert "configRead16" not in requested
+assert "nvrmS3FixRequested() && fPCI->configRead16(0x00) == 0x10de" in enabled
 assert "if (!runtime) saveS3PanelState();" in suspend
-assert "const bool s3Wake = !runtime && nvrmS3FixEnabled();" in resume
+assert "const bool s3Wake = !runtime && nvrmS3FixRequested();" in resume
+assert "nvrmS3FixEnabled" not in resume
 assert "if (!ok && s3Wake)" in resume
 assert "attempt <= 10" in resume and "IOSleep(50);" in resume
 assert "if (runtime && st != NV_OK) gpuResume(true);" in suspend

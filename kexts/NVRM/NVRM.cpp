@@ -197,6 +197,7 @@ private:
     bool gpuSuspend(bool runtime = false);
     bool gpuResume(bool runtime = false);
     S3PanelState fS3PanelState;
+    bool nvrmS3FixRequested() const;
     bool nvrmS3FixEnabled() const;
     IOACPIPlatformDevice *findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi);
     void clearS3PanelState();
@@ -2412,16 +2413,21 @@ static bool s3HasMuxMethods(IOACPIPlatformDevice *dev)
            dev->validateObject("MXDS") == kIOReturnSuccess;
 }
 
-bool NVRM::nvrmS3FixEnabled() const
+bool NVRM::nvrmS3FixRequested() const
 {
     UInt32 enabled = 0;
     const bool hasArg = (PE_parse_boot_argn("nvrms3fix", &enabled, sizeof enabled) && enabled == 1) ||
                         (PE_parse_boot_argn("nvrmloqs3", &enabled, sizeof enabled) && enabled == 1);
-    if (!hasArg || !fPCI || fPCI->configRead16(0x00) != 0x10de)
+    if (!hasArg || !fPCI)
         return false;
 
     auto root = getPMRootDomain();
     return root && root->getProperty("IOPMDeepIdleSupported") == kOSBooleanFalse;
+}
+
+bool NVRM::nvrmS3FixEnabled() const
+{
+    return nvrmS3FixRequested() && fPCI->configRead16(0x00) == 0x10de;
 }
 
 IOACPIPlatformDevice *NVRM::findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi)
@@ -2647,7 +2653,7 @@ bool NVRM::gpuResume(bool runtime)
     LOG("wake #%u: resuming the GPU", fPmCycles);
     nv_xnu_pm_take();
     bool ok = pciRestoreAfterWake() && gpuAnswers();
-    const bool s3Wake = !runtime && nvrmS3FixEnabled();
+    const bool s3Wake = !runtime && nvrmS3FixRequested();
     if (!ok && s3Wake) {
         for (unsigned attempt = 1; attempt <= 10 && !ok; attempt++) {
             IOSleep(50);
