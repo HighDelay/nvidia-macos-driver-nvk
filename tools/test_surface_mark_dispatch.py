@@ -134,7 +134,8 @@ static bool OSCompareAndSwap(SInt32 old, SInt32 value, SInt32 *address) {
 static void OSAddAtomic64(SInt64 value, SInt64 *address) { __atomic_fetch_add(address, value, __ATOMIC_RELAXED); }
 static void proc_selfname(char *name, int length) { std::snprintf(name, length, "%s", caller); }
 static task_t current_task() { return reinterpret_cast<void *>(1); }
-static uint32_t kauth_getuid() { return kNvWindowServerUid; }
+static thread_local uint32_t callerUid = kNvWindowServerUid;
+static uint32_t kauth_getuid() { return callerUid; }
 static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
 static void nvSurfMark(unsigned int id, bool pending);
 @@PENDING@@
@@ -369,7 +370,10 @@ static void dispatchChecks() {
     // Production NVAccel authorization refuses other processes and disabled marks.
     caller="OBS"; p=request(9);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
-    caller="WindowServer"; gSurfGpuOn=0;
+    caller="WindowServer"; callerUid=501;
+    auto unprivileged=request(10,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&unprivileged,sizeof unprivileged) && unprivileged.status==NVRM_SS_OFF && !isPending(10));
+    callerUid=kNvWindowServerUid; gSurfGpuOn=0;
     auto disabled=request(10,NVRM_SS_PLANE_GPU_MARK|1);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&disabled,sizeof disabled) && disabled.status==NVRM_SS_OFF && !isPending(10));
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && !isPending(9));
