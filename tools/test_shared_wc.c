@@ -156,6 +156,40 @@ int main(void)
           n1 == 1 && n2 == 0 && n3 == 1 && rr[0].lo == 4 * NVMTL_SWC_PAGE && rr[0].hi == 5 * NVMTL_SWC_PAGE && memcmp(host, vram, N) == 0);
       nvmtl_swc_free(&ro); }
 
+    { const size_t big = 601 * (size_t)NVMTL_SWC_PAGE + 77;
+      unsigned char *bh = malloc(big), *bv = malloc(big);
+      nvmtl_swc bs; nvmtl_swc_range br[32];
+      int ok = bh && bv && nvmtl_swc_init(&bs, big) == 0 && bs.pages >= 512;
+      if (ok) {
+          for (size_t i = 0; i < big; i++) bh[i] = (unsigned char)(i * 31 + 9);
+          int n = nvmtl_swc_before_submit(&bs, bh, br, 32);
+          ok = n == 1 && br[0].lo == 0 && br[0].hi == big;
+          memcpy(bv, bh, big);
+          ok = ok && nvmtl_swc_before_submit(&bs, bh, br, 32) == 0;
+          const size_t pages[] = { 0, 149, 150, 151, 300, 451, 600, 601 };
+          for (size_t k = 0; k < sizeof pages / sizeof pages[0]; k++) bh[pages[k] * NVMTL_SWC_PAGE + (pages[k] == 601 ? 76 : 5)] ^= 0x3C;
+          n = nvmtl_swc_before_submit(&bs, bh, br, 32);
+          ok = ok && n == 5 && br[0].lo == 0 && br[0].hi == NVMTL_SWC_PAGE
+               && br[1].lo == 149 * (size_t)NVMTL_SWC_PAGE && br[1].hi == 152 * (size_t)NVMTL_SWC_PAGE
+               && br[2].lo == 300 * (size_t)NVMTL_SWC_PAGE && br[2].hi == 301 * (size_t)NVMTL_SWC_PAGE
+               && br[3].lo == 451 * (size_t)NVMTL_SWC_PAGE && br[3].hi == 452 * (size_t)NVMTL_SWC_PAGE
+               && br[4].lo == 600 * (size_t)NVMTL_SWC_PAGE && br[4].hi == big;
+          for (int i = 0; i < n; i++) memcpy(bv + br[i].lo, bh + br[i].lo, br[i].hi - br[i].lo);
+          ok = ok && memcmp(bh, bv, big) == 0;
+          for (size_t p = 0; p < bs.pages; p += 7) bh[p * NVMTL_SWC_PAGE] ^= 1;
+          nvmtl_swc_range two[2];
+          n = nvmtl_swc_before_submit(&bs, bh, two, 2);
+          for (int i = 0; i < n; i++) memcpy(bv + two[i].lo, bh + two[i].lo, two[i].hi - two[i].lo);
+          ok = ok && n == 2 && memcmp(bh, bv, big) == 0;
+          nvmtl_swc_range wide[40];
+          bh[333 * NVMTL_SWC_PAGE] ^= 2;
+          n = nvmtl_swc_before_submit(&bs, bh, wide, 40);
+          ok = ok && n == 1 && wide[0].lo == 333 * (size_t)NVMTL_SWC_PAGE && wide[0].hi == 334 * (size_t)NVMTL_SWC_PAGE;
+          nvmtl_swc_free(&bs);
+      }
+      free(bh); free(bv);
+      ARM("a buffer of over 512 pages finds changed pages in every chunk, merges ranges across chunk edges and folds extras", ok); }
+
     nvmtl_swc_free(&s);
     printf("%s\n", fails ? "FAILED" : "all arms passed");
     return fails != 0;
