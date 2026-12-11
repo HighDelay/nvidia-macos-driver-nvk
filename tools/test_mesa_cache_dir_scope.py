@@ -27,6 +27,16 @@ extern char **environ;
 #define nvlog(...) ((void)0)
 static bool g_exported_cache_dir;
 static const char *seen_during_init;
+static size_t fixture_confstr(int name, char *out, size_t capacity)
+{
+    if (name != _CS_DARWIN_USER_CACHE_DIR) return 0;
+    const char *path = getenv("NVMTL_TEST_MESA_CACHE_ROOT");
+    if (!path) return 0;
+    const size_t size = strlen(path) + 1;
+    if (size <= capacity) memcpy(out, path, size);
+    return size;
+}
+#define confstr fixture_confstr
 static int nvmtl_vk_initialize(void)
 {
 @@BLOCK@@
@@ -74,6 +84,7 @@ with tempfile.TemporaryDirectory() as d:
     unwritable_home.mkdir(mode=0o555)
     base = {k: v for k, v in os.environ.items() if k not in ('MESA_SHADER_CACHE_DIR', 'XDG_CACHE_HOME', 'NVMTL_NO_MESA_CACHE_DIR')}
     base['HOME'] = str(unwritable_home)
+    base['NVMTL_TEST_MESA_CACHE_ROOT'] = str(d) + '/'
 
     during, child = build_and_run(d, once, base)
     arm('a process without a writable HOME gets a cache folder while Vulkan starts', during.endswith('nvmtl-mesa'), during)
