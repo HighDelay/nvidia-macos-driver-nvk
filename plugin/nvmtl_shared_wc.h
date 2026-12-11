@@ -21,6 +21,9 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 #define NVMTL_SWC_PAGE 4096u
 
@@ -34,11 +37,66 @@ typedef struct nvmtl_swc {
 /* a byte range of the buffer */
 typedef struct nvmtl_swc_range { size_t lo, hi; } nvmtl_swc_range;
 
+#if defined(__x86_64__)
+static inline int nvmtl_swc_has_sse42(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned eax = 1, ebx = 0, ecx = 0, edx = 0;
+        __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+        cached = (int)((ecx >> 20) & 1u);
+    }
+    return cached;
+}
+
+__attribute__((target("sse4.2")))
+static inline uint64_t nvmtl_swc_hash_sse42(const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
+    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (uint64_t)n;
+    uint64_t h2 = 0x94D049BB133111EBull ^ (uint64_t)n;
+    uint64_t h3 = 0xD6E8FEB86659FD93ull ^ (uint64_t)n;
+    while (n >= 32) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, b, 8);
+        memcpy(&v1, b + 8, 8);
+        memcpy(&v2, b + 16, 8);
+        memcpy(&v3, b + 24, 8);
+        h0 = __builtin_ia32_crc32di(h0, v0);
+        h1 = __builtin_ia32_crc32di(h1, v1);
+        h2 = __builtin_ia32_crc32di(h2, v2);
+        h3 = __builtin_ia32_crc32di(h3, v3);
+        b += 32;
+        n -= 32;
+    }
+    h0 = (h0 ^ (h2 << 32)) * 0xFF51AFD7ED558CCDull;
+    h1 = (h1 ^ (h3 << 32)) * 0xC4CEB9FE1A85EC53ull;
+    uint64_t h = h0 ^ ((h1 << 29) | (h1 >> 35)) ^ (h0 >> 32);
+    while (n >= 8) {
+        uint64_t v;
+        memcpy(&v, b, 8);
+        h = __builtin_ia32_crc32di(h, v);
+        b += 8;
+        n -= 8;
+    }
+    if (n) {
+        uint64_t v = 0;
+        memcpy(&v, b, n);
+        h = __builtin_ia32_crc32di(h, v);
+    }
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+    return h ^ (h >> 31);
+}
+#endif
+
 static inline uint64_t nvmtl_swc_hash(const void *p, size_t n)
 {
-    /* 64-bit multiply-xorshift over four interleaved 8-byte lanes, folded, then the remaining 8-byte lanes and the
-       zero-padded tail: not cryptographic, but a changed page leaves the hash unchanged only with probability about
-       2^-64 for data that is not adversarial to this function */
+#if defined(__x86_64__)
+    if (nvmtl_swc_has_sse42())
+        return nvmtl_swc_hash_sse42(p, n);
+#endif
     const uint8_t *b = (const uint8_t *)p;
     uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
     uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (uint64_t)n;
@@ -92,6 +150,20 @@ static inline size_t nvmtl_swc_page_end(const nvmtl_swc *s, size_t page)
 /* retake every page hash from the host side */
 static inline void nvmtl_swc_retake(nvmtl_swc *s, const void *host)
 {
+#ifdef __APPLE__
+    if (s->pages >= 512) {
+        const size_t chunks = 4;
+        const size_t per = (s->pages + chunks - 1) / chunks;
+        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
+            const size_t lo = c * per;
+            const size_t hi = lo + per < s->pages ? lo + per : s->pages;
+            for (size_t i = lo; i < hi; i++)
+                s->hash[i] = nvmtl_swc_hash((const uint8_t *)host + i * NVMTL_SWC_PAGE,
+                                            nvmtl_swc_page_end(s, i) - i * NVMTL_SWC_PAGE);
+        });
+        return;
+    }
+#endif
     for (size_t i = 0; i < s->pages; i++)
         s->hash[i] = nvmtl_swc_hash((const uint8_t *)host + i * NVMTL_SWC_PAGE, nvmtl_swc_page_end(s, i) - i * NVMTL_SWC_PAGE);
 }
@@ -107,6 +179,43 @@ static inline int nvmtl_swc_before_submit(nvmtl_swc *s, const void *host, nvmtl_
         nvmtl_swc_retake(s, host); s->vram_valid = 1;
         out[0].lo = 0; out[0].hi = s->size; s->uploads++; s->upload_bytes += s->size; return 1;
     }
+#ifdef __APPLE__
+    if (s->pages >= 512 && maxr > 0 && maxr <= 32) {
+        const size_t chunks = 4;
+        const size_t per = (s->pages + chunks - 1) / chunks;
+        nvmtl_swc_range local[4][32];
+        int local_n[4] = { 0, 0, 0, 0 };
+        nvmtl_swc_range (*const localp)[32] = local;
+        int *const localnp = local_n;
+        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
+            const size_t p0 = c * per;
+            const size_t p1 = p0 + per < s->pages ? p0 + per : s->pages;
+            int ln = 0;
+            for (size_t i = p0; i < p1; i++) {
+                const size_t lo = i * NVMTL_SWC_PAGE, hi = nvmtl_swc_page_end(s, i);
+                const uint64_t h = nvmtl_swc_hash((const uint8_t *)host + lo, hi - lo);
+                if (h == s->hash[i]) continue;
+                s->hash[i] = h;
+                if (ln && localp[c][ln - 1].hi == lo) localp[c][ln - 1].hi = hi;
+                else if (ln < maxr) { localp[c][ln].lo = lo; localp[c][ln].hi = hi; ln++; }
+                else localp[c][ln - 1].hi = hi;
+            }
+            localnp[c] = ln;
+        });
+        for (size_t c = 0; c < chunks; c++) {
+            for (int k = 0; k < local_n[c]; k++) {
+                const size_t lo = local[c][k].lo, hi = local[c][k].hi;
+                if (n && out[n - 1].hi == lo) out[n - 1].hi = hi;
+                else if (n < maxr) { out[n].lo = lo; out[n].hi = hi; n++; }
+                else out[n - 1].hi = hi;
+            }
+        }
+        if (!n) { s->clean_submits++; return 0; }
+        s->uploads++;
+        for (int i = 0; i < n; i++) s->upload_bytes += out[i].hi - out[i].lo;
+        return n;
+    }
+#endif
     for (size_t i = 0; i < s->pages; i++) {
         const size_t lo = i * NVMTL_SWC_PAGE, hi = nvmtl_swc_page_end(s, i);
         const uint64_t h = nvmtl_swc_hash((const uint8_t *)host + lo, hi - lo);
