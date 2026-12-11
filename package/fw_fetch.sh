@@ -49,17 +49,22 @@ while [ $# -gt 0 ]; do
   esac; shift
 done
 [ -n "$DEST" ] || { echo "usage: fw_fetch.sh --dest DIR [--run FILE] [--installed DIR]" >&2; exit 2; }
-T=""
-cleanup() { [ -z "$T" ] || rm -rf "$T"; }
+T=""; cpid=""
+cleanup() {
+  if [ -n "$cpid" ]; then
+    kill "$cpid" 2>/dev/null || true
+    wait "$cpid" 2>/dev/null || true
+  fi
+  [ -z "$T" ] || rm -rf "$T"
+}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 fail() {
   echo "   STOP: $*" >&2
   echo "   The GPU firmware comes from NVIDIA's own driver package and is not part of this download." >&2
-  echo "   To supply it by hand: download $URL_RUN on any computer" >&2
-  echo "   (SHA-256 $SHA_RUN), put it in this Mac's Downloads folder, on a USB stick," >&2
-  echo "   or next to this installer as NVIDIA-Linux-x86_64-$VER.run, and run the installer again." >&2
-  echo "   The 1401 stick already carries it in its NullMoth folder. Nothing on this Mac was changed." >&2
+  echo "   To supply it by hand: download $URL_RUN (SHA-256 $SHA_RUN)." >&2
+  echo "   Put NVIDIA-Linux-x86_64-$VER.run in Downloads, on a USB stick, or next to pkgroot." >&2
+  echo "   You can also pass --run FILE directly to this helper." >&2
   rm -rf "$DEST/nvidia" 2>/dev/null
   exit 1
 }
@@ -101,7 +106,7 @@ if [ -n "$RUN" ]; then
   [ -f "$RUN" ] || fail "$RUN does not exist"
   cp "$RUN" "$T/driver.run" || fail "cannot read $RUN"
 else
-  echo "   downloading NVIDIA's $VER driver package (about 550 MB) to read the GPU firmware from it"
+  echo "   Downloading NVIDIA's $VER driver package (about 550 MB) for the GPU firmware / 正在从 NVIDIA 下载显卡固件所需的驱动归档（约 550 MB）"
   # resumed where it stopped, up to eight times: a slow or dropping network finishes instead of restarting at 0
   ok=0
   # a progress line every 15 s: the download is silent otherwise, and the 1401 Mac app sat on "installing" for
@@ -117,7 +122,9 @@ else
       have=$(stat -f %z "$T/driver.run" 2>/dev/null || echo 0)
       echo "   downloaded $((have / 1048576)) MB of about 550 MB"
     done
-    if wait "$cpid"; then ok=1; break; fi
+    if wait "$cpid"; then ok=1; fi
+    cpid=""
+    [ "$ok" = 0 ] || break
     echo "   the download stopped (try $i of 8); continuing it"
     [ -n "${FW_TEST_PINS:-}" ] || sleep $((i * 3))
   done

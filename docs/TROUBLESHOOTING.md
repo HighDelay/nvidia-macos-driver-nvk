@@ -58,6 +58,17 @@ stick made by an old 1401 keeps the old problem until you make it again.
 | `nvfbhidpi=1` is set and the log says the scaled sizes validated, but System Settings lists no HiDPI mode (#354) | The display override's `scale-resolutions` entries decide whether macOS lists them. On macOS 26 the 16-byte entries most one-click HiDPI guides write (width, height, 1, `0x00200000`) hide the scaled modes; the 12-byte entries (width, height, 1) show them. On macOS 15.8 the 16-byte entries are the ones that work. | Write the override in the form your macOS version lists: 12-byte entries on macOS 26, 16-byte on macOS 15. `nvfbhidpi=1` must stay in the boot arguments. A scaled mode that is listed but snaps back at a high refresh rate is a separate limit: it validates at 60 Hz and fails at 165 Hz or more on some cards (#360). |
 | A second graphics card (another NVIDIA card, an Intel iGPU or an AMD card) is present and the display is on the wrong one (#494, #209) | The driver starts on every NVIDIA card it finds; only the display card should accelerate. | See [selecting one GPU](MULTI-GPU.md). When reporting, include `system_profiler SPDisplaysDataType`. |
 
+### System Settings sidebar is slow on the first visit to a pane
+
+**Status: open.** After quitting and reopening System Settings, selecting an item in the sidebar can take about a second
+to update the right-hand pane. Returning to a pane in the same session is faster. On macOS 26.7.4 with an RTX 3080, the
+Sound pane took 826 ms from sidebar selection to hosting completion on its first visit and 188 ms on a repeat visit.
+
+In a scoped software fallback test, with NVK absent from the Settings host and the two tested pane extensions, the first
+Sound visit still took 645 ms. The timing shows both graphics startup and cold extension hosting contribute to the delay.
+Reduce Motion did not show a consistent improvement. No driver fix has been validated. To keep panes already opened in
+the current session available, hide System Settings with Command-H and reopen it from the Dock.
+
 ### Several NVIDIA cards
 
 If several NVIDIA cards attempt startup, or a custom kernel collection loads none of

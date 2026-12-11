@@ -116,13 +116,16 @@ class VideoRuntime(unittest.TestCase):
             self.assertTrue(updated.startswith(original))
             self.assertEqual(updated.count('\nNVMTL_NVENCVT='), 1)
             self.assertIn('\nNVMTL_WEBKIT_NVDEC=1\n', updated)
-            self.assertIn('\nNVMTL_SANDBOX_NVDEC=Stremio\n', updated)
+            self.assertIn('\nNVMTL_SANDBOX_NVDEC=Stremio,QQLive\n', updated)
             with_optout = original + 'NVMTL_WEBKIT_NVDEC=0\nNVMTL_SANDBOX_NVDEC=\n'
             self.assertEqual(STAGE.video_default_config(with_optout), with_optout)
         generated = STAGE.video_default_config('# NVMTL_NVENCVT=0\n')
         self.assertEqual(generated.count('\nNVMTL_NVENCVT=1\n'), 1)
         self.assertEqual(generated.count('\nNVMTL_WEBKIT_NVDEC=1\n'), 1)
         self.assertEqual(STAGE.video_default_config(generated), generated)
+        old_stock = generated.replace("NVMTL_SANDBOX_NVDEC=Stremio,QQLive", "NVMTL_SANDBOX_NVDEC=Stremio")
+        marker = "# --- my settings, kept on update ---\nNVMTL_SANDBOX_NVDEC=Stremio\n# --- end my settings ---\n"
+        self.assertEqual(STAGE.video_default_config(old_stock + marker), generated + marker)
 
 
 if __name__ == '__main__':

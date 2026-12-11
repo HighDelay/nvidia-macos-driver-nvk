@@ -95,6 +95,8 @@ instructions apply to the ARM package too.
 
 ### Driver release format
 
+For GeekAudio releases based on HighDelay NVK, use the [GeekAudio release notes standard](docs/GEEKAUDIO-RELEASE.md) for the title, bilingual sections, asset names, and checksum.
+
 Standing user instruction, updated 2026-11-01: keep the installable package
 focused on installation and runtime files. The top level contains one short
 `READ-ME.md`, one current `PACKAGE-IDENTITY.json`, the installer/verification

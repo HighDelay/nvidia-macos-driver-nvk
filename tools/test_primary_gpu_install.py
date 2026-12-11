@@ -39,7 +39,8 @@ class PrimaryInstall(m.Install):
         subprocess.run(['shasum','-a','256','-c','SHA256SUMS','--quiet'],cwd=self.payload,check=True)
     def test_partial_matching_stops_before_collection_or_live_changes(self):
         self.opt_in(partial=True);r=self.run_install();self.assert_restored(r)
-        self.assertIn('incomplete primary-GPU',r.stdout+r.stderr);self.assertFalse((self.root/'creates').exists())
+        self.assertRegex(r.stdout + r.stderr, 'incomplete primary-GPU|主 GPU 匹配设置不完整')
+        self.assertFalse((self.root / 'creates').exists())
     def test_primary_preflight_sign_failure_is_before_live_replacement(self):
         self.opt_in();r=self.run_install(FAKE_SIGN_FAIL='1',EXPECT_PRIMARY='1');self.assert_restored(r)
         self.assertFalse((self.root/'creates').exists())
@@ -51,7 +52,8 @@ class PrimaryInstall(m.Install):
         import shutil
         shutil.rmtree(p)
         r=self.run_install(NM_PRIMARY_GPU='1');self.assertNotEqual(r.returncode,0)
-        self.assertIn('needs NVPrimarySelector',r.stdout+r.stderr);self.assertFalse((self.root/'creates').exists())
+        self.assertRegex(r.stdout + r.stderr, 'needs NVPrimarySelector|主 GPU 匹配需要 NVPrimarySelector')
+        self.assertFalse((self.root / 'creates').exists())
     def test_first_opt_in_can_stage_packaged_selector(self):
         p=self.payload/'Library/Extensions/NVPrimarySelector.kext/Contents/MacOS/NVPrimarySelector'
         p.parent.mkdir(parents=True);p.write_bytes(b'packaged-selector');self.refresh_manifest()

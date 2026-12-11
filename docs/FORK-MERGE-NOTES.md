@@ -1,5 +1,46 @@
 # Retained fork changes for upstream merges
 
+## Direct DisplayPort DDC over AUX I2C, 2026-12-11
+
+Keep the [HighDelay PR #57](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/57) route for chip-connected
+DisplayPort DDC. The registered RM I2C adapter can acknowledge a transfer without reaching the monitor. Use
+`NV0073_CTRL_CMD_DP_AUXCH_I2C_TRANSFER_CTRL` for that display, and preserve the existing adapter path for other
+connectors and for an explicit `NV_ERR_NOT_SUPPORTED` result. DDC reply delay, per-display serialization, surface
+lifetime checks, readback and verification stay unchanged.
+
+On RTX 3080 / Tahoe 26.7.4, the rebuilt NVRM loaded with UUID `7FF04D68-87F4-3D31-85AC-90D01D6AB085`. A T2751U
+connected over DisplayPort changed physical brightness after previously returning an invalid VCP `0x10` reply. The
+HDMI-attached secondary display remained independent. A later rapid-write boot entered a nonresponding AUX state;
+a controlled run of two spaced changes completed and read back correctly. High-rate DDC stress and a dedicated
+sleep/wake matrix remain unqualified.
+
+## Upstream main c14b4fed sync (v3.4-nvk)
+
+HighDelay tagged v3.4-nvk at c14b4fed, which adds only a README section
+pointing to the separate NVControl app (native control panel and menu-bar GPU
+monitor). No driver source, packaging input or binary changes; the GeekAudio
+package contents built from 354123f2 remain valid.
+
+## Upstream main 354123f2 sync
+
+HighDelay 354123f2 adds nvconv convolution candidates: vectorized FP32
+(`bv`, `bv128`, `bv64`, `c4k1`) and cooperative-matrix Tensor-Core 64x64
+candidates, wired into `nvmtl_nvconv_try()`. The FP16-input candidates
+(`f32v`, `f32vf`, `f64v`, `f64vf`) stay opt-in because they round inputs and
+weights to half once per layer, so later inputs outside the FP16 range could
+differ from MPS. Candidates compile independently with nil fallback, are
+verified against MPS output, and are selected only when they finish within
+95% of MPS GPU time. The GeekAudio plugin build and its frame-trace additions
+are unchanged.
+## Upstream main ae20c80d sync
+
+HighDelay ae20c80d follows the 20a4e0be sync. The CGL bridge reads the
+generation NVRM publishes in the GPU's nvrm-gpu-profile and, on Turing
+(including GTX 16), presents Zink frames on the swap thread and submits every
+skipped VSync-off swap. `NVKZINK_ASYNC_PRESENT` and `NVKZINK_SKIP_FLUSH_EVERY`
+keep their explicit choices. Ampere and newer behavior is unchanged. The
+GeekAudio application shader-cache keying by driver build remains in place.
+
 ## Upstream 3.4 and 3.4.1 integration
 
 Upstream 3.4 (`e819c66e`) and 3.4.1 (`f2ca179b`) are merged on top of the fork after 3.3.
@@ -27,6 +68,74 @@ Excluded:
 - The 1401 kit hint, the Navi 22/24 firmware mirror (`package/navi2x`), the AMD firmware licence and
   NOTICE paragraph, legacy kit archive ownership and 3.4.1's 1401 app change. The fork ships none of
   the kits or the app.
+## Upstream main 20a4e0be sync
+
+The integration merges HighDelay main at 20a4e0be into the GeekAudio 3.3
+Revision 3 release branch at 2b04a960. Keep the one-idle-import dual-pool P010
+mapping cache, per-head writer-group and deferred-publication tracing, the HEVC
+parser fix, the brightness helper and the single-Ampere QuickTime route.
+
+Taken from upstream:
+- NVMTL hazard model and tracked order barrier after compute dispatches.
+- host-page key and copy-batch ABI (nvmtl_host_pages_key / nvmtl_copy_op).
+- NVRM security and queue fixes, NVK/DLSS/HWRT/translator/Zink updates.
+
+The vram-keep cache stays on the GeekAudio implementation, so
+test_surface_import_reuse.py remains the GeekAudio fixture. The shared VRAM
+gating and WindowServer opt-outs are adopted with upstream defaults but are not
+runtime-validated on the RTX 3080 dual-screen aerial setup.
+
+## GeekAudio 3.3 Revision 3
+
+Revision 3 builds on the published Revision 2 commit `679b042c`. The external-display and HEVC fixes originated on task branches based on HighDelay `55c61ff1`.
+
+- Keep the early per-connection DDC/CI luminance read, coalescing of brightness-key targets and readback of the final panel value. The optional user agent follows one selected display UUID and reconciles out-of-order slider notifications. These changes were verified with an RTX 3080 and a T2751U over DisplayPort. [Brightness helper](../tools/display-brightness-sync/README.md)
+- Keep HEVC bit-reader state local to each SPS, PPS and slice-header parse. Concurrent decoder sessions can otherwise overwrite one another's position. The runtime build reapplies the same change from the codec overlay. The native aerial comparison supports a correctness fix, with no measured CPU improvement. The shipped sandbox decoder list contains Stremio and QQLive.
+
+## GeekAudio source sync with HighDelay NVK 3.3
+
+This merge starts from GeekAudio 3.2 Revision 1 at 2f5123de and takes HighDelay
+[v3.3-nvk](https://github.com/HighDelay/nvidia-macos-driver-nvk/releases/tag/v3.3-nvk)
+at 177cfdaa. The comparison below is against that tag's source.
+
+| GeekAudio change | HighDelay coverage |
+| --- | --- |
+| CUDA version under Metal in Graphics/Displays, without a PCI placeholder | The same source and layout tests. The report still needs the optional CUDASlotInfo helper. |
+| Interactive priority for the WindowServer execution worker | HighDelay's execution queue uses interactive priority for every process. Use that implementation. |
+| Native GPU history in Activity Monitor | Published upstream. Keep GeekAudio's timed retry after transient RM delays and its default GSP timeout classification. |
+| 10-bit link reporting and opt-in direct l10r scanout | Shared since HighDelay 3.2. Keep GeekAudio's first desktop frame promotion and fallback, SDR sink limits, last NVKMS link depth, and opt-in buffered GPU copy for RTX 3080 PCI ID 10de:2206. |
+| Plug and unplug handling | HighDelay retains head rediscovery, EDID update and optional polling. Activation of an idle reserved head and NVAccel's owning-framebuffer wake mapping remain GeekAudio changes. |
+| External brightness and audio | HighDelay has DDC/CI transport, opt-in NMHDA software volume and an HDMI/DP presence-pin fallback. Keep the external native brightness control and retry, hardware monitor volume and ELD/model names, and GeekAudio's NMXAudio stereo controls and localized endpoint names. |
+| IOSurface host import reuse | HighDelay retains cached imports and adds generic batching and staging reuse. Keep GeekAudio's one-idle-import policy and its concurrent cache budget. |
+| QuickTime, P010 and per-display tracing | HighDelay has common codec fixes and generic IOSurface batching outside WindowServer. Keep the single-Ampere QuickTime route, decoder and HEVC Main10 changes, pool leases, producer fences, compositor wait diagnostics and per-head flip/latch tracing. |
+| Shared Metal events and depth/stencil | Keep GeekAudio's native cross-GPU shared-event bridge and attachment range/backing checks. |
+| Installer and distribution | HighDelay also defaults ANGLE to Metal, omits the old vendor compiler and has optional WebKit setup. Keep Simplified Chinese prompts, the WhateverXe exclusion and firmware reuse/fetch in the GeekAudio installer. |
+
+Keep HighDelay's caller authorization check on the GeekAudio completion and
+writer-group paths. Keep P010 on its dedicated path when generic upload batching
+is enabled. Generic texture upload retirement keeps P010 trace results and
+reuses staging after a successful completion. Match the framebuffer ABI,
+the Metal plugin and NVEncVT when staging a package.
+
+## GeekAudio source sync with HighDelay NVK 3.2
+
+The integration merges HighDelay main at
+[`49d285f2`](https://github.com/HighDelay/nvidia-macos-driver-nvk/commit/49d285f285e2a65eecc1b3f052df7f4e787b8fb1)
+into the GeekAudio 3.0.5 r4 maintenance branch. Retain the firmware fetch and
+verified local reuse policy, localized installer, CUDA Slot Information,
+display controls, private SDR copies, per-head tracing, and the P010 pool-lease
+ABI. The start-rate override runs only on active framebuffers. The installer
+checks the codec and plugin build flavor on the verified private payload.
+
+The follow-up sync at
+[`051c26ac`](https://github.com/HighDelay/nvidia-macos-driver-nvk/commit/051c26acebcf769d86015ec5444996d1fea468d2)
+adds active link-depth reporting and opt-in l10r direct scanout. Its capability
+bit stays distinct from GeekAudio's asleep-head bit in both ABI headers.
+Keep the l10r producer wait, tracked latch, managed-copy fallback, and frame
+writer attribution. The l10r boot argument remains opt-in.
+
+The HighDelay validation below applies to its own tree. Recheck the integration
+against the published upstream archive before preparing a GeekAudio release.
 
 ## Upstream 3.3 integration
 
@@ -231,6 +340,30 @@ Validation:
 - The user ran them on an RTX 2060 SUPER with Tahoe 26.7.3, at 8 GB and 256 MB BAR1.
 - Sequoia and other GPUs remain unqualified.
 
+## HighDelay NVK 3.0.5 integration
+
+The revision 3 source merge uses HighDelay main at [`ba557f12`](https://github.com/HighDelay/nvidia-macos-driver-nvk/commit/ba557f12).
+Keep the shared OpenGL popup and child-window fixes, uncapped Zink swaps,
+the matched DXVK 3.2 HUD pair and its provenance, and Apple add-on kext
+preservation in both kernel collection builds. Retain GeekAudio's localized
+installer prompts and the WindowServer execution queue priority change.
+
+The test merge uses the [3.0.5 release and update r2](https://github.com/HighDelay/nvidia-macos-driver-nvk/releases/tag/v3.0.5-nvk)
+as the package baseline and HighDelay main at `85661d44` for source.
+Preserve GeekAudio's private buffered scanout for eligible SDR heads. Route HDR
+and 10-bit heads through the upstream managed aperture copy. The IOGraphics
+DDC path completes requests once and releases the display gate during reply
+waits. Keep the native brightness and speaker controls, per-display timing
+limits and generation invalidation on disconnect. The sandbox decoder list
+and the existing single-Ampere QuickTime policy both remain available.
+
+Preserve the per-head frame tracing and queued P010 upload. The capture can
+join an IOSurface's confirmed writer to a buffered copy and that head's KMS
+flip and latch. A managed HDR aperture copy reports the framebuffer's actual
+copy interval and head. Build the Metal plugin and NVEncVT with the same
+pool-lease ABI before staging the driver. Reims informed the design of these
+independently implemented changes.
+
 ## 16-bit compute buffer offsets
 
 Preserve scalar 16-bit array accesses when the Metal binding starts between
@@ -264,6 +397,31 @@ render-feedback and sampler-array probes on RTX 2060 SUPER and Tahoe 26.7.3.
 Retain the packaged zstd dependency. Blender's other renderer and translator
 changes require separate qualification. [Upstream LLVM build](https://github.com/nullmoth/nvidia-macos-driver/pull/619)
 
+## HighDelay NVK 3.0.4 integration
+
+This integration uses [v3.0.4-nvk at e419a973](https://github.com/HighDelay/nvidia-macos-driver-nvk/releases/tag/v3.0.4-nvk).
+Keep the upstream DDC transfer and eDP AUX ABI, Mesa 26.3.1 NVK and Zink,
+hybrid Wine presentation, Safari registration, AMD/Intel panel support,
+HDR, Surround, and runtime power transitions. The GeekAudio changes kept
+on top are the external brightness and speaker controls, EDID display names,
+optional NMXAudio, reserved DP head activation, and installer localization.
+
+QuickTime retains the single-Ampere GPU exception for the external decoder.
+It shares the existing access checks with the upstream Safari policy. A
+second display controller, failed enumeration, or denied sandbox bridge
+keeps the normal decoder route. The codec overlay retains C7B0 decode,
+device identity reporting, completion polling, adaptive HEVC Main10 output
+and batched P010 uploads. Keep the native Metal shared events used across
+GPUs. The fixed two-worker trial and VBlank diagnostics stay separate.
+
+The buffered-copy path still tracks a retiring scanout and a queued frame per
+head. HDR, 10-bit scanout and Surround use the corresponding upstream paths.
+Rebuild NVRM, NVRMFB, both NVAccel variants, and the plugin together. Match
+the package and tests to the pinned upstream assets. Offline tests cover
+policy, DDC, display lifecycle and buffer ownership. Keep 3.0.4's shared
+boot-guard admission and non-blocking Zink and native Vulkan presentation.
+Report hardware results against the particular build tested.
+
 ## Upstream 3.1 selective integration
 
 Adapt the [boot guard fix](https://github.com/nullmoth/nvidia-macos-driver/commit/3b7f6c7e)
@@ -282,9 +440,10 @@ also shows a WebKit sandbox denial. The boot-guard repair addresses a separate
 Defer the 3.1 VFX translator and late NAK load splitting until the shared
 compiler changes have browser, login-window and native NVK coverage against
 Mesa 26.3.1. Keep the existing GPU-copy frontends and leave the software Metal
-WSI profile out. The complete fork package ships firmware and omits the RyzenAdj
-helper, so the 3.1 firmware downloader and RyzenAdj linker fixes do not apply
-to the current installer.
+WSI profile out. The GeekAudio installer reuses the installed NVIDIA 620.70.06
+firmware when its checksums match, or extracts the matching files from NVIDIA's
+driver download. Keep the developer-only vendor compiler out of the archive.
+The fork omits the RyzenAdj helper.
 
 ## Mesa 26.3.1
 
