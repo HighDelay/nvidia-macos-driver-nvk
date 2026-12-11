@@ -41,6 +41,7 @@ else
 fi
 mkdir -p "$OUT/logs"; OUT=$(cd "$OUT" && pwd)
 echo "revision $REV" > "$OUT/BUILD.txt"
+[ -z "${NM_FB_DEFS:-}" ] || echo "NVRMFB compile definitions: $NM_FB_DEFS" >> "$OUT/BUILD.txt"
 step() {   # <name> <command...>: run, log, stop on failure, record the last line of the log
   local n=$1; shift
   case " $STEPS " in *" $n "*) ;; *) return 0;; esac
@@ -63,7 +64,7 @@ boost() {
 }
 mkdir -p "$OUT/kexts" "$OUT/userland"
 step nvrm   env NVRM_PRISTINE_OGKM="$PRISTINE" bash "$HERE/build/build_nvrm.sh" "$HERE/kexts/NVRM" "$OGKM" "$OUT/kexts/nvrm"
-step fb     env OGKM="$OGKM" bash "$HERE/build/fb_build.sh" "$HERE/kexts" "$OUT/kexts/fb"
+step fb     env OGKM="$OGKM" FB_DEFS="${NM_FB_DEFS:-}" bash "$HERE/build/fb_build.sh" "$HERE/kexts" "$OUT/kexts/fb"
 step accel  accel
 step agdc   bash "$HERE/build/build_agdc.sh" "$HERE/kexts/NVRMAGDC" "$OUT/kexts/agdc"
 step nmsmn  bash "$HERE/kexts/NMSMN/build.sh" "$OUT/kexts/nmsmn" 15.0

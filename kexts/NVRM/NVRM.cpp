@@ -19,7 +19,7 @@
 #include "nvrm_bar_move_policy.h"
 #include "nvrm_root_owner.h"
 
-extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *);
+extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *);   // nvrm_ddc.cpp
 extern "C" int nvrm_edp_backlight(struct NVRMEdpBacklightRequest *);
 extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <IOKit/IOService.h>
@@ -55,6 +55,7 @@ static bool nvrm_kernel_supported(void) { return version_major == 24 || version_
 #include "nvrm_surfshare_abi.h"
 extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *, void *nv);
+extern "C" void nvrm_surfshare_copy_memory(struct NVRMSurfCopyMemory *, void *nv);
 extern "C" task_t current_task(void);
 extern "C" int nvrm_gpuva_alloc(struct NVRMGpuVaRequest *);
 extern "C" int nvrm_gpuva_map(struct NVRMGpuVaRequest *);
@@ -85,6 +86,7 @@ extern "C" nv_state_t *nv_xnu_gpu_state(void);
 extern "C" void nv_xnu_log_init(void);
 extern "C" bool nv_xnu_maps_init(void);
 extern "C" void *nvkms_xnu_kapi_table(void);
+extern "C" unsigned int nvrm_kapi_link_bpc(const void *, unsigned int, unsigned int);
 extern "C" NvU64 nv_xnu_phys_for_kernel_va(const void *va);
 class NVRMDisplay : public IOService { OSDeclareDefaultStructors(NVRMDisplay) };
 OSDefineMetaClassAndStructors(NVRMDisplay, IOService)
@@ -3076,6 +3078,16 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     }
     if (fn && fn->isEqualTo("NVRMGpuReady"))         // NVRMFB: may the display engine be touched (not in system sleep)?
         return OSAddAtomic(0, &fGpuPm) == kGpuPmRunning ? kIOReturnSuccess : kIOReturnNotReady;
+    if (fn && fn->isEqualTo(NVRM_SS_FN_COPY_MEMORY)) {
+        if (!p1) return kIOReturnBadArgument;
+        // NVRMFB holds the display gate. Never wait here for a GPU resume.
+        int counted = 0;
+        if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
+        const bool ready = !isInactive() && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
+        if (ready) nvrm_surfshare_copy_memory(static_cast<NVRMSurfCopyMemory *>(p1), &fNv);
+        nv_xnu_pm_exit(counted);
+        return ready ? kIOReturnSuccess : kIOReturnNotReady;
+    }
     if (fn && fn->isEqualTo("NVRMGpuPower"))         // sent down to the framebuffers; an older NVRMFB passes it back up
         return kIOReturnUnsupported;
     if (fn && fn->isEqualTo("NVRMBootScreenDone")) {
@@ -3114,6 +3126,17 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
             return nvrm_surfshare_rm((struct NVRMSurfShareRm *)p1) ? kIOReturnIOError : kIOReturnSuccess;
         if (fn->isEqualTo(NVRM_SS_FN_PAGEOFF))
             return nvrm_surfshare_pageoff((struct NVRMSurfPageoff *)p1, &fNv) ? kIOReturnIOError : kIOReturnSuccess;
+    }
+    // Optional kernel-to-kernel query. No user client selector or shared ABI change.
+    if (fn && fn->isEqualTo("nvReadLinkBpc")) {
+        if (!p1 || !p2 || !p3 || !p4) return kIOReturnBadArgument;
+        int counted = 0;
+        if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
+        const bool ready = !isInactive() && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
+        unsigned int bpc = ready ? nvrm_kapi_link_bpc(p1, *(unsigned int *)p2, *(unsigned int *)p3) : 0;
+        nv_xnu_pm_exit(counted);
+        *(unsigned int *)p4 = bpc;
+        return bpc ? kIOReturnSuccess : kIOReturnNotReady;
     }
     if (fn && fn->isEqualTo(NVRM_DISPLAY_PTRS_FN)) {
         NVRMDisplayPointers *ptrs = (NVRMDisplayPointers *)p1;

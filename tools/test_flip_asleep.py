@@ -7,12 +7,15 @@ mapping is lifted from nvrm-accel.cpp and run with the framebuffer's answers. Co
 import pathlib, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 acc = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text(); fb = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
-assert fb.count('(fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady') == 2
+assert fb.count('if (fHeadSlept) return kIOReturnNotReady;') == 2
 assert 'outcome == kNvFlipAsleep' in acc and 'nvAccelFlipOutcome(rr) == kNvFlipAsleep) return true' in acc
-a = acc.index('enum { kNvFlipShown'); b = acc.index('static bool nvAccelIopAsyncBusy', a)
+a = acc.index('enum { kNvFlipShown'); b = acc.index('static void nvAccelFrameTraceValidateWriter', a)
 fixture = r'''
 #include <cassert>
 #include <cstdio>
+#include <mach/mach_time.h>
+#include "nvrm_gpuva_abi.h"
+#include "nvrm_vram_abi.h"
 typedef int IOReturn; enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnNotReady = 2, kIOReturnIOError = 3 };
 ''' + acc[a:b] + r'''
 int main() {
@@ -28,6 +31,6 @@ int main() {
 '''
 with tempfile.TemporaryDirectory() as d:
     d = pathlib.Path(d); (d/'t.cpp').write_text(fixture)
-    r = subprocess.run(['clang++','-std=c++17','-Wall',str(d/'t.cpp'),'-o',str(d/'t')],capture_output=True,text=True)
+    r = subprocess.run(['clang++','-std=c++17','-Wall','-I',str(root/'kexts/NVRM'),str(d/'t.cpp'),'-o',str(d/'t')],capture_output=True,text=True)
     if r.returncode: print(r.stderr[-1500:]); raise SystemExit(1)
     subprocess.run([str(d/'t')],check=True)

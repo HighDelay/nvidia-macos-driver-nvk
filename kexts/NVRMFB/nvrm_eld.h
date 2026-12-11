@@ -73,6 +73,29 @@ static inline void nvrm_scan_cea(const uint8_t *edid, size_t edid_len, struct nv
     }
     scan->has_audio = scan->sad_count != 0;
 }
+// EDID product-name descriptors hold at most 13 printable ASCII characters.
+static inline uint8_t nvrm_edid_product_name(const uint8_t *edid, size_t size, char (*name)[14])
+{
+    (*name)[0] = 0;
+    if (!edid || size < 128) return 0;
+    for (size_t offset = 54; offset <= 108; offset += 18) {
+        const uint8_t *descriptor = edid + offset;
+        if (descriptor[0] || descriptor[1] || descriptor[2] || descriptor[3] != 0xfc || descriptor[4])
+            continue;
+        uint8_t length = 0;
+        for (unsigned i = 0; i < 13; ++i) {
+            const uint8_t ch = descriptor[5 + i];
+            if (ch == 0x0a || ch == 0) break;
+            if (ch < 0x20 || ch > 0x7e) { length = 0; break; }
+            (*name)[length++] = (char)ch;
+        }
+        while (length && (*name)[length - 1] == ' ') --length;
+        (*name)[length] = 0;
+        if (length) return length;
+    }
+    return 0;
+}
+
 // Returns the number of bytes written to out (a multiple of 4), or 0 if the EDID is too short/malformed to describe a
 // sink. out must hold at least NVRM_ELD_MAX bytes. conn_type is NVRM_ELD_CONN_HDMI or NVRM_ELD_CONN_DP.
 static inline size_t nvrm_build_eld(const uint8_t *edid, size_t edid_len, int conn_type, uint8_t *out)

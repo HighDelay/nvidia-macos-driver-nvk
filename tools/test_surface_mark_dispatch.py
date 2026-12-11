@@ -28,16 +28,25 @@ locked_escape = locked_escape.replace('NVRMUserClient::esc(', 'LockedClient::esc
 locked_escape = locked_escape.replace('\n{\n', '\n{\n    Gate g(fGate);\n', 1)
 mark_dispatch = method(accel, 'static IOReturn nvAccelSurfVram(')
 mark_dispatch = mark_dispatch[mark_dispatch.index('    if (p->version'):mark_dispatch.index('    // The plugin re-marks')]
-pending = accel[accel.index('static int gSurfGpuOn ='):accel.index('SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu,')]
+pending = accel[accel.index('static int gSurfGpuOn ='):accel.index('static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS\n{')]
+mark_functions = '\n'.join(method(accel, signature) for signature in (
+    'static bool nvSurfMarkIf(',
+    'static void nvSurfMark(unsigned int id, bool pending)\n{',
+    'static bool nvSurfMarkUntraced(',
+    'static bool nvSurfWaitReady(unsigned int id, bool keepPending)\n{',
+    'static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS\n{',
+    'static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS\n{'))
 
 fixture = r'''
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -54,7 +63,21 @@ using task_t = void *;
 enum { kIOReturnSuccess=0, kIOReturnNotAttached=1, kIOReturnNotReady=2,
        kIOReturnBadArgument=3, kIOReturnError=4, NV_OK=0, NV_TRUE=1, NV_FALSE=0,
        NV_ESC_CARD_INFO=0xc8, NV_ESC_CHECK_VERSION_STR=0xd2,
-       NV_GPU_BAR_INDEX_REGS=0, NV_GPU_BAR_INDEX_FB=1, kMillisecondScale=1, THREAD_UNINT=0 };
+       NV_GPU_BAR_INDEX_REGS=0, NV_GPU_BAR_INDEX_FB=1, kMillisecondScale=1, kMicrosecondScale=2, THREAD_UNINT=0 };
+struct sysctl_oid {};
+struct sysctl_req { int *newptr; };
+#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+static int sysctl_handle_int(sysctl_oid *, void *value, int, sysctl_req *req) {
+    if (req->newptr) *static_cast<int *>(value)=*req->newptr;
+    return 0;
+}
+static volatile SInt32 gNmFrameTraceFlips, gNmFrameTraceLines;
+static int gNmFrameTrace;
+struct IOSimpleLock { std::mutex mutex; };
+static IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock; }
+static void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
+static void IOSimpleLockLock(IOSimpleLock *l) { l->mutex.lock(); }
+static void IOSimpleLockUnlock(IOSimpleLock *l) { l->mutex.unlock(); }
 #define kprintf(...) ((void)0)
 #define nvu_memset std::memset
 struct Latch {
@@ -72,23 +95,28 @@ static thread_local unsigned gateDepth, pmDepth;
 static thread_local const char *caller="WindowServer";
 enum Role { Main, Capture, Ordinary, Completion };
 static thread_local Role role=Main;
-static IOLock familyLock, *observedGate;
+static IOLock familyLock, *observedGate, *countedLock;
+static std::atomic<unsigned> countedAcquisitions;
+static std::atomic<uint64_t> clockSkew;
 static Latch *gateAttempt, *dirtyEntered, *captureSleeping, *markEntered, *releaseMark;
 static bool blockMark;
 static IOLock *IOLockAlloc() { return new IOLock; }
 static void IOLockFree(IOLock *l) { delete l; }
 static void IOLockLock(IOLock *l) {
     if (l==observedGate && role==Ordinary && gateAttempt) gateAttempt->signal();
+    if (l==countedLock) countedAcquisitions++;
     l->mutex.lock();
 }
 static void IOLockUnlock(IOLock *l) { l->mutex.unlock(); }
 static void IOLockWakeup(IOLock *l, void *, bool) { l->cv.notify_all(); }
 static uint64_t mach_absolute_time() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::chrono::steady_clock::now().time_since_epoch()).count() + clockSkew;
 }
-static void clock_interval_to_deadline(unsigned ms, unsigned scale, uint64_t *deadline) {
-    assert(scale==kMillisecondScale); *deadline=mach_absolute_time()+uint64_t(ms)*1000000;
+static void advanceMs(unsigned ms) { clockSkew += uint64_t(ms)*1000000; }
+static void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64_t *deadline) {
+    assert(scale==kMillisecondScale || scale==kMicrosecondScale);
+    *deadline=mach_absolute_time()+uint64_t(interval)*(scale==kMillisecondScale ? 1000000 : 1000);
 }
 static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *ns) { *ns=time; }
 static void IOLockSleepDeadline(IOLock *l, void *, uint64_t deadline, unsigned) {
@@ -108,7 +136,9 @@ static void proc_selfname(char *name, int length) { std::snprintf(name, length, 
 static task_t current_task() { return reinterpret_cast<void *>(1); }
 static uint32_t kauth_getuid() { return kNvWindowServerUid; }
 static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
+static void nvSurfMark(unsigned int id, bool pending);
 @@PENDING@@
+@@MARK_FUNCTIONS@@
 @@GPU_ESCAPE@@
 static bool isPending(unsigned id) {
     IOLockLock(gSurfPendLock);
@@ -340,8 +370,13 @@ static void dispatchChecks() {
     caller="OBS"; p=request(9);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
     caller="WindowServer"; gSurfGpuOn=0;
-    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
-    gSurfGpuOn=1; assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
+    auto disabled=request(10,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&disabled,sizeof disabled) && disabled.status==NVRM_SS_OFF && !isPending(10));
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && !isPending(9));
+    gSurfGpuOn=1;
+    auto again=request(9,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&again,sizeof again) && !again.status && isPending(9));
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
     // An already-running stateless mark can finish while real clientClose
     // tears down RM/mappings. New marks after close never enter the service.
     Latch entered, released; markEntered=&entered; releaseMark=&released; blockMark=true;
@@ -355,6 +390,132 @@ static void dispatchChecks() {
     client.gate.mutex.unlock();
     assert(pmEntries==pmExits && !gateDepth && !pmDepth);
     puts("PASS: narrow dispatch, ordinary gate/PM/mapping scope, authorization, adapter readiness and concurrent close");
+}
+static unsigned sendMark(NVRMUserClient &client, unsigned id, unsigned plane) {
+    auto p=request(id,NVRM_SS_PLANE_GPU_MARK|plane);
+    assert(client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p)==kIOReturnSuccess);
+    return p.status;
+}
+static unsigned sendGroup(NVRMUserClient &client, unsigned id, unsigned op, unsigned cookie, bool pending) {
+    return sendMark(client,id,NVRM_SS_PLANE_GPU_GROUP | (op<<NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) |
+                              (cookie<<NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT) | (pending ? 1u : 0u));
+}
+static int setTrace(int value) {
+    sysctl_req req{&value}; return nvAccelNmFrameTraceSysctl(nullptr,nullptr,0,&req);
+}
+static int setGpuOn(int value) {
+    sysctl_req req{&value}; return nvAccelSurfaceGpuOnSysctl(nullptr,nullptr,0,&req);
+}
+static bool identitySafe(unsigned id) { return nvSurfTraceIdentitySafe(id); }
+static bool blockedWhileHeld(IOLock *held, const std::function<void()> &mark) {
+    held->mutex.lock();
+    std::atomic<bool> done{false};
+    std::thread thread([&] { mark(); done=true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const bool blocked=!done;
+    held->mutex.unlock(); thread.join();
+    assert(done);
+    return blocked;
+}
+static void transitionLockOnlyWhenNeeded() {
+    NVRMUserClient client; gNmFrameTrace=0; gSurfGpuOn=1;
+    IOLock *transition=nvSurfTransitionLock(); countedLock=transition;
+    assert(!blockedWhileHeld(transition,[&] { assert(!sendMark(client,21,1)); }) && isPending(21));
+    assert(!blockedWhileHeld(transition,[&] { assert(!sendMark(client,21,0)); }) && !isPending(21));
+    assert(!countedAcquisitions);
+    gNmFrameTrace=1;
+    assert(blockedWhileHeld(transition,[&] { assert(!sendMark(client,22,1)); }) && isPending(22));
+    assert(countedAcquisitions==1);
+    assert(blockedWhileHeld(transition,[&] { assert(!sendMark(client,22,0)); }) && !isPending(22));
+    assert(countedAcquisitions==2);
+    gNmFrameTrace=0; gSurfGpuOn=0;
+    assert(blockedWhileHeld(transition,[&] { assert(sendMark(client,23,0)==NVRM_SS_OFF); }));
+    assert(countedAcquisitions==3);
+    gSurfGpuOn=1;
+    puts("PASS: untraced marks never take the transition lock; traced marks and switched-off READY marks do");
+}
+static void inertWhenTraceDisabled() {
+    NVRMUserClient client; gNmFrameTrace=0; gSurfGpuOn=1;
+    countedLock=nvSurfTransitionLock();
+    assert(!gSurfWriterLock);
+    assert(sendGroup(client,0,NVRM_SS_PLANE_GPU_GROUP_PROBE,NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE,false)==NVRM_SS_PLANE_GPU_GROUP_CAPABILITY);
+    assert(!sendGroup(client,40,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true));
+    assert(!sendGroup(client,40,NVRM_SS_PLANE_GPU_GROUP_JOIN,1,true));
+    assert(!sendGroup(client,40,NVRM_SS_PLANE_GPU_GROUP_READY,1,false));
+    assert(!sendGroup(client,40,NVRM_SS_PLANE_GPU_GROUP_PUBLISH,1,false));
+    assert(!sendGroup(client,40,NVRM_SS_PLANE_GPU_GROUP_ABORT,1,false));
+    assert(!sendMark(client,41,NVRM_SS_PLANE_GPU_MARK_TRACE|1) && isPending(41));
+    assert(!sendMark(client,41,NVRM_SS_PLANE_GPU_MARK_TRACE));
+    assert(!isPending(41) && !gSurfWriterLock && !countedAcquisitions);
+    for (const auto &writer:gSurfWriter) assert(!writer.id);
+    assert(gSurfGroupNextCookie==0 && gSurfWriterNextToken==0x03ffffffu);
+    puts("PASS: writer-group and trace-token requests are inert while debug.nvaccel_nmframe_trace is 0");
+}
+static void overflowRecovery() {
+    NVRMUserClient client; gNmFrameTrace=0;
+    for (unsigned id=1; id<=32; id++) assert(!sendMark(client,id,1));
+    assert(identitySafe(1000) && !gSurfPendOverflow[0]);
+    assert(!sendMark(client,33,1));
+    assert(!identitySafe(1) && identitySafe(1000));
+    assert(!sendMark(client,1,0) && identitySafe(1));
+    for (unsigned id=34; id<=97; id++) assert(!sendMark(client,id,1));
+    assert(identitySafe(1000) && !identitySafe(2));
+    assert(setTrace(1)==EBUSY && !gNmFrameTrace);
+    assert(!sendMark(client,98,1));
+    assert(!identitySafe(1000) && !identitySafe(2));
+    assert(setTrace(1)==EBUSY && !gNmFrameTrace);
+    assert(!sendMark(client,98,0) && !identitySafe(1000));
+    advanceMs(1500);
+    assert(!sendMark(client,99,1) && !sendMark(client,100,1) && !identitySafe(1000));
+    advanceMs(600);
+    assert(!identitySafe(1000) && !identitySafe(2));
+    advanceMs(1500);
+    assert(identitySafe(1000) && identitySafe(2));
+    assert(setTrace(1)==0 && gNmFrameTrace==1);
+    assert(setTrace(0)==0 && !gNmFrameTrace);
+    for (unsigned round=0; round<3; round++) {
+        for (unsigned k=0; k<32; k++) assert(!sendMark(client,200+round*100+k,1));
+        assert(setGpuOn(0)==0 && setGpuOn(1)==0);
+    }
+    assert(!identitySafe(1000) && !identitySafe(200));
+    advanceMs(2500);
+    assert(identitySafe(1000) && identitySafe(200) && identitySafe(210));
+    puts("PASS: a full overflow table recovers once its holds are stale, and a new loss extends the window");
+}
+static void staleHolds() {
+    NVRMUserClient client;
+    assert(setTrace(1)==0 && gNmFrameTrace==1);
+    const unsigned first=sendMark(client,30,NVRM_SS_PLANE_GPU_MARK_TRACE|1);
+    assert(first);
+    assert(!sendMark(client,30,NVRM_SS_PLANE_GPU_MARK_TRACE|1));
+    advanceMs(1000);
+    assert(!sendMark(client,30,NVRM_SS_PLANE_GPU_MARK_TRACE|1));
+    advanceMs(2500);
+    const unsigned second=sendMark(client,30,NVRM_SS_PLANE_GPU_MARK_TRACE|1);
+    assert(second && second!=first);
+    assert(!sendMark(client,30,0));
+
+    const unsigned stale=sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true);
+    assert(stale && stale<=NVRM_SS_PLANE_GPU_GROUP_COOKIE_MAX);
+    assert(!sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true));
+    advanceMs(3000);
+    const unsigned fresh=sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true);
+    assert(fresh && fresh!=stale);
+    assert(!sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_READY,stale,false));
+    assert(sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_READY,fresh,false)==fresh);
+    assert(sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_PUBLISH,fresh,false)==fresh);
+    assert(!isPending(31));
+
+    for (unsigned id=0; id<kNmFrameWriterSlots; id++) sendMark(client,1000+id,1);
+    unsigned held=0;
+    for (const auto &writer:gSurfWriter) held+=writer.pending && writer.id;
+    assert(held==kNmFrameWriterSlots);
+    assert(!sendGroup(client,2000,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true));
+    advanceMs(3000);
+    const unsigned reused=sendGroup(client,2000,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true);
+    assert(reused);
+    assert(sendGroup(client,2000,NVRM_SS_PLANE_GPU_GROUP_READY,reused,false)==reused);
+    puts("PASS: a hold whose READY never arrives is dropped after the stale limit and cannot pin writer slots");
 }
 int main(int argc,char **argv) {
     assert(argc==2); const char *mode=argv[1];
@@ -371,6 +532,10 @@ int main(int argc,char **argv) {
         assert(dictionaries==count && service.references==2);
         puts("PASS: concurrent accelerator discovery retains one reference and releases every losing reference");
     } else if (!std::strcmp(mode,"dispatch")) dispatchChecks();
+    else if (!std::strcmp(mode,"transition-lock")) transitionLockOnlyWhenNeeded();
+    else if (!std::strcmp(mode,"trace-off")) inertWhenTraceDisabled();
+    else if (!std::strcmp(mode,"overflow-recovery")) overflowRecovery();
+    else if (!std::strcmp(mode,"stale-holds")) staleHolds();
     else if (!std::strcmp(mode,"cycle")) {
         for (unsigned i=0;i<8;i++) cycle<NVRMUserClient>(false);
         for (unsigned i=0;i<4;i++) rmCycle<NVRMUserClient>(false,NVRM_ESC_SURF_DIRTY);
@@ -392,7 +557,7 @@ int main(int argc,char **argv) {
     }
 }
 '''
-fixture = fixture.replace('@@PENDING@@', pending).replace('@@GPU_ESCAPE@@', method(accel, 'static unsigned nvSurfGpuEscape('))
+fixture = fixture.replace('@@PENDING@@', pending).replace('@@MARK_FUNCTIONS@@', mark_functions).replace('@@GPU_ESCAPE@@', method(accel, 'static unsigned nvSurfGpuEscape('))
 fixture = fixture.replace('@@MARK_DISPATCH@@', mark_dispatch)
 fixture = fixture.replace('@@PM_USE@@', method(pm, 'struct NvXnuPmUse {'))
 fixture = fixture.replace('@@MAP_SCOPE@@', method(nvrm, 'struct NvMapPendingScope {'))
@@ -407,5 +572,6 @@ with tempfile.TemporaryDirectory(prefix='nv-surface-mark-') as directory:
                     '-Wno-unused-parameter', '-Wno-unused-variable', '-Wno-unused-function',
                     '-fsanitize=' + args.sanitizer, '-fno-sanitize-recover=all',
                     '-I' + str(ROOT / 'kexts/NVRM'), str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
-    for mode in ('cache', 'dispatch', 'cycle', 'locked-control', 'no-match', 'no-service', 'no-symbol'):
+    for mode in ('cache', 'dispatch', 'cycle', 'locked-control', 'no-match', 'no-service', 'no-symbol',
+                 'transition-lock', 'trace-off', 'overflow-recovery', 'stale-holds'):
         subprocess.run([str(path / 'test'), mode], check=True, timeout=20)

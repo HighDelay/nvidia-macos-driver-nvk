@@ -21,6 +21,7 @@ static inline size_t nvrm_build_eld(const uint8_t *e, size_t n, int conn, uint8_
     for(int i=0;i<20;i++) o[i]=0;
     o[0]=(2u<<3); o[2]=4; o[4]=(1u<<5); o[5]=(uint8_t)((conn&3)<<2); return 20;
 }
+static inline uint8_t nvrm_edid_product_name(const uint8_t *e, size_t n, char (*name)[14]){ (void)e; (void)n; (*name)[0]=0; return 0; }
 #endif
 '''
 
