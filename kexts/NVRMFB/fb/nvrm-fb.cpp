@@ -721,13 +721,20 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     thread_call_t fReflip = nullptr;
     unsigned fReflips = 0; int fReflipRc = -99;
     enum {
-        kPrezeroMaxBuckets = 8,
-        kPrezeroPerBucket  = 4,
-        kPrezeroMaxSlots   = 32,
+        kPrezeroMaxBucketsCap = 12,
+        kPrezeroMaxSlotsCap   = 64,
     };
-    static constexpr NvU64 kPrezeroMinBar1  = 512ull << 20;
-    static constexpr NvU64 kPrezeroMaxBlock = 8ull << 20;
-    static constexpr NvU64 kPrezeroMaxBytes = 64ull << 20;
+    static constexpr NvU64 kPrezeroMinBar1   = 512ull << 20;
+    static constexpr NvU64 kPrezeroLargeBar1 = 2048ull << 20;
+    unsigned prezeroMaxBuckets() const { return fBarLen >= kPrezeroLargeBar1 ? 12u : 8u; }
+    unsigned prezeroPerBucket() const { return fBarLen >= kPrezeroLargeBar1 ? 6u : 4u; }
+    unsigned prezeroMaxSlots() const { return fBarLen >= kPrezeroLargeBar1 ? 64u : 32u; }
+    NvU64 prezeroMaxBlock() const { return fBarLen >= kPrezeroLargeBar1 ? (36ull << 20) : (8ull << 20); }
+    NvU64 prezeroMaxBytes() const {
+        if (fBarLen < kPrezeroLargeBar1) return 64ull << 20;
+        const NvU64 scaled = fBarLen / 32ull;
+        return scaled < (256ull << 20) ? scaled : (256ull << 20);
+    }
     struct NVPrezeroSlot {
         struct NvKmsKapiFunctionsTable *kms;
         struct NvKmsKapiDevice *dev;
@@ -743,10 +750,10 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOLock *fPrezeroLock = nullptr;
     IORecursiveLock *fPrezeroGateLock = nullptr;
     thread_call_t fPrezeroCall = nullptr;
-    NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlots] = {};
+    NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlotsCap] = {};
     unsigned fPrezeroCount = 0;
     NvU64 fPrezeroBytes = 0;
-    NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBuckets] = {};
+    NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBucketsCap] = {};
     uint64_t fPrezeroTick = 0;
     bool fPrezeroSuspended = false;
     bool fPrezeroWorking = false;
@@ -4867,7 +4874,8 @@ static inline void prezeroUpdateMax(SInt64 *slot, SInt64 val)
 
 bool NVRMNVDAFramebuffer::prezeroIsHotSizeLocked(NvU64 sz) const
 {
-    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+    const unsigned maxBuckets = prezeroMaxBuckets();
+    for (unsigned b = 0; b < maxBuckets; b++) {
         if (fPrezeroBuckets[b].size == sz) return true;
     }
     return false;
@@ -4896,18 +4904,23 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
     uint64_t hottestStamp = 0;
     NvU64 fitWant = 0;
     uint64_t fitStamp = 0;
-    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+    const unsigned maxBuckets = prezeroMaxBuckets();
+    const unsigned perBucket = prezeroPerBucket();
+    const unsigned maxSlots = prezeroMaxSlots();
+    const NvU64 maxBlock = prezeroMaxBlock();
+    const NvU64 maxBytes = prezeroMaxBytes();
+    for (unsigned b = 0; b < maxBuckets; b++) {
         const NvU64 sz = fPrezeroBuckets[b].size;
-        if (!sz || sz > kPrezeroMaxBlock) continue;
+        if (!sz || sz > maxBlock) continue;
         unsigned have = 0;
         for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
-        if (have >= kPrezeroPerBucket) continue;
+        if (have >= perBucket) continue;
         const uint64_t st = fPrezeroBuckets[b].stamp;
         if (!hottestWant || st > hottestStamp) {
             hottestWant = sz;
             hottestStamp = st;
         }
-        if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + sz <= kPrezeroMaxBytes) {
+        if (fPrezeroCount < maxSlots && fPrezeroBytes + sz <= maxBytes) {
             if (!fitWant || st > fitStamp) {
                 fitWant = sz;
                 fitStamp = st;
@@ -4916,7 +4929,7 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
     }
 
     if (!hottestWant) return 0;
-    if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + hottestWant <= kPrezeroMaxBytes) {
+    if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) {
         return hottestWant;
     }
 
@@ -4943,19 +4956,24 @@ bool NVRMNVDAFramebuffer::prezeroEvictOneLocked(NVPrezeroSlot *victimOut)
 
     NvU64 hottestWant = 0;
     uint64_t hottestStamp = 0;
-    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+    const unsigned maxBuckets = prezeroMaxBuckets();
+    const unsigned perBucket = prezeroPerBucket();
+    const unsigned maxSlots = prezeroMaxSlots();
+    const NvU64 maxBlock = prezeroMaxBlock();
+    const NvU64 maxBytes = prezeroMaxBytes();
+    for (unsigned b = 0; b < maxBuckets; b++) {
         const NvU64 sz = fPrezeroBuckets[b].size;
-        if (!sz || sz > kPrezeroMaxBlock) continue;
+        if (!sz || sz > maxBlock) continue;
         unsigned have = 0;
         for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
-        if (have >= kPrezeroPerBucket) continue;
+        if (have >= perBucket) continue;
         if (!hottestWant || fPrezeroBuckets[b].stamp > hottestStamp) {
             hottestWant = sz;
             hottestStamp = fPrezeroBuckets[b].stamp;
         }
     }
     if (!hottestWant) return false;
-    if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + hottestWant <= kPrezeroMaxBytes) return false;
+    if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) return false;
 
     for (unsigned i = 0; i < fPrezeroCount; i++) {
         if (!prezeroIsHotSizeLocked(fPrezeroSlots[i].size)) {
@@ -4996,7 +5014,7 @@ bool NVRMNVDAFramebuffer::prezeroDrain(bool suspendAndWait)
 bool NVRMNVDAFramebuffer::prezeroDrainUnderGate(NvU64 minBytes)
 {
     if (!fPrezeroLock) return true;
-    NVPrezeroSlot gone[kPrezeroMaxSlots];
+    NVPrezeroSlot gone[kPrezeroMaxSlotsCap];
     unsigned n = 0;
     NvU64 drainedBytes = 0;
     IOLockLock(fPrezeroLock);
@@ -5071,10 +5089,12 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         return;
     }
 
+    const unsigned maxSlots = me->prezeroMaxSlots();
+    const NvU64 maxBytes = me->prezeroMaxBytes();
     unsigned evictAttempts = 0;
     bool havePlan = true;
     bool blockedRecorded = needEvict;
-    for (unsigned step = 0; step < kPrezeroMaxSlots; step++) {
+    for (unsigned step = 0; step < maxSlots; step++) {
         for (;;) {
             if (!havePlan) {
                 needEvict = false;
@@ -5085,7 +5105,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
             }
             havePlan = false;
             if (!needEvict) break;
-            if (evictAttempts >= kPrezeroMaxSlots) {
+            if (evictAttempts >= maxSlots) {
                 IOLockLock(me->fPrezeroLock);
                 want = me->prezeroPickNextLocked(nullptr, false);
                 IOLockUnlock(me->fPrezeroLock);
@@ -5174,7 +5194,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         bool stored = false;
         IOLockLock(me->fPrezeroLock);
         if (live && !me->fPrezeroSuspended && gVramPrezero && !OSAddAtomic(0, &me->fStopping)
-            && me->fPrezeroCount < kPrezeroMaxSlots && me->fPrezeroBytes + allocSize <= kPrezeroMaxBytes) {
+            && me->fPrezeroCount < maxSlots && me->fPrezeroBytes + allocSize <= maxBytes) {
             me->fPrezeroGateLock = gateLock;
             me->fPrezeroSlots[me->fPrezeroCount++] = {allocKms, allocDev, mem, kva, phys, allocSize};
             me->fPrezeroBytes += allocSize;
@@ -5214,7 +5234,11 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
     if (!gVramPrezero) {
         prezeroDrainUnderGate();
-    } else if (fBarLen >= kPrezeroMinBar1 && want <= kPrezeroMaxBlock && fPrezeroLock) {
+    } else if (fBarLen >= kPrezeroMinBar1 && want <= prezeroMaxBlock() && fPrezeroLock) {
+        const unsigned maxBuckets = prezeroMaxBuckets();
+        const unsigned perBucket = prezeroPerBucket();
+        const unsigned maxSlots = prezeroMaxSlots();
+        const NvU64 maxBytes = prezeroMaxBytes();
         NVPrezeroSlot hit = {};
         bool gotHit = false;
         bool needRefill = false;
@@ -5222,7 +5246,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         if (!fPrezeroSuspended) {
             const uint64_t tick = ++fPrezeroTick;
             int bIdx = -1, emptyIdx = -1, oldestIdx = 0;
-            for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+            for (unsigned b = 0; b < maxBuckets; b++) {
                 if (fPrezeroBuckets[b].size == want) { bIdx = (int)b; break; }
                 if (!fPrezeroBuckets[b].size && emptyIdx < 0) emptyIdx = (int)b;
                 if (fPrezeroBuckets[b].stamp < fPrezeroBuckets[oldestIdx].stamp) oldestIdx = (int)b;
@@ -5245,8 +5269,8 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                     sameAfter++;
                 }
             }
-            if (!fPrezeroWorking && sameAfter < kPrezeroPerBucket) {
-                if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + want <= kPrezeroMaxBytes) {
+            if (!fPrezeroWorking && sameAfter < perBucket) {
+                if (fPrezeroCount < maxSlots && fPrezeroBytes + want <= maxBytes) {
                     needRefill = true;
                 } else {
                     unsigned coldSlots = 0;
