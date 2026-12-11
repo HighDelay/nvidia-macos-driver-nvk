@@ -79,15 +79,21 @@ diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulka
  }
  
  /* ---- curve geometry --------------------------------------------------------------------------------------------- */
-@@ -818,11 +829,18 @@
+@@ -818,11 +829,25 @@
     VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
     VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
  
--   /* CLONE and COMPACT are the same here: the encode writes the structure compacted already. */
+    /* CLONE and COMPACT are the same here: the encode writes the structure compacted already. */
 -   nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src),
 -                         MIN2(src->size, dst->size));
 -   if (nvk_hwrt_build_enabled())
 -      nvk_hwrt_relocate(cmd, vk_acceleration_structure_get_va(dst));
++   if (!nvk_hwrt_build_enabled()) {
++      nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src),
++                            MIN2(src->size, dst->size));
++      return;
++   }
++
 +   const struct nvk_hwrt_encode_args args = {
 +      .intermediate_bvh = vk_acceleration_structure_get_va(src),
 +      .output_bvh = vk_acceleration_structure_get_va(dst),
@@ -111,7 +117,7 @@ diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulka
 -    * Said loudly rather than answered with a zero. */
 -   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 +   VK_FROM_HANDLE(nvk_query_pool, pool, queryPool);
-+   if (queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR) {
++   if (queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR || !nvk_hwrt_build_enabled()) {
 +      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 +      return;
 +   }

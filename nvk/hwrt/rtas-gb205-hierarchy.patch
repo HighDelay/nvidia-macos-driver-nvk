@@ -345,7 +345,7 @@
  /* Where the hardware part sits in a structure of this build, relative to the structure base, and how large it is. */
  struct nvk_hwrt_place {
     uint32_t hw_offset;               /* appendix, 256-aligned after the software BVH */
-@@ -130,16 +142,25 @@
+@@ -130,16 +142,29 @@
  };
  
  static struct nvk_hwrt_place
@@ -366,6 +366,10 @@
 +      const uint32_t prefix = top ? NVK_HWRT_GB205_INSTANCES_OFFSET + NVK_HWRT_GB205_TLAS_PADDING : NVK_HWL_HEADER_SIZE;
 +      hw_size = prefix + boxes * (NVK_HWL_NODE_SIZE + 4 * sizeof(uint32_t)) +
 +                (uint64_t)DIV_ROUND_UP(leaf_node_count, 2) * NVK_HWL_NODE_SIZE;
++      if (!top && geometry_count == 1)
++         hw_size = MAX2(hw_size, NVK_HWL_HEADER_SIZE +
++                                 (uint64_t)NVK_HWL_NODES_FOR(NVK_HWRT_GB205_MAX_TRIANGLES) * NVK_HWL_NODE_SIZE +
++                                 (uint64_t)NVK_HWRT_GB205_MAX_TRIANGLES * leaf_size);
 +   }
     p.hw_offset = (uint32_t)align64(sw, NVK_HWRT_ALIGN);
 -   p.hw_size = (uint32_t)align64(NVK_HWL_HEADER_SIZE + (uint64_t)NVK_HWL_NODES_FOR(leaf_node_count) * NVK_HWL_NODE_SIZE +
