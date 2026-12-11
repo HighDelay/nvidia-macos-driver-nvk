@@ -129,6 +129,30 @@ int main(void)
         CHECK(((out[4+1] >> 2) & 3) == NVRM_ELD_CONN_HDMI, "VSDB promoted the guess to HDMI");
     }
 
+    printf("case: a monitor name with non-ASCII bytes keeps its bytes in the ELD\n");
+    {
+        uint8_t edid[128]; base_block(edid, 0);
+        const uint8_t raw[] = { 'M', 0xE9, 'n', 'i', 't', 'o', 'r' };
+        memcpy(edid + 54 + 5, raw, sizeof raw);
+        edid[54 + 5 + sizeof raw] = 0x0A;
+        size_t n = nvrm_build_eld(edid, sizeof edid, NVRM_ELD_CONN_DP, out);
+        const uint8_t *bl = out + 4;
+        CHECK(n > 0 && (bl[0] & 0x1F) == sizeof raw && memcmp(bl + 16, raw, sizeof raw) == 0, "the ELD carries the raw name bytes");
+        char name[14];
+        CHECK(nvrm_edid_product_name(edid, sizeof edid, &name) == 0 && name[0] == 0, "the registry name still refuses non-ASCII");
+    }
+
+    printf("case: a name with embedded NUL keeps main's ELD behaviour\n");
+    {
+        uint8_t edid[128]; base_block(edid, 0);
+        const uint8_t raw[] = { 'A', 0x00, 'B' };
+        memcpy(edid + 54 + 5, raw, sizeof raw);
+        edid[54 + 5 + sizeof raw] = 0x0A;
+        size_t n = nvrm_build_eld(edid, sizeof edid, NVRM_ELD_CONN_DP, out);
+        const uint8_t *bl = out + 4;
+        CHECK(n > 0 && (bl[0] & 0x1F) == sizeof raw && memcmp(bl + 16, raw, sizeof raw) == 0, "bytes after a NUL are kept");
+    }
+
     printf(g_fail ? "\n%d assertion(s) FAILED\n" : "\nall assertions passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
