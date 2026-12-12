@@ -203,23 +203,29 @@ static uint64_t g_buf_made, g_buf_gone, g_img_made, g_img_gone;
 static uint64_t g_pool_blocks, g_pool_live, g_pool_bytes;
 static uint64_t g_img_align, g_sys_align;
 void (*nvmtl_purge_report_hook)(const char *why);
-static uint64_t g_budget_delta;
-static int g_budget_stale;
-static void nvmtl_vk_budget_charge(uint64_t bytes)
+static pthread_mutex_t g_budget_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_budget_delta, g_budget_epoch = 1;
+static _Atomic int g_budget_stale;
+static uint64_t nvmtl_vk_budget_charge(uint64_t bytes)
 {
+    pthread_mutex_lock(&g_budget_lock);
     g_budget_delta += (bytes + 65535ull) & ~65535ull;
+    const uint64_t epoch = g_budget_epoch;
+    pthread_mutex_unlock(&g_budget_lock);
+    return epoch;
 }
-// The matching DISCHARGE, which this had none of: seven charge sites and nothing that gave bytes
-// back, so the driver believed VRAM was fuller than it was by the whole allocate-and-free churn of a
-// refresh window - subtracted from a free figure already capped at bud/9.  And setting g_budget_stale
-// instead is not a discharge: the refresh ends with `g_budget_delta = 0`, which throws away every OTHER
-// allocation still in flight, and that error runs the LOOSE way. Decrement what was freed, nothing more.
-static void nvmtl_vk_budget_discharge(uint64_t bytes)
+static void nvmtl_vk_budget_discharge(uint64_t bytes, uint64_t epoch)
 {
-    const uint64_t n = (bytes + 65535ull) & ~65535ull;
-    g_budget_delta = g_budget_delta > n ? g_budget_delta - n : 0;
+    if (!epoch) return;
+    pthread_mutex_lock(&g_budget_lock);
+    if (epoch == g_budget_epoch) {
+        const uint64_t n = (bytes + 65535ull) & ~65535ull;
+        g_budget_delta -= n;
+    }
+    pthread_mutex_unlock(&g_budget_lock);
 }
-static uint64_t g_vram_bytes, g_sys_bytes, g_spilled;
+static _Atomic uint64_t g_vram_bytes;
+static uint64_t g_sys_bytes, g_spilled;
 // Deliberate, counted leaks: buffers whose sparse backing could not be determined (see res3 below).
 static uint64_t g_bind_lost, g_bind_lost_bytes;
 static int g_budget_ext;
@@ -2011,8 +2017,7 @@ static void bpark_free(nvk_buffer *b)
     if (b->map && pvkUnmapMemory) pvkUnmapMemory(g_dev, (VkDeviceMemory)b->mem);
     if (b->bar1) g_bar1_bytes -= b->alloc;
     pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc;
-    // The park holds device-local memory, so draining it has to be visible to the gate.
-    if (!b->map && !b->bar1) nvmtl_vk_budget_discharge(b->alloc);
+    nvmtl_vk_budget_discharge(b->alloc, b->budget_epoch);
     memset(b, 0, sizeof *b);
 }
 static int bpark_take(size_t size, int host_visible, nvk_buffer *out)
@@ -2171,7 +2176,7 @@ static int nvmtl_vk_buffer_create_sparse(size_t size, nvk_buffer *out)
     }
     out->buf = b; out->mem = m; out->size = size; out->alloc = mr.size; out->sparse = 1; out->sysmem = sys;
     g_alloc_bytes += mr.size; g_buf_made++; g_res3_made++;
-    if (!sys) nvmtl_vk_budget_charge(mr.size);
+    if (!sys) out->budget_epoch = nvmtl_vk_budget_charge(mr.size);
     else { g_res3_madesys++; g_buf_vram_refused++;
            nvlog("vk: private buffer of %zu bytes REFUSED VRAM (our soft gate) -> system memory under a stable address (res3): %llu MB free, "
                  "heapUsage %llu of budget %llu MB, %llu refused so far", size, (unsigned long long)(bfree >> 20),
@@ -2189,7 +2194,7 @@ int nvmtl_vk_buffer_create(size_t size, int host_visible, nvk_buffer *out)
         if (pending.mem) {
             if (pending.map) pvkUnmapMemory(g_dev, (VkDeviceMemory)pending.mem);
             pvkFreeMemory(g_dev, (VkDeviceMemory)pending.mem, NULL);
-            if (!host_visible) g_budget_stale = 1;
+            nvmtl_vk_budget_discharge(pending.alloc, pending.budget_epoch);
         }
         memset(out, 0, sizeof *out);
     } else { *out = pending; nvmtl_live_add(out, out->pool ? NVMTL_LV_POOLED : NVMTL_LV_BUFFER); }
@@ -2258,7 +2263,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
         }
     } else VKCK(nvmtl_opaque_AllocateMemory(g_dev, &mai, NULL, &out->mem), "vkAllocateMemory(buffer)");
     out->alloc = mr.size; out->mtype1 = mt + 1;
-    if (!host_visible) nvmtl_vk_budget_charge(mr.size);
+    if (!host_visible) out->budget_epoch = nvmtl_vk_budget_charge(mr.size);
     VKCK(pvkBindBufferMemory(g_dev, out->buf, out->mem, 0), "vkBindBufferMemory");
     if (host_visible) { VkResult mr_ = pvkMapMemory(g_dev, out->mem, 0, VK_WHOLE_SIZE, 0, &out->map); if (mr_ != VK_SUCCESS) {
         nvlog("vk: vkMapMemory -> %d with %llu buffers live (%llu made, %llu gone), %zu bytes allocated, memory type %d", mr_,
@@ -2563,12 +2568,13 @@ uint64_t nvmtl_vk_vram_bytes(void)
     return best;
 }
 void nvmtl_vk_mem_split(uint64_t *vram, uint64_t *sys) { if (vram) *vram = g_vram_bytes; if (sys) *sys = g_sys_bytes; }
-static int nvmtl_vk_vram_budget(uint64_t *budget, uint64_t *used)
+static int nvmtl_vk_vram_budget_sample(uint64_t *budget, uint64_t *used, uint64_t *delta)
 {
     static uint64_t cb, cu, when; static int measured;
-    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (!when || g_budget_stale || now - when > 50000000ull) {
-        g_budget_stale = 0;
+    pthread_mutex_lock(&g_budget_lock);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    const int stale = atomic_exchange(&g_budget_stale, 0);
+    if (!when || stale || now - when > 50000000ull) {
         uint32_t heap = 0; uint64_t best = 0;
         for (uint32_t i = 0; i < g_memp.memoryHeapCount; i++)
             if ((g_memp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && g_memp.memoryHeaps[i].size > best) { best = g_memp.memoryHeaps[i].size; heap = i; }
@@ -2581,8 +2587,17 @@ static int nvmtl_vk_vram_budget(uint64_t *budget, uint64_t *used)
         }
         when = now;
         g_budget_delta = 0;
+        g_budget_epoch++;
     }
-    *budget = cb; *used = cu; return measured;
+    *budget = cb; *used = cu;
+    if (delta) *delta = g_budget_delta;
+    const int result = measured;
+    pthread_mutex_unlock(&g_budget_lock);
+    return result;
+}
+static int nvmtl_vk_vram_budget(uint64_t *budget, uint64_t *used)
+{
+    return nvmtl_vk_vram_budget_sample(budget, used, NULL);
 }
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out);
 uint64_t (*nvmtl_reclaim_hook)(uint64_t need);
@@ -2643,8 +2658,8 @@ static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_
 }
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out)
 {
-    uint64_t bud = 0, used = 0;
-    int measured = nvmtl_vk_vram_budget(&bud, &used);
+    uint64_t bud = 0, used = 0, delta = 0;
+    int measured = nvmtl_vk_vram_budget_sample(&bud, &used, &delta);
     uint64_t card = nvmtl_vk_vram_bytes();
     uint64_t inv = bud / 9 * 10;
     uint64_t freev = card;
@@ -2665,15 +2680,15 @@ static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud
         // saturates freev to 0 and admits. Admitting a zero-byte request that asks for zero headroom is
         // the defensible answer, so the behaviour stands - but it is a change, not an identity.
         // And this form cannot WRAP: the old sum could overflow on a garbage heapUsage and admit.
-        const uint64_t spent = used + g_budget_delta;
-        freev = bud > spent ? bud - spent : 0;
-        gate = (want + head > freev);
+        freev = bud > used ? bud - used : 0;
+        freev = freev > delta ? freev - delta : 0;
+        gate = want > freev || head > freev - want;
     }
     else if (inv >= card) gate = 0;
     else { freev = inv > used ? inv - used : 0;
 
-           freev = freev > g_budget_delta ? freev - g_budget_delta : 0;
-           gate = (want + head > freev); }
+           freev = freev > delta ? freev - delta : 0;
+           gate = want > freev || head > freev - want; }
     if (freev_out) *freev_out = freev;
     if (bud_out) *bud_out = bud;
     if (used_out) *used_out = used;
@@ -2821,14 +2836,14 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
     }
     return r;
 }
-static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem,
+static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, nvk_image *out,
                                             const char *what, VkImage dedicated_image)
 {
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what, dedicated_image);
+    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, &out->sysmem, what, dedicated_image);
     if (result == VK_SUCCESS) {
-        *out = memory;
-        if (!*sysmem) nvmtl_vk_budget_charge(mr->size);
+        out->mem = memory;
+        if (!out->sysmem) out->budget_epoch = nvmtl_vk_budget_charge(mr->size);
     }
     return result;
 }
@@ -2840,7 +2855,7 @@ static void nvmtl_failed_image(nvk_image *image)
     if (image->mem && !image->placed) {
         pvkFreeMemory(g_dev, (VkDeviceMemory)image->mem, NULL);
 
-        if (!image->sysmem) g_budget_stale = 1;
+        nvmtl_vk_budget_discharge(image->alloc, image->budget_epoch);
     }
     memset(image, 0, sizeof *image);
 }
@@ -2908,7 +2923,7 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
     VkImage dedicated_image = dedicated ? (VkImage)out->img : VK_NULL_HANDLE;
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample", dedicated_image), "vkAllocateMemory(ms)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, out, "multisample", dedicated_image), "vkAllocateMemory(ms)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(ms)");
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
@@ -3082,7 +3097,7 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     const bool use_dedicated = dedicated && !storage && !viewStorage && !a8 && out->bw <= 1;
     if (use_dedicated || image_pool_bind(out)) {
         VkImage dedicated_image = use_dedicated ? (VkImage)out->img : VK_NULL_HANDLE;
-        VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour", dedicated_image), "vkAllocateMemory(image)");
+        VKCK(nvmtl_alloc_opaque_image_mem(&mr, out, "colour", dedicated_image), "vkAllocateMemory(image)");
         out->alloc = mr.size;
         VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
     }
@@ -5827,7 +5842,7 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
     const bool use_dedicated = dedicated && !(g_sample_locations && out->samples > 1);
     VkImage dedicated_image = use_dedicated ? (VkImage)out->img : VK_NULL_HANDLE;
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth", dedicated_image), "vkAllocateMemory(depth)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, out, "depth", dedicated_image), "vkAllocateMemory(depth)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(depth)");
     VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE
@@ -10029,9 +10044,6 @@ static void nvmtl_buffer_grace_reap(void)
 static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
 {
     if (g_state != 1 || !b || !b->buf) return;
-    // Noted BEFORE the unmap below clears b->map: only a private buffer was ever charged to the
-    // in-flight budget (`if (!host_visible) nvmtl_vk_budget_charge`), and BAR1 buffers are not charged.
-    const int was_charged = b->map == NULL && !b->bar1;
     g_buf_gone++;
     if (!t_grace_reaping) nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
     nvmtl_live_remove(b);
@@ -10050,7 +10062,7 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
         return;
     }
     if (!b->placed && b->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc;
-                                if (was_charged) nvmtl_vk_budget_discharge(b->alloc); }
+                                nvmtl_vk_budget_discharge(b->alloc, b->budget_epoch); }
     memset(b, 0, sizeof *b);
 }
 
@@ -10118,7 +10130,7 @@ static void nvmtl_vk_image_destroy_now(nvk_image *i)
     nvmtl_dlss_views_drop((VkImage)i->img);   // DLSS's own views of this image go with it
     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
     if (i->pool) { if (i->sysmem) g_sys_bytes -= i->alloc; else g_vram_bytes -= i->alloc; image_pool_release(i); }
-    if (!i->placed && i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; nvmtl_vk_budget_discharge(i->alloc); }    }
+    if (!i->placed && i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; nvmtl_vk_budget_discharge(i->alloc, i->budget_epoch); }    }
     memset(i, 0, sizeof *i);
 }
 
@@ -10164,11 +10176,12 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
     nvmtl_att_views_drop((VkImage)i->img);
     if (i->view) nvmtl_vk_image_view_destroy(i->view);   // through the grace: a submit in flight may still hold this view's descriptor index
     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
-    if (i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
+    if (i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; nvmtl_vk_budget_discharge(i->alloc, i->budget_epoch); }    }
     uint64_t aligned = (mr.size + 65535ull) & ~65535ull;
     g_alloc_bytes += mr.size;
+    i->budget_epoch = 0;
     if (to_sysmem) { g_sys_bytes += mr.size; g_sys_align += aligned; g_res1_off++; g_res1_off_b += i->alloc; }
-    else { g_vram_bytes += mr.size; g_img_align += aligned; nvmtl_vk_budget_charge(mr.size); g_res1_on++; g_res1_on_b += mr.size; }
+    else { g_vram_bytes += mr.size; g_img_align += aligned; i->budget_epoch = nvmtl_vk_budget_charge(mr.size); g_res1_on++; g_res1_on_b += mr.size; }
     i->alias_a8 = (uint8_t)a8; i->img = img; i->mem = mem; i->view = view; i->alloc = mr.size; i->sysmem = to_sysmem ? 1 : 0; i->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (nvmtl_fx_records_on()) {
         pthread_mutex_lock(&g_sl_lock);
@@ -10211,7 +10224,7 @@ void nvmtl_vk_image_free_backing(nvk_image *o)
     nvmtl_att_views_drop((VkImage)o->img);
     if (o->view) { nvmtl_fb_cache_drop_view(o->view); nvmtl_vw_note_died(o->view); pvkDestroyImageView(g_dev, (VkImageView)o->view, NULL); }
     pvkDestroyImage(g_dev, (VkImage)o->img, NULL);
-    if (o->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)o->mem, NULL); g_alloc_bytes -= o->alloc; if (o->sysmem) { g_sys_bytes -= o->alloc; g_sys_align -= (o->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= o->alloc; g_img_align -= (o->alloc + 65535ull) & ~65535ull; nvmtl_vk_budget_discharge(o->alloc); }    }
+    if (o->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)o->mem, NULL); g_alloc_bytes -= o->alloc; if (o->sysmem) { g_sys_bytes -= o->alloc; g_sys_align -= (o->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= o->alloc; g_img_align -= (o->alloc + 65535ull) & ~65535ull; nvmtl_vk_budget_discharge(o->alloc, o->budget_epoch); }    }
     memset(o, 0, sizeof *o);
 }
 static __thread nvk_cmdbuf t_mig_cb; static __thread nvk_cmdbuf *t_mig_batch; static __thread unsigned t_mig_n;
@@ -10287,10 +10300,11 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
         else t_mig_n++;
     }
     *old_out = *i;
+    i->budget_epoch = 0;
     { uint64_t aligned = (mr.size + 65535ull) & ~65535ull;
       g_alloc_bytes += mr.size;
       if (to_sysmem) { g_sys_bytes += mr.size; g_sys_align += aligned; g_res2_off++; g_res2_off_b += i->alloc; }
-      else { g_vram_bytes += mr.size; g_img_align += aligned; nvmtl_vk_budget_charge(mr.size); g_res2_on++; g_res2_on_b += mr.size; } }
+      else { g_vram_bytes += mr.size; g_img_align += aligned; i->budget_epoch = nvmtl_vk_budget_charge(mr.size); g_res2_on++; g_res2_on_b += mr.size; } }
     i->alias_a8 = (uint8_t)a8; i->img = img; i->mem = mem; i->view = view; i->alloc = mr.size; i->sysmem = to_sysmem ? 1 : 0; i->layout = (uint32_t)was;
     return 0;
 fail:
@@ -10371,8 +10385,10 @@ int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem)
     }
     pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL);
     g_alloc_bytes -= b->alloc; g_alloc_bytes += mr.size;
+    nvmtl_vk_budget_discharge(b->alloc, b->budget_epoch);
+    b->budget_epoch = 0;
     if (to_sysmem) { g_res3_off++; g_res3_off_b += b->alloc; }
-    else { nvmtl_vk_budget_charge(mr.size); g_res3_on++; g_res3_on_b += mr.size; }
+    else { b->budget_epoch = nvmtl_vk_budget_charge(mr.size); g_res3_on++; g_res3_on_b += mr.size; }
     b->mem = nm; b->alloc = mr.size; b->sysmem = to_sysmem ? 1 : 0; b->mtype1 = mt + 1;
     return 0;
 }
@@ -13550,7 +13566,7 @@ static int nvmtl_vk_heap_create_body(size_t size, int host_visible, nvk_heap *ou
     { uint64_t hbud = 0, hused = 0, hfree = 0; int hmeas = 0;
       int hgate = host_visible ? 0 : nvmtl_vk_vram_wall(size, &hfree, &hbud, &hused, &hmeas);
       VkResult r_ = hgate ? VK_ERROR_OUT_OF_DEVICE_MEMORY : pvkAllocateMemory(g_dev, &mai, NULL, &mem);
-      if (r_ == VK_SUCCESS && !host_visible) nvmtl_vk_budget_charge(size);
+      if (r_ == VK_SUCCESS && !host_visible) out->budget_epoch = nvmtl_vk_budget_charge(size);
       if (r_ == VK_ERROR_OUT_OF_DEVICE_MEMORY && !host_visible) {
           int mt2 = -1; for (uint32_t i = 0; i < g_memp.memoryTypeCount; i++) if ((bits & (1u << i)) && !(g_memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt2 = (int)i; break; }
           if (mt2 >= 0) { mai.memoryTypeIndex = (uint32_t)mt2; r_ = pvkAllocateMemory(g_dev, &mai, NULL, &mem); mt = mt2;
@@ -13576,7 +13592,7 @@ void nvmtl_vk_heap_destroy(nvk_heap *h)
     if (g_state != 1 || !h || !h->mem) return;
     if (h->map && pvkUnmapMemory) { pvkUnmapMemory(g_dev, (VkDeviceMemory)h->mem); h->map = NULL; }
     pvkFreeMemory(g_dev, (VkDeviceMemory)h->mem, NULL); g_alloc_bytes -= h->size;
-    if (!h->host_visible) nvmtl_vk_budget_discharge(h->size);   // the biggest single thing we return
+    nvmtl_vk_budget_discharge(h->size, h->budget_epoch);
     memset(h, 0, sizeof *h);
 }
 static int placed_ok(const VkMemoryRequirements *mr, const nvk_heap *heap, size_t offset, const char *what)
