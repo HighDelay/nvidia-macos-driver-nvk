@@ -1421,8 +1421,7 @@ static int nvmtl_vk_initialize(void)
     g_color_compression = compr_on;
     g_depth_compression = compr_on && !(depth_compression && !strcmp(depth_compression, "0"));
     if (depth_compression && !strcmp(depth_compression, "1")) g_depth_compression = allow_compression;
-    g_auto_depth_compression = allow_compression && pp.deviceID == 0x2f04 &&
-                               !color_compression && !depth_compression;
+    g_auto_depth_compression = allow_compression && !color_compression && !depth_compression;
     g_msaa_compression = compr_on && !(msaa_compression && !strcmp(msaa_compression, "0"));
     if (pp.vendorID == 0x10de) {
         g_cbuf_limit = pp.limits.maxUniformBufferRange < 65536u ? pp.limits.maxUniformBufferRange : 65536u;
