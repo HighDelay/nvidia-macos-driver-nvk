@@ -53,6 +53,26 @@ Each fix comes with a test in `tools/` that fails on the code before the fix (a 
 Read two existing ones before writing yours, for example `tools/test_stream_uncached.py` and
 `tools/test_nvrmfb_connect_owed.py`.
 
+## Measuring shadow-map rendering
+
+Build the Metal probe and pass the path of the candidate NVMTLDriver binary. Keep the matching
+translator and runtime beside it. Run both modes with the same dimensions and repeat in reverse order.
+
+```bash
+xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOKit -framework Metal \
+    tools/nvmtl_shadow_bench.m -o nvmtl_shadow_bench
+NVMTL_PROCESS_ENV=1 NVMTL_DEPTH_COMPRESSION=0 ./nvmtl_shadow_bench "$DRIVER" 2560 1440
+NVMTL_PROCESS_ENV=1 ./nvmtl_shadow_bench "$DRIVER" 2560 1440
+```
+
+For automatic selection, leave both colour and depth compression overrides unset in the environment
+and driver configuration. The dimensions refer to each of four private D32 targets. A 3440×1440
+receiver samples the maps with comparison filtering. Compare the dynamic GPU medians across runs.
+The cached case excludes shadow generation. Each mode discards four warmup frames and measures 15
+frames with a completion wait per frame. Compare the output hashes across runs. The probe also checks
+alternating shadow updates against individually completed writes and reads. This measures rasterized
+shadows. Use a separate ray-tracing workload to measure ray traversal.
+
 ## Building
 
 `README.md` ("Build from source") lists the build commands in order, and `docs/HOW-IT-WORKS.md` explains what each
