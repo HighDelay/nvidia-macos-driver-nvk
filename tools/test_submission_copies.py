@@ -151,7 +151,7 @@ typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLSubmissionPart : NSObject { @public
     Commands commands; NSSet *resources; NSArray *surfaces, *scratch, *signals;
     id waitEvent, signalEvent; uint64_t value;
-    BOOL waitFolded, aheadEmpty, claimed; int aheadFailed; unsigned encoders;
+    BOOL waitFolded, aheadEmpty, claimed, surfaceCopyRecorded; int aheadFailed; unsigned encoders;
     BOOL queueSubmitted;
     nvmtl_inflight *inflight;
     NSArray<NVMTLBuffer *> *copyInputs; BOOL copyInputsPrepared, hasHostCopies;
@@ -162,12 +162,17 @@ typedef struct { int unused; } nvmtl_inflight;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed;
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed copyRecorded:(BOOL)copyRecorded;
 @end
 // every publication is logged in events as "o<tag>:<dirtied>" (dirtied: the commit's VRAM mark stands, nothing is asked
 // of the kernel again)
 @implementation NVMTLTexture (Publication)
 - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied { if (events) [events addObject:[NSString stringWithFormat:@"o%d:%d",_tag,(int)dirtied]]; return YES; }
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed copyRecorded:(BOOL)copyRecorded {
+    assert(copyRecorded);
+    return [self nvmtlSurfaceOutDirtied:dirtied confirmedVRAM:confirmed];
+}
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed {
     if (confirmed) *confirmed = YES;
     return [self nvmtlSurfaceOutDirtied:dirtied];
@@ -175,7 +180,7 @@ typedef struct { int unused; } nvmtl_inflight;
 @end
 @interface NVMTLCommandBuffer : NSObject { @public
     BOOL _executionDone, _committed, _commitMarking, _partsRetiring, _gpuUsesUncertain; NSError *_cbError;
-    NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart; id _queue;
+    NVMTLTexture *_present; NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart; id _queue;
 }
 - (BOOL)nvmtlSubmitAhead;
 - (BOOL)nvmtlAdvancePart;

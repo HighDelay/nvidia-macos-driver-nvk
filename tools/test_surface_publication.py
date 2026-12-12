@@ -132,6 +132,7 @@ static int nvmtl_vk_image_read_host(void *q, Image *img, void *base, size_t row,
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed;
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed copyRecorded:(BOOL)copyRecorded;
 @end
 // The extracted production methods now include opt-in P010 lineage logging.
 // Keep that diagnostic path disabled here so this test still isolates surface
@@ -213,6 +214,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     m->_surfaceLinear=(Image){.w=1,.h=1,.bpp=4,.img=(void*)1};
     dirtyAnswer=0;gpu_copies=0;
     assert([m nvmtlSurfaceOut] && gpu_copies==1 && !memcmp(m->_i.gpu,m->_surfaceLinear.gpu,4));
+    unsigned beforeBatch=blockingDirties;
+    memset(m->_surfaceLinear.gpu,71,4);
+    copy_failure=1;
+    assert([m nvmtlSurfaceOutDirtied:NO confirmedVRAM:NULL copyRecorded:YES]);
+    assert(gpu_copies==1 && blockingDirties==beforeBatch+1 && m->_surfaceLinear.gpu[0]==71);
+    copy_failure=0;
     memset(m->_surfaceLinear.gpu,82,4);vram_generation++;
     [m nvmtlSurfaceIn];
     assert(gpu_copies==2 && m->_i.gpu[0]==82 && m->_surfGen==vram_generation);
