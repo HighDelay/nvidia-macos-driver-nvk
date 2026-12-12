@@ -158,6 +158,7 @@ static int g_sample_loader_unwrapped;
 static VkInstance g_inst; static VkPhysicalDevice g_pdev; static VkDevice g_dev; static VkQueue g_queue;
 static bool g_color_compression;
 static bool g_depth_compression;
+static bool g_auto_depth_compression;
 static bool g_msaa_compression;
 static int g_dlss_exts;   // the device was created with the extensions DLSS needs (nvmtl_dlss_device_exts)
 static int g_hz_dynr;   // the device enabled dynamicRendering (hazard-model passes begin with vkCmdBeginRendering)
@@ -1413,12 +1414,15 @@ static int nvmtl_vk_initialize(void)
     const char *ws_compression = getenv("NVMTL_WS_COLOR_COMPRESSION");
     const bool allow_ws_compr = !(me_proc && !strcmp(me_proc, "WindowServer")) ||
                                 (ws_compression && !strcmp(ws_compression, "1"));
-    const bool compr_on = pp.vendorID == 0x10de && allow_ws_compr &&
-                          color_compression && !strcmp(color_compression, "1");
+    const bool allow_compression = pp.vendorID == 0x10de && allow_ws_compr;
+    const bool compr_on = allow_compression && color_compression && !strcmp(color_compression, "1");
     const char *depth_compression = getenv("NVMTL_DEPTH_COMPRESSION");
     const char *msaa_compression = getenv("NVMTL_MSAA_COMPRESSION");
     g_color_compression = compr_on;
     g_depth_compression = compr_on && !(depth_compression && !strcmp(depth_compression, "0"));
+    if (depth_compression && !strcmp(depth_compression, "1")) g_depth_compression = allow_compression;
+    g_auto_depth_compression = allow_compression && pp.deviceID == 0x2f04 &&
+                               !color_compression && !depth_compression;
     g_msaa_compression = compr_on && !(msaa_compression && !strcmp(msaa_compression, "0"));
     if (pp.vendorID == 0x10de) {
         g_cbuf_limit = pp.limits.maxUniformBufferRange < 65536u ? pp.limits.maxUniformBufferRange : 65536u;
@@ -5804,7 +5808,10 @@ int nvmtl_vk_depth_create_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t 
 int nvmtl_vk_depth_create_target(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type,
                                uint32_t layers, uint32_t mips, int dedicated_target, nvk_image *out)
 {
-    return nvmtl_vk_depth_create_full_lifetime(w, h, vkfmt, aspect, samples, mtl_type, layers, mips, dedicated_target != 0 && g_depth_compression, out);
+    const bool large_depth_map = g_auto_depth_compression && vkfmt == VK_FORMAT_D32_SFLOAT &&
+        samples == 1 && mtl_type == 2 && layers == 1 && mips == 1 && w >= 2048 && h >= 2048;
+    const bool dedicated = dedicated_target && (g_depth_compression || large_depth_map);
+    return nvmtl_vk_depth_create_full_lifetime(w, h, vkfmt, aspect, samples, mtl_type, layers, mips, dedicated, out);
 }
 static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type,
                                uint32_t layers, uint32_t mips, bool dedicated, nvk_image *out)
