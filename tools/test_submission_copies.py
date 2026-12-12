@@ -35,7 +35,7 @@ fixture = r'''
 #include "nvmtl_shared_wc.h"
 typedef struct { void *map; size_t size; void *buf; } Buffer;
 @interface NVMTLBuffer : NSObject { @public
-    void *_hostPtr; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; void *_swc; BOOL _texSeen;
+    void *_hostPtr; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; int _deferReadback; void *_swc; BOOL _texSeen;
     MTLStorageMode _storage;
 } @end
 @implementation NVMTLBuffer @end
