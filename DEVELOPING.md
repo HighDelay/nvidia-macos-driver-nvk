@@ -82,6 +82,19 @@ set to the rebuilt dylib to exercise both LLVM load orders.
   macOS version and observed results; a source merge or link check does not qualify a new boot.
 - A fix is proven on the application or display that showed the problem, not only on a small test program.
 
+### Testing ray-query threadgroups
+
+Use an isolated plugin build and launch the test process with `NVMTL_PROCESS_ENV=1` and
+`NVMTL_RAY_TILES=1`. This experimental option splits eligible 16×16×1 compute groups into
+8×16×1 groups while keeping the same grid. It requires grid position, a read-only indirect
+instance acceleration structure and a null intersection table. Group-dependent inputs and
+unrecognized argument layouts keep the original shape. Leave `NVMTL_TG_RESHAPE` unset.
+
+Compare against a fresh launch with `NVMTL_RAY_TILES=0` using the same camera sequence and
+render settings. Verify group sizes with `NVMTL_DISPATCH_TIME=1` and compare rendered frames
+before timing runs with diagnostics off. Run `python3 tools/test_air_analysis_cache.py` for
+metadata and dispatch checks.
+
 ## Rules for changes
 
 - No Apple code. Nothing written by Apple goes into this repository: no binaries, no files copied from macOS, and
