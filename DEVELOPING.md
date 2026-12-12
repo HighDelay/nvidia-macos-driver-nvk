@@ -53,6 +53,29 @@ Each fix comes with a test in `tools/` that fails on the code before the fix (a 
 Read two existing ones before writing yours, for example `tools/test_stream_uncached.py` and
 `tools/test_nvrmfb_connect_owed.py`.
 
+## Measuring frame cadence
+
+Use Xcode's Metal System Trace to measure a running game's presentation cadence. Find its PID in Activity
+Monitor, load a repeatable scene, and let shader compilation and streaming settle. During the capture, keep
+the game visible and in the foreground.
+
+```bash
+python3 tools/nvmtl_frame_perf.py record GAME_PID baseline.trace --seconds 20 > baseline.json
+python3 tools/nvmtl_frame_perf.py summarize ORIGINAL_GAME_PID baseline.trace
+```
+
+`displayed_frames.cadence.rate_hz` measures displayed FPS for a game with one presenting swapchain.
+`present_requests` measures the application's request cadence. If the trace supplies fewer than two
+confirmed displays, the displayed cadence is null. Keep that run for diagnostics and repeat the capture
+before comparing displayed FPS. Frame intervals are reported in milliseconds. The 1% low is the inverse
+of the mean of the slowest 1% of intervals, rounded up to a whole number of intervals, and requires at
+least 100 intervals.
+
+Repeat a baseline and change one variable at a time. Record the driver revision, OS, GPU, scene,
+output resolution, render scale, quality settings and frame cap. Compare displayed FPS and P95/P99
+frame times across runs. Take `nvmtl-smi` samples during comparable runs to check clocks, board power
+and utilization. Keep raw traces and captures outside Git.
+
 ## Building
 
 `README.md` ("Build from source") lists the build commands in order, and `docs/HOW-IT-WORKS.md` explains what each
