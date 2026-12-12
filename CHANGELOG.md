@@ -1,9 +1,10 @@
 ## Fork changes after 3.3 (unreleased)
 
 - On the RTX 5070 (PCI ID `10de:2f04`), Metal automatically requests dedicated VRAM for private
-  single-sample 2D Depth32Float render targets with one level, one layer and both dimensions at least
-  2048. NVK can compress these allocations. Setting either colour or depth compression explicitly
-  overrides automatic selection. Use `NVMTL_DEPTH_COMPRESSION=0` to disable depth compression or
+  single-sample 2D Depth32Float render targets with one level, one layer and dimensions of at least
+  2048×2048 or 2560×1440 in either orientation. NVK can compress these allocations.
+  Setting either colour or depth compression explicitly overrides automatic selection.
+  Use `NVMTL_DEPTH_COMPRESSION=0` to disable depth compression or
   `NVMTL_DEPTH_COMPRESSION=1` to request it independently of colour compression.
 - Zink's `GL_VERSION` carries a build identifier, so Chromium and CEF apps discard GPU caches from an earlier
   driver build instead of showing a white window after an update, by GeekAudio

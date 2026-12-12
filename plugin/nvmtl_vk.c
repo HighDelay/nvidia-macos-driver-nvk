@@ -5808,8 +5808,9 @@ int nvmtl_vk_depth_create_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t 
 int nvmtl_vk_depth_create_target(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type,
                                uint32_t layers, uint32_t mips, int dedicated_target, nvk_image *out)
 {
-    const bool large_depth_map = g_auto_depth_compression && vkfmt == VK_FORMAT_D32_SFLOAT &&
-        samples == 1 && mtl_type == 2 && layers == 1 && mips == 1 && w >= 2048 && h >= 2048;
+    const bool large_extent = (w >= 2048 && h >= 2048) || (w >= 2560 && h >= 1440) || (h >= 2560 && w >= 1440);
+    const bool large_depth_map = g_auto_depth_compression && large_extent && vkfmt == VK_FORMAT_D32_SFLOAT &&
+        samples == 1 && mtl_type == 2 && layers == 1 && mips == 1;
     const bool dedicated = dedicated_target && (g_depth_compression || large_depth_map);
     return nvmtl_vk_depth_create_full_lifetime(w, h, vkfmt, aspect, samples, mtl_type, layers, mips, dedicated, out);
 }
