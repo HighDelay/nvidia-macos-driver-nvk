@@ -6925,7 +6925,7 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
 diff -ruN a/src/nouveau/vulkan/nvk_nir_ray_tracing.c b/src/nouveau/vulkan/nvk_nir_ray_tracing.c
 --- a/src/nouveau/vulkan/nvk_nir_ray_tracing.c	1969-12-31 16:00:00
 +++ b/src/nouveau/vulkan/nvk_nir_ray_tracing.c	2026-10-05 13:21:36
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,621 @@
 +/*
 + * nvk_nir_ray_tracing.c — rung 3: lavapipe's lvp_nir_ray_tracing.c ported onto NVK (lvp_ -> nvk_; the BVH layout is nvk_bvh.h).
 + * Copyright © 2021 Google, © 2023 Valve Corporation — SPDX-License-Identifier: MIT
@@ -7459,9 +7459,14 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_ray_tracing.c b/src/nouveau/vulkan/nvk_ni
 +
 +      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
 +
++      static_assert(NVK_BVH_HEADER_SIZE % 8 == 0, "BVH root must be pair aligned");
++      static_assert(NVK_BVH_NODE_PREFETCH_SIZE % 8 == 0, "BVH prefetch must contain whole pairs");
 +      nir_def *node_data[NVK_BVH_NODE_PREFETCH_SIZE / 4];
-+      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
-+         node_data[i] = nir_build_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4));
++      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i += 2) {
++         nir_def *pair = nir_build_load_global(b, 2, 32, nir_iadd_imm(b, node_addr, i * 4), .align_mul = 8);
++         node_data[i] = nir_channel(b, pair, 0);
++         node_data[i + 1] = nir_channel(b, pair, 1);
++      }
 +
 +      nir_def *tmax = nir_load_deref(b, args->vars.tmax);
 +
