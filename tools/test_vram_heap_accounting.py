@@ -124,6 +124,8 @@ int main(void)
 '''
 budget = text[text.index("static pthread_mutex_t g_budget_lock"):text.index("// Deliberate, counted leaks")]
 names = ["nvmtl_vk_vram_budget_sample", "nvmtl_vk_heap_create_body", "nvmtl_vk_heap_destroy"]
+if "static VkDeviceSize nvmtl_heap_fill_size(" in text:
+    names.insert(0, "nvmtl_heap_fill_size")
 with tempfile.TemporaryDirectory() as work:
     c = pathlib.Path(work) / "probe.c"
     c.write_text(stub + budget + "\n\n".join(map(function, names)) + main)
