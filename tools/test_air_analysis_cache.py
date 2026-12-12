@@ -43,6 +43,11 @@ static BOOL nvmtl_air_grid_only_scan(NSString *air, NSString *name) {
     atomic_fetch_add(&scans, 1); return instrumented_grid_scan(air, name);
 }
 @@GRID_WRAPPER@@
+@interface NVMTLComputePipelineState : NSObject { @public NVMTLFunction *_function; int8_t _gridOnly; } @end
+@implementation NVMTLComputePipelineState @end
+#define nvlog(...) ((void)0)
+@@RESHAPE@@
+#undef nvlog
 @@LINK@@
 static _Atomic unsigned hashes;
 static unsigned char *counted_hash(const void *data, CC_LONG len, unsigned char *md) {
@@ -58,6 +63,41 @@ static NSString *air_text(NSString *prefix, BOOL mark) {
     return mark ? nvmtl_air_text_made(text) : text;
 }
 int main(void) { @autoreleasepool {
+    NSString *ray = @"declare void @air.intersect.instancing.triangle_data()\n"
+                     "declare void @air.get_null_intersection_function_table()\n"
+                     "!0 = !{ptr @trace, !1, !2}\n!1 = !{}\n!2 = !{!3, !4}\n"
+                     "!3 = !{i32 0, !\"air.thread_position_in_grid\"}\n"
+                     "!4 = !{i32 1, !\"air.indirect_buffer\", !\"air.read\", !\"air.address_space\", i32 2, !\"air.struct_type_info\", !5}\n"
+                     "!5 = !{i32 0, i32 8, i32 0, !\"acceleration_structure<instancing>\", !\"accel\", !\"air.indirect_argument\", !6}\n"
+                     "!6 = !{i32 0, !\"air.instance_acceleration_structure\", !\"air.read\"}\n";
+    NVMTLFunction *trace = [NVMTLFunction new];
+    trace->_fname = @"trace";
+    trace->_air = ray;
+    assert(!nvmtl_air_grid_only(trace) && nvmtl_air_ray_grid_only(trace));
+    NVMTLComputePipelineState *pipeline = [NVMTLComputePipelineState new];
+    pipeline->_function = trace;
+    uint32_t shape[3] = {16, 16, 1}, result[3];
+    unsetenv("NVMTL_TG_RESHAPE");
+    unsetenv("NVMTL_RAY_TILES");
+    nvmtl_tg_reshape(pipeline, shape, result);
+    assert(!memcmp(shape, result, sizeof shape));
+    setenv("NVMTL_RAY_TILES", "1", 1);
+    pipeline->_gridOnly = 0;
+    nvmtl_tg_reshape(pipeline, shape, result);
+    assert(result[0] == 8 && result[1] == 16 && result[2] == 1);
+    uint32_t otherShape[3] = {32, 8, 1};
+    nvmtl_tg_reshape(pipeline, otherShape, result);
+    assert(!memcmp(otherShape, result, sizeof otherShape));
+    for (NSString *token in @[@"thread_position_in_grid", @"air.indirect_argument", @"air.read", @"air.instance_acceleration_structure",
+                              @"air.get_null_intersection_function_table", @"air.intersect.instancing.triangle_data", @"!5 = ", @"!6 = "]) {
+        trace->_air = [ray stringByReplacingOccurrencesOfString:token withString:@"unknown"];
+        assert(!nvmtl_air_ray_grid_only(trace));
+    }
+    for (NSString *hazard in @[@"addrspace(3)", @"@air.wg.barrier", @"@air.simdgroup", @"@air.quad_", @"@air.set_intersection_function_table"]) {
+        trace->_air = [ray stringByAppendingString:hazard];
+        assert(!nvmtl_air_ray_grid_only(trace));
+    }
+    unsetenv("NVMTL_RAY_TILES");
     NSString *metadata = @"!0 = !{ptr @grid, !1, !2}\n!1 = !{}\n!2 = !{!3}\n"
                           "!3 = !{i32 0, !\"air.thread_position_in_grid\"}\n"
                           "!4 = !{ptr @grouped, !1, !5}\n!5 = !{!6}\n"
@@ -201,7 +241,8 @@ link = section('BOOL nvmtl_air_reads_function_table(', '// A link that failed')
 air_key=objects[objects.index('uint64_t nvmtl_function_air_key('):objects.index('static void nvmtl_heap_register(')]
 start=objects.index('static NSArray<NSDictionary *> *nvmtl_air_function_constants(')
 constants=objects[start:objects.index('- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary',start)]
-for key, value in [('MARKERS', markers), ('GRID', grid), ('GRID_WRAPPER', wrapper), ('LINK', link),
+reshape = objects[objects.index('static void nvmtl_tg_reshape('):objects.index('static int nvmtl_fx_records_on(void);', objects.index('static void nvmtl_tg_reshape('))]
+for key, value in [('RESHAPE', reshape), ('MARKERS', markers), ('GRID', grid), ('GRID_WRAPPER', wrapper), ('LINK', link),
                    ('AIR_KEY',air_key),('CONSTANTS',constants)]:
     fixture = fixture.replace('@@' + key + '@@', value)
 with tempfile.TemporaryDirectory(prefix='nvmtl-air-analysis-') as directory:

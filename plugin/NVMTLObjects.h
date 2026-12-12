@@ -385,6 +385,7 @@ static inline MTLSize nvmtl_desc_size(id d, SEL sel) {
 @interface NVMTLIndirectCommand () - (void)nvmtlCopyFrom:(NVMTLIndirectCommand *)o; @end
 NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
 BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
+BOOL nvmtl_air_ray_grid_only(NVMTLFunction *fn);
 // _gridOnly: 0 not yet asked, 1 the kernel's result does not depend on its threadgroup shape, -1 it may
 @interface NVMTLComputePipelineState () { @public int8_t _gridOnly; } @end
 @interface NVMTLRenderCommandEncoder () { @public NSString *_label; } @end
