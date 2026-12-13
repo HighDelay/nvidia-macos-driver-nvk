@@ -817,17 +817,25 @@ static NSError *nvmtl_device_removed_error(void)
     if (_reservation) [_queue->_reservations removeObjectIdenticalTo:_reservation];
     _reservation = nil;
 }
+static BOOL nvmtl_present_copy_policy(const char *option, const char *process) {
+    if (!process || !strcmp(process, "WindowServer")) return NO;
+    if (option) return !strcmp(option, "1");
+    return !strcmp(process, "World of Warcraft");
+}
+static BOOL nvmtl_present_copy_batching(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ enabled = nvmtl_present_copy_policy(getenv("NVMTL_BATCH_PRESENT_COPY"), getprogname()); });
+    return enabled;
+}
 static BOOL nvmtl_record_present_copy(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    if (!nvmtl_present_copy_batching()) return NO;
     NVMTLTexture *texture = cb->_present;
     if (!texture || cb->_nPresent != 1 || cb->_parts.count || cb->_nEnc != cb->_nEnd ||
         !part->commands.cb || part->commands.dead || part->commands.in_rp || part->signals.count ||
         part->waitEvent || part->signalEvent || part->surfaces.count != 1 || part->surfaces.anyObject != texture ||
         texture->_parent || !texture->_surf || !texture->_vramOn || !texture->_surfaceLinear.img ||
         ![texture nvmtlSurfaceCopyable]) return NO;
-    const char *name = getprogname();
-    if (!name || !strcmp(name, "WindowServer")) return NO;
-    const char *option = getenv("NVMTL_BATCH_PRESENT_COPY");
-    if (option ? strcmp(option, "1") : strcmp(name, "World of Warcraft")) return NO;
     id key = nvmtl_surface_writer_key(texture);
     for (id queue in nvmtl_surface_writers.keyEnumerator) {
         NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
