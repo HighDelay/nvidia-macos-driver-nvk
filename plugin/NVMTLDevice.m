@@ -1336,14 +1336,13 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     id<MTLBuffer> b = [self newBufferWithLength:len options:o2];
     gZeroSkip = 0;
     NVMTLBuffer *buffer = (NVMTLBuffer *)b;
-    const char *defer = buffer && buffer->_swc && bytes && !priv && !buffer->_hostPtr
-        ? getenv("NVMTL_DEFER_READBACK") : NULL;
-    if (defer && !strcmp(defer, "1")) {
-        memcpy(buffer->_shadow.map, bytes, len);
-        buffer->_deferReadback = 1;
-    } else if (b && b.contents && bytes) memcpy(b.contents, bytes, len);
+    const char *knob = buffer && buffer->_swc && bytes && !priv && !buffer->_hostPtr ? getenv("NVMTL_DEFER_READBACK") : NULL;
+    const BOOL defer = knob && !strcmp(knob, "1");
+    if (defer) memcpy(buffer->_shadow.map, bytes, len);
+    else if (b && b.contents && bytes) memcpy(b.contents, bytes, len);
     if (b && priv) ((NVMTLBuffer *)b)->_storage = MTLStorageModePrivate;
     if (b && bytes && ((NVMTLBuffer *)b)->_shadow.map) [b didModifyRange:NSMakeRange(0, len)];
+    if (defer) buffer->_deferReadback = 1;
     return b; }
 
 static int nvmtl_depthfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect)

@@ -1908,12 +1908,13 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
 - (MTLStorageMode)storageMode { return _storage; }
-- (void *)contents { nvmtl_buf_settle(self); if (_swc && !nvmtl_expose_shadow(self)) return NULL; if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
+- (void *)contents { nvmtl_buf_settle(self); if (_swc) nvmtl_expose_shadow(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (NSUInteger)length { return _b.size; }
 - (void)didModifyRange:(NSRange)r {
     nvmtl_buf_settle(self);
+    if (_swc) nvmtl_expose_shadow(self);
     if (_swc && _hostPtr) return;   // the caller's pages are diffed at the next submit; _shadow is only staging and holds old bytes
     if (_shadow.map) {
         if (r.location >= _b.size) return;
@@ -11233,19 +11234,18 @@ static void nvmtl_buffers_sync_in(NSArray<NVMTLBuffer *> *inputs)
     os_unfair_lock_unlock(&gSwcLock);
     free(ops);
 }
-static BOOL nvmtl_expose_shadow(NVMTLBuffer *b)
+static void nvmtl_expose_shadow(NVMTLBuffer *b)
 {
-    if (!__atomic_load_n(&b->_deferReadback, __ATOMIC_ACQUIRE)) return YES;
+    if (!__atomic_load_n(&b->_deferReadback, __ATOMIC_ACQUIRE)) return;
     os_unfair_lock_lock(&gSwcLock);
     nvmtl_swc *state = b->_swc;
-    BOOL ok = YES;
     if (b->_deferReadback && state->vram_valid) {
-        ok = !nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, state->size);
-        if (ok) nvmtl_swc_after_complete(state, b->_shadow.map);
+        if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size))
+            nvlog("shared VRAM copy: first-access copy-back of %zu bytes FAILED - contents keeps the creation bytes", b->_b.size);
+        else nvmtl_swc_after_complete(state, b->_shadow.map);
     }
-    if (ok) __atomic_store_n(&b->_deferReadback, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&b->_deferReadback, 0, __ATOMIC_RELEASE);
     os_unfair_lock_unlock(&gSwcLock);
-    return ok;
 }
 static void nvmtl_swc_sync_out(NVMTLBuffer *b)
 {
