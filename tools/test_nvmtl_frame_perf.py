@@ -33,6 +33,14 @@ class FramePerformance(unittest.TestCase):
         self.assertEqual(stats["one_percent_low_hz"], 10)
         self.assertEqual(stats["p99_ms"], 10.9)
 
+    def test_tail_rounds_slowest_count_up(self):
+        intervals_ms = [10] * 148 + [100, 20]
+        times = [0]
+        for interval in intervals_ms:
+            times.append(times[-1] + interval * 1000000)
+        stats = cadence(times)
+        self.assertEqual(stats["one_percent_low_hz"], round(1000 / 60, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
