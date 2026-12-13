@@ -1,3 +1,66 @@
+## Fork changes after 3.4 (3.4.1-nvk)
+
+- The installer runs in English, Simplified Chinese or Vietnamese (`--lang=en|zh|vi`, `NULLMOTH_LANG`, or a prompt
+  on a terminal). Firmware downloads stop their background `curl` on exit, and automatic NVWebKitFixup EFI setup
+  refuses an enabled WhateverXe entry, taken from GeekAudio's
+  [#63](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/63).
+- The optional audio component is NMXAudio 1.0.2 built from `kexts/NMXAudio` with pinned Liberator and FreeBSD
+  sources, adding connected-display and HDMI audio, localized jack labels and stereo volume and balance, by GeekAudio
+  ([#61](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/61)). `build/package_zink.py --audio-build`
+  verifies the build record.
+- **Display (NVRM, NVRMFB, NVAccel)**, by GeekAudio:
+  - DisplayPort DDC/CI brightness with bounded probes and readback, buffered scanout copies, first-frame 10-bit
+    scanout and link-depth reporting, and the display power, reconnection and vblank paths they need
+    ([#57](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/57)). NVRMFB refuses to start without its DDC
+    sink lock, and the standby framebuffer clears its lost-display state under that lock.
+  - With the experimental, Tahoe-only `nvfbstandby=1`, a framebuffer reserved at boot comes online when the first
+    monitor is connected, so it gets a display pipe without a reboot. DVI modes are validated
+    ([#64](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/64)).
+  - A slow RM utilization query pauses GPU sampling for 30 seconds instead of stopping it until reboot; five slow
+    queries in a row or one over 3 seconds still stop it
+    ([#65](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/65)).
+  - GSP timeout classification is on by default, so a dead GSP fails the first timed-out RPC; `nvregdwords`
+    overrides still win ([#67](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/67)).
+  - Opt-in S3 wake recovery for NVIDIA eDP laptops (`nvrms3fix=1` with Deep Idle disabled), ported from xnpty's
+    S3-eDP-Wake-Fix ([#73](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/73)).
+  - NVRMFB's VRAM pre-zero pool scales with BAR1 on GPUs with at least 2 GiB, by xnpty
+    ([#71](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/71)).
+- **Metal**:
+  - WindowServer presentation reuses IOSurface imports, batches P010 uploads (asynchronous only with
+    `NVMTL_P010_ASYNC=1`) and hands frames between writers per display head; depth/stencil passes without an
+    attachable stencil render instead of being refused, by GeekAudio
+    ([#59](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/59)).
+  - Photoshop compute kernels with unaligned byte and 32-bit storage buffers are rebased onto aligned descriptors,
+    by GeekAudio ([#72](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/72)).
+  - Shared working copies hash pages with SSE4.2 CRC32 across GCD chunks, and Safari discovers WebKit VP9 for
+    hardware decoding, by xnpty ([#69](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/69) ·
+    [#70](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/70)).
+  - Large private Depth32Float render targets request compressed VRAM automatically
+    ([#75](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/75)); see the entry under 3.4 for the size rules.
+  - VRAM budget charges are matched per allocation and sample, so a spilled heap no longer subtracts another
+    allocation's charge ([#74](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/74)).
+  - World of Warcraft records its display copy with rendering instead of a separate submission and wait
+    (`NVMTL_BATCH_PRESENT_COPY=0` opts out) ([#79](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/79)).
+  - Opt-in `NVMTL_RAY_TILES=1` splits grid-only ray-query groups, and `NVMTL_DEFER_READBACK=1` defers shared VRAM
+    readback until the CPU first touches the buffer
+    ([#77](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/77) ·
+    [#80](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/80)).
+  - `tools/nvmtl_frame_perf.py` measures Metal request and displayed frame cadence separately
+    ([#76](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/76)).
+- **Video**: HEVC decode and Main10 output are streamlined, Ampere H.264/HEVC is enabled and QuickTime routes to the
+  NVIDIA decoder on single-GPU Ampere systems, by GeekAudio
+  ([#60](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/60)).
+- **NVK and Zink**:
+  - Hierarchical BLAS and TLAS on the RTX 5070, with a bounds-checked instance lookup
+    ([#54](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/54)). Software BVH nodes load in aligned word
+    pairs ([#78](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/78)).
+  - Allocations spilled to system memory count against the system heap
+    ([#66](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/66)).
+  - Zink waits on a single fence before its VRAM copy and double-buffers native scratch, by xnpty
+    ([#68](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/68)). Presentation probes are sized in backing
+    pixels, by GeekAudio ([#62](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/62)).
+- The README is available in Vietnamese and Simplified Chinese.
+
 ## Fork changes after 3.3 (unreleased)
 
 - On supported NVIDIA GPUs, Metal automatically requests dedicated VRAM for private
