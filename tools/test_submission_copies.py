@@ -39,7 +39,7 @@ fixture = r'''
 #include "nvmtl_shared_wc.h"
 typedef struct { void *map; size_t size; void *buf; } Buffer;
 @interface NVMTLBuffer : NSObject { @public
-    void *_hostPtr; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; void *_swc; BOOL _texSeen;
+    void *_hostPtr; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; int _deferReadback; void *_swc; BOOL _texSeen;
     MTLStorageMode _storage;
 } @end
 @implementation NVMTLBuffer @end
@@ -55,6 +55,7 @@ typedef struct { unsigned w, h; } nvk_image;
 @interface NVMTLHeapPin : NSObject - (NSArray *)allCopyCandidates; @end
 @implementation NVMTLHeapPin - (NSArray *)allCopyCandidates { return @[]; } @end
 static unsigned uploads, downloads, managedCopies;
+static int copyFails, batchFails;
 enum { NVP_SYNCIN, NVP_SYNCOUT };
 static uint64_t nvmtl_perf_now(void) { return 0; }
 static void nvmtl_perf_note(int kind, uint64_t time, size_t size) {
@@ -64,10 +65,12 @@ static void *nvmtl_device_queue(void) { return NULL; }
 static void nvmtl_buf_settle(NVMTLBuffer *b) { (void)b; }
 static int nvmtl_vk_copy_buffer(void *q, Buffer *from, size_t off,
                                Buffer *to, size_t dst, size_t size) {
+    if (copyFails) return -1;
     memcpy((char *)to->map + dst, (char *)from->map + off, size); managedCopies++; return 0;
 }
 typedef struct { Buffer *src; size_t src_off; Buffer *dst; size_t dst_off; size_t size; } nvmtl_copy_op;
 static int nvmtl_vk_copy_buffer_batch(void *q, const nvmtl_copy_op *ops, unsigned count) {
+    if (batchFails) return -1;
     for (unsigned i = 0; i < count; i++) {
         if (ops[i].size) memcpy((char *)ops[i].dst->map + ops[i].dst_off, (char *)ops[i].src->map + ops[i].src_off, ops[i].size);
     }
@@ -136,6 +139,36 @@ int main(void) { @autoreleasepool {
       memset(vram,77,N); nvmtl_buffer_sync_out(w);
       assert(host[0]==77 && host[N-1]==77 && "the GPU's bytes come back into the caller's pages");
       nvmtl_swc_free(sw); free(sw); }
+    // A deferred buffer (NVMTL_DEFER_READBACK=1) keeps the GPU's bytes in VRAM until the CPU first touches it: no copy-back,
+    // no page diff, and no re-upload of its stale system side, whatever happens to the buffers it is batched with.
+    { enum { N = 3 * 4096 };
+      static unsigned char vramD[N], stageD[N], vramO[N], stageO[N], hostO[N];
+      NVMTLBuffer *d=[NVMTLBuffer new]; nvmtl_swc *sd=(nvmtl_swc *)calloc(1,sizeof *sd); assert(nvmtl_swc_init(sd,N)==0);
+      d->_b=(Buffer){vramD,N}; d->_shadow=(Buffer){stageD,N}; d->_swc=sd; d->_deferReadback=1; d->_storage=MTLStorageModeShared;
+      NVMTLBuffer *o=[NVMTLBuffer new]; nvmtl_swc *so=(nvmtl_swc *)calloc(1,sizeof *so); assert(nvmtl_swc_init(so,N)==0);
+      o->_b=(Buffer){vramO,N}; o->_shadow=(Buffer){stageO,N}; o->_hostPtr=hostO; o->_hostLen=N; o->_swc=so; o->_storage=MTLStorageModeShared;
+      memset(stageD,5,N); memset(hostO,9,N);
+      nvmtl_buffers_sync_in(@[d,o]);
+      assert(!memcmp(vramD,stageD,N) && vramD[0]==5 && !memcmp(vramO,hostO,N) && sd->vram_valid && so->vram_valid && d->_deferReadback);
+      memset(vramD,77,N); unsigned c0=managedCopies;
+      nvmtl_buffer_sync_out(d);
+      assert(managedCopies==c0 && stageD[0]==5 && d->_deferReadback && "no copy-back while the CPU has not looked");
+      nvmtl_buffer_sync_out_batch(@[d,o]);
+      assert(stageD[0]==5 && d->_deferReadback && "nor when it is batched with another buffer");
+      c0=managedCopies; uint64_t clean=sd->clean_submits; nvmtl_buffers_sync_in(@[d,o]);
+      assert(managedCopies==c0 && sd->clean_submits==clean && "no page diff and no upload of a deferred buffer");
+      hostO[17]=4; batchFails=1; nvmtl_buffers_sync_in(@[d,o]); batchFails=0;
+      assert(!so->vram_valid && sd->vram_valid && d->_deferReadback && vramD[0]==77 && "a failed batch keeps the deferred VRAM side authoritative");
+      nvmtl_buffers_sync_in(@[d,o]);
+      assert(vramD[0]==77 && vramO[17]==4 && "the next submit does not upload the deferred buffer's stale bytes over the GPU's");
+      copyFails=1; nvmtl_expose_shadow(d); copyFails=0;
+      assert(!d->_deferReadback && stageD[0]==5 && "a failed first-access copy-back still hands out the buffer and logs");
+      d->_deferReadback=1; sd->vram_valid=1; memset(vramD,88,N);
+      nvmtl_expose_shadow(d);
+      assert(!d->_deferReadback && !memcmp(stageD,vramD,N) && "the first CPU access brings the GPU's bytes home");
+      c0=managedCopies; nvmtl_buffers_sync_in(@[d,o]); assert(managedCopies==c0 && "the copy-back retook the page hashes");
+      memset(vramD,99,N); nvmtl_buffer_sync_out(d); assert(stageD[0]==99 && "after the first access copy-back resumes");
+      nvmtl_swc_free(sd); free(sd); nvmtl_swc_free(so); free(so); }
     puts("PASS: post-creation pixels, texture views, one copy per backing, read-only protection, unknown usage, managed writeback, zero-copy exclusion");
 } }
 '''

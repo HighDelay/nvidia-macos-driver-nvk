@@ -1908,12 +1908,13 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
 - (MTLStorageMode)storageMode { return _storage; }
-- (void *)contents { nvmtl_buf_settle(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
+- (void *)contents { nvmtl_buf_settle(self); if (_swc) nvmtl_expose_shadow(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (NSUInteger)length { return _b.size; }
 - (void)didModifyRange:(NSRange)r {
     nvmtl_buf_settle(self);
+    if (_swc) nvmtl_expose_shadow(self);
     if (_swc && _hostPtr) return;   // the caller's pages are diffed at the next submit; _shadow is only staging and holds old bytes
     if (_shadow.map) {
         if (r.location >= _b.size) return;
@@ -11203,6 +11204,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;
 static void nvmtl_swc_diff_locked(NVMTLBuffer *b, nvmtl_copy_op *ops, unsigned *count)
 {
+    if (b->_deferReadback && ((nvmtl_swc *)b->_swc)->vram_valid) return;
     nvmtl_swc_range r[16];
     // the host side is the caller's pages when there are any (then _shadow is staging for the transfer), else _shadow itself
     const uint8_t *host = b->_hostPtr ? (const uint8_t *)b->_hostPtr : (const uint8_t *)b->_shadow.map;
@@ -11233,20 +11235,39 @@ static void nvmtl_buffers_sync_in(NSArray<NVMTLBuffer *> *inputs)
     }
     if (swc.count < 2) { if (swc.count) nvmtl_swc_sync_in(swc[0]); return; }
     nvmtl_copy_op *ops = (nvmtl_copy_op *)malloc(swc.count * 16 * sizeof *ops);
-    if (!ops) { for (NVMTLBuffer *b in swc) nvmtl_swc_sync_in(b); return; }
+    unsigned char *deferred = (unsigned char *)calloc(swc.count, 1);
+    if (!ops || !deferred) { free(ops); free(deferred); for (NVMTLBuffer *b in swc) nvmtl_swc_sync_in(b); return; }
     for (NVMTLBuffer *b in swc) nvmtl_buf_settle(b);
-    unsigned n = 0;
+    unsigned n = 0, i = 0;
     os_unfair_lock_lock(&gSwcLock);
-    for (NVMTLBuffer *b in swc) nvmtl_swc_diff_locked(b, ops, &n);
+    for (NVMTLBuffer *b in swc) {
+        deferred[i++] = b->_deferReadback && ((nvmtl_swc *)b->_swc)->vram_valid;
+        nvmtl_swc_diff_locked(b, ops, &n);
+    }
     if (n && nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
-        for (NVMTLBuffer *b in swc) ((nvmtl_swc *)b->_swc)->vram_valid = 0;
+        i = 0;
+        for (NVMTLBuffer *b in swc) if (!deferred[i++]) ((nvmtl_swc *)b->_swc)->vram_valid = 0;
         nvlog("shared VRAM copy: batched upload of %u range(s) FAILED - the next submit uploads everything", n);
     }
     os_unfair_lock_unlock(&gSwcLock);
-    free(ops);
+    free(ops); free(deferred);
+}
+static void nvmtl_expose_shadow(NVMTLBuffer *b)
+{
+    if (!__atomic_load_n(&b->_deferReadback, __ATOMIC_ACQUIRE)) return;
+    os_unfair_lock_lock(&gSwcLock);
+    nvmtl_swc *state = b->_swc;
+    if (b->_deferReadback && state->vram_valid) {
+        if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size))
+            nvlog("shared VRAM copy: first-access copy-back of %zu bytes FAILED - contents keeps the creation bytes", b->_b.size);
+        else nvmtl_swc_after_complete(state, b->_shadow.map);
+    }
+    __atomic_store_n(&b->_deferReadback, 0, __ATOMIC_RELEASE);
+    os_unfair_lock_unlock(&gSwcLock);
 }
 static void nvmtl_swc_sync_out(NVMTLBuffer *b)
 {
+    if (__atomic_load_n(&b->_deferReadback, __ATOMIC_ACQUIRE)) return;
     os_unfair_lock_lock(&gSwcLock);
     if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size))
         nvlog("shared VRAM copy: copy-back of %zu bytes FAILED - contents keeps the CPU's last bytes", b->_b.size);
@@ -11262,6 +11283,7 @@ static void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers)
     NSMutableArray<NVMTLBuffer *> *swcList = nil;
     for (NVMTLBuffer *b in buffers) {
         if (b && b->_swc && b->_shadow.map) {
+            if (__atomic_load_n(&b->_deferReadback, __ATOMIC_ACQUIRE)) continue;
             if (!swcList) swcList = [NSMutableArray arrayWithCapacity:buffers.count];
             [swcList addObject:b];
         } else {

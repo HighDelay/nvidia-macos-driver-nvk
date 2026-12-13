@@ -1329,15 +1329,24 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     if (!gZeroSkip) nvmtl_zero_new_buffer(b, len);
     nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.map ? "" : (b->_swc ? " VRAM working copy" : " VRAM")); return b; }
 
+static int nvmtl_defer_readback_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_DEFER_READBACK"); on = e && !strcmp(e, "1"); }
+    return on;
+}
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt {
     int priv = (((opt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModePrivate);
     MTLResourceOptions o2 = priv ? ((opt & ~(MTLResourceOptions)(0xF << MTLResourceStorageModeShift)) | MTLResourceStorageModeShared) : opt;
     gZeroSkip = bytes != NULL;
     id<MTLBuffer> b = [self newBufferWithLength:len options:o2];
     gZeroSkip = 0;
-    if (b && b.contents && bytes) memcpy(b.contents, bytes, len);
+    NVMTLBuffer *buffer = (NVMTLBuffer *)b;
+    const BOOL defer = buffer && buffer->_swc && bytes && !priv && !buffer->_hostPtr && nvmtl_defer_readback_wanted();
+    if (defer) memcpy(buffer->_shadow.map, bytes, len);
+    else if (b && b.contents && bytes) memcpy(b.contents, bytes, len);
     if (b && priv) ((NVMTLBuffer *)b)->_storage = MTLStorageModePrivate;
     if (b && bytes && ((NVMTLBuffer *)b)->_shadow.map) [b didModifyRange:NSMakeRange(0, len)];
+    if (defer) buffer->_deferReadback = 1;
     return b; }
 
 static int nvmtl_depthfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect)
