@@ -2449,7 +2449,7 @@ static NSArray<NSString *> *nvmtl_air_tuple_tokens(NSString *line)
 // texture, a sampler, thread_position_in_grid or threads_per_grid, and the module has no threadgroup memory, barrier,
 // SIMD-group or quad operation and no imageblock. The dispatch may then run the same threads in smaller groups.
 // Anything the scan does not recognise answers NO, which only costs the reshape.
-static BOOL nvmtl_air_grid_only_scan(NSString *ll, NSString *fname)
+static BOOL nvmtl_air_grid_scan(NSString *ll, NSString *fname, BOOL rayQuery)
 {
     if (!ll.length || !fname.length) return NO;
     for (NSString *bad in @[@"addrspace(3)", @"@air.wg.barrier", @"@air.simdgroup", @"@air.simd_", @"@air.quad_",
@@ -2457,6 +2457,7 @@ static BOOL nvmtl_air_grid_only_scan(NSString *ll, NSString *fname)
         if ([ll rangeOfString:bad options:NSLiteralSearch].location != NSNotFound) return NO;
     NSArray *allowed = @[@"!\"air.buffer\"", @"!\"air.texture\"", @"!\"air.sampler\"", @"!\"air.thread_position_in_grid\"",
                          @"!\"air.threads_per_grid\""];
+    BOOL sawPosition = NO, sawAcceleration = NO;
     for (NSString *needle in @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]])
     for (NSRange r = NSMakeRange(0, ll.length);;) {
         NSRange m = [ll rangeOfString:needle options:NSLiteralSearch range:r];
@@ -2473,14 +2474,45 @@ static BOOL nvmtl_air_grid_only_scan(NSString *ll, NSString *fname)
             NSRange an = [ll rangeOfString:[NSString stringWithFormat:@"\n%@ = !{", arg] options:NSLiteralSearch];
             if (an.location == NSNotFound) return NO;
             NSArray<NSString *> *at = nvmtl_air_tuple_tokens([ll substringWithRange:[ll lineRangeForRange:NSMakeRange(an.location + 1, 1)]]);
-            if (at.count < 2 || ![allowed containsObject:at[1]]) return NO;
+            if (at.count < 2) return NO;
+            if (rayQuery && [at[1] isEqualToString:@"!\"air.indirect_buffer\""]) {
+                NSUInteger info = [at indexOfObject:@"!\"air.struct_type_info\""];
+                NSUInteger space = [at indexOfObject:@"!\"air.address_space\""];
+                if (info == NSNotFound || info + 1 >= at.count || space == NSNotFound || space + 1 >= at.count ||
+                    ![at[space + 1] isEqualToString:@"i32 2"] || ![at containsObject:@"!\"air.read\""]) return NO;
+                NSRange member = [ll rangeOfString:[NSString stringWithFormat:@"\n%@ = !{", at[info + 1]] options:NSLiteralSearch];
+                if (member.location == NSNotFound) return NO;
+                NSArray *fields = nvmtl_air_tuple_tokens([ll substringWithRange:[ll lineRangeForRange:NSMakeRange(member.location + 1, 1)]]);
+                if (fields.count != 7 || ![fields[3] isEqualToString:@"!\"acceleration_structure<instancing>\""] ||
+                    ![fields[5] isEqualToString:@"!\"air.indirect_argument\""]) return NO;
+                NSRange leaf = [ll rangeOfString:[NSString stringWithFormat:@"\n%@ = !{", fields[6]] options:NSLiteralSearch];
+                if (leaf.location == NSNotFound) return NO;
+                NSArray *binding = nvmtl_air_tuple_tokens([ll substringWithRange:[ll lineRangeForRange:NSMakeRange(leaf.location + 1, 1)]]);
+                if (binding.count < 2 || ![binding[1] isEqualToString:@"!\"air.instance_acceleration_structure\""] ||
+                    ![binding containsObject:@"!\"air.read\""]) return NO;
+                sawAcceleration = YES;
+            } else if (![allowed containsObject:at[1]]) return NO;
+            if ([at[1] isEqualToString:@"!\"air.thread_position_in_grid\""]) sawPosition = YES;
             NSUInteger as = [at indexOfObject:@"!\"air.address_space\""];
             if (as != NSNotFound && as + 1 < at.count && [at[as + 1] isEqualToString:@"i32 3"]) return NO;
         }
-        return YES;
+        return !rayQuery || (sawPosition && sawAcceleration);
     }
     return NO;
 }
+static BOOL nvmtl_air_grid_only_scan(NSString *ll, NSString *fname)
+{
+    return nvmtl_air_grid_scan(ll, fname, NO);
+}
+
+BOOL nvmtl_air_ray_grid_only(NVMTLFunction *fn)
+{
+    if (!fn || ![fn->_air containsString:@"@air.intersect.instancing.triangle_data("] ||
+        ![fn->_air containsString:@"@air.get_null_intersection_function_table()"]) return NO;
+    NSString *remaining = [fn->_air stringByReplacingOccurrencesOfString:@"@air.get_null_intersection_function_table()" withString:@""];
+    return ![remaining containsString:@"function_table"] && nvmtl_air_grid_scan(fn->_air, fn->_fname, YES);
+}
+
 BOOL nvmtl_air_grid_only(NVMTLFunction *fn)
 {
     if (!fn) return NO;

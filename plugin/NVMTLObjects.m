@@ -9109,11 +9109,21 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     static int mode = -1;
     if (mode < 0) { const char *e = getenv("NVMTL_TG_RESHAPE"); mode = !e ? 1 : e[0] == '0' ? 0 : e[0] == 'f' ? 2 : 1; }
     if (!mode || !ps || l[0] * l[1] * l[2] <= 128) return;
+    enum { rayGridOnly = 2 };
     if (mode == 2) ps->_gridOnly = 1;
     if (!ps->_gridOnly) {
-        ps->_gridOnly = nvmtl_air_grid_only(ps->_function) ? 1 : -1;
-        if (ps->_gridOnly > 0) nvlog("dispatch: %s uses only its grid position - threadgroups above 128 threads are split",
+        int classification = nvmtl_air_grid_only(ps->_function) ? 1 : -1;
+        if (classification < 0) {
+            const char *ray = getenv("NVMTL_RAY_TILES");
+            if (ray && !strcmp(ray, "1") && nvmtl_air_ray_grid_only(ps->_function)) classification = rayGridOnly;
+        }
+        ps->_gridOnly = classification;
+        if (ps->_gridOnly == 1) nvlog("dispatch: %s uses only its grid position - threadgroups above 128 threads are split",
                                      ps->_function ? ps->_function->_fname.UTF8String : "-");
+    }
+    if (ps->_gridOnly == rayGridOnly) {
+        if (l[0] == 16 && l[1] == 16 && l[2] == 1) out[0] = 8;
+        return;
     }
     if (ps->_gridOnly < 0) return;
     while (out[0] * out[1] * out[2] > 128 && out[1] % 2 == 0) out[1] /= 2;
