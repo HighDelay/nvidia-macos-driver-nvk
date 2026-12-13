@@ -11222,17 +11222,22 @@ static void nvmtl_buffers_sync_in(NSArray<NVMTLBuffer *> *inputs)
     }
     if (swc.count < 2) { if (swc.count) nvmtl_swc_sync_in(swc[0]); return; }
     nvmtl_copy_op *ops = (nvmtl_copy_op *)malloc(swc.count * 16 * sizeof *ops);
-    if (!ops) { for (NVMTLBuffer *b in swc) nvmtl_swc_sync_in(b); return; }
+    unsigned char *deferred = (unsigned char *)calloc(swc.count, 1);
+    if (!ops || !deferred) { free(ops); free(deferred); for (NVMTLBuffer *b in swc) nvmtl_swc_sync_in(b); return; }
     for (NVMTLBuffer *b in swc) nvmtl_buf_settle(b);
-    unsigned n = 0;
+    unsigned n = 0, i = 0;
     os_unfair_lock_lock(&gSwcLock);
-    for (NVMTLBuffer *b in swc) nvmtl_swc_diff_locked(b, ops, &n);
+    for (NVMTLBuffer *b in swc) {
+        deferred[i++] = b->_deferReadback && ((nvmtl_swc *)b->_swc)->vram_valid;
+        nvmtl_swc_diff_locked(b, ops, &n);
+    }
     if (n && nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
-        for (NVMTLBuffer *b in swc) ((nvmtl_swc *)b->_swc)->vram_valid = 0;
+        i = 0;
+        for (NVMTLBuffer *b in swc) if (!deferred[i++]) ((nvmtl_swc *)b->_swc)->vram_valid = 0;
         nvlog("shared VRAM copy: batched upload of %u range(s) FAILED - the next submit uploads everything", n);
     }
     os_unfair_lock_unlock(&gSwcLock);
-    free(ops);
+    free(ops); free(deferred);
 }
 static void nvmtl_expose_shadow(NVMTLBuffer *b)
 {
