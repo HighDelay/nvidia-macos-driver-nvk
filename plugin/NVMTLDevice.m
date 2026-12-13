@@ -1329,6 +1329,11 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     if (!gZeroSkip) nvmtl_zero_new_buffer(b, len);
     nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.map ? "" : (b->_swc ? " VRAM working copy" : " VRAM")); return b; }
 
+static int nvmtl_defer_readback_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_DEFER_READBACK"); on = e && !strcmp(e, "1"); }
+    return on;
+}
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt {
     int priv = (((opt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModePrivate);
     MTLResourceOptions o2 = priv ? ((opt & ~(MTLResourceOptions)(0xF << MTLResourceStorageModeShift)) | MTLResourceStorageModeShared) : opt;
@@ -1336,8 +1341,7 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     id<MTLBuffer> b = [self newBufferWithLength:len options:o2];
     gZeroSkip = 0;
     NVMTLBuffer *buffer = (NVMTLBuffer *)b;
-    const char *knob = buffer && buffer->_swc && bytes && !priv && !buffer->_hostPtr ? getenv("NVMTL_DEFER_READBACK") : NULL;
-    const BOOL defer = knob && !strcmp(knob, "1");
+    const BOOL defer = buffer && buffer->_swc && bytes && !priv && !buffer->_hostPtr && nvmtl_defer_readback_wanted();
     if (defer) memcpy(buffer->_shadow.map, bytes, len);
     else if (b && b.contents && bytes) memcpy(b.contents, bytes, len);
     if (b && priv) ((NVMTLBuffer *)b)->_storage = MTLStorageModePrivate;
