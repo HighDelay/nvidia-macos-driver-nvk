@@ -17,6 +17,7 @@ static void finish(id<MTLCommandBuffer> c, id<MTLBlitCommandEncoder> e) {
 }
 int main(int argc, char **argv) { @autoreleasepool {
         if (argc != 2) return 2;
+        setenv("NVMTL_SHARED_VRAM", "1", 1);
         void *plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
         if (!plugin) { fprintf(stderr, "%s\n", dlerror()); return 2; }
         io_service_t accelerator = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
@@ -56,6 +57,38 @@ int main(int argc, char **argv) { @autoreleasepool {
         [e copyFromBuffer:b sourceOffset:0 toBuffer:dst destinationOffset:0 size:n];
         finish(c,e);
         assert(out[65536]==62 && out[73727]==62 && !memcmp(out,ptr,n));
+    }
+    void (*counts)(uint64_t *, uint64_t *, uint64_t *) = dlsym(plugin, "nvmtl_vk_cmd_counts");
+    assert(counts);
+    {
+        id<MTLBuffer> b = [d newBufferWithBytes:bytes length:n options:MTLResourceStorageModeShared];
+        assert(b && deferred(b)==enabled);
+        id<MTLBuffer> dst = [d newBufferWithLength:n options:MTLResourceStorageModeShared];
+        for (int pass=0;pass<2;pass++) {
+            id<MTLCommandBuffer> c = [q commandBuffer];
+            id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+            [e fillBuffer:b range:NSMakeRange(0,4096) value:90];
+            finish(c,e);
+        }
+        uint64_t begun, before, after, abandoned;
+        counts(&begun,&before,&abandoned);
+        id<MTLCommandBuffer> c = [q commandBuffer];
+        id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+        [e fillBuffer:b range:NSMakeRange(4096,4096) value:91];
+        finish(c,e);
+        counts(&begun,&after,&abandoned);
+        assert(enabled ? after-before==1 : after-before>=2);
+        assert(deferred(b)==enabled);
+        [b didModifyRange:NSMakeRange(0,n)];
+        assert(!deferred(b));
+        c = [q commandBuffer];
+        e = [c blitCommandEncoder];
+        [e copyFromBuffer:b sourceOffset:0 toBuffer:dst destinationOffset:0 size:n];
+        finish(c,e);
+        unsigned char *out = dst.contents;
+        for(size_t j=0;j<n;j++) assert(out[j]==(j<4096?90:j<8192?91:17));
+        unsigned char *ptr = b.contents;
+        for(size_t j=0;j<n;j++) assert(ptr[j]==out[j]);
     }
     free(bytes);
     puts("coherence passed");
