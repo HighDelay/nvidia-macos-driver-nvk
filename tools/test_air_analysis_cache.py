@@ -97,6 +97,49 @@ int main(void) { @autoreleasepool {
         trace->_air = [ray stringByAppendingString:hazard];
         assert(!nvmtl_air_ray_grid_only(trace));
     }
+    NSString *(^rayEdit)(NSString *, NSString *) = ^NSString *(NSString *from, NSString *to) {
+        NSString *changed = [ray stringByReplacingOccurrencesOfString:from withString:to];
+        assert(![changed isEqualToString:ray]);
+        return changed;
+    };
+    NSString *extraArgument = rayEdit(@"!2 = !{!3, !4}", @"!2 = !{!3, !4, !7}");
+    trace->_air = [extraArgument stringByAppendingString:@"!7 = !{i32 2, !\"air.buffer\", !\"air.address_space\", i32 1}\n"];
+    assert(nvmtl_air_ray_grid_only(trace));
+    trace->_air = [extraArgument stringByAppendingString:@"!7 = !{i32 2, !\"air.buffer\", !\"air.address_space\", i32 3}\n"];
+    assert(!nvmtl_air_ray_grid_only(trace));
+    for (NSString *attribute in @[@"air.thread_position_in_threadgroup", @"air.threads_per_threadgroup", @"air.threadgroup_position_in_grid",
+                                  @"air.threadgroups_per_grid", @"air.thread_index_in_threadgroup", @"air.thread_index_in_simdgroup",
+                                  @"air.simdgroup_index_in_threadgroup", @"air.threads_per_simdgroup"]) {
+        trace->_air = [extraArgument stringByAppendingFormat:@"!7 = !{i32 2, !\"%@\"}\n", attribute];
+        assert(!nvmtl_air_ray_grid_only(trace));
+    }
+    trace->_air = [ray stringByAppendingString:@"declare float @air.simd_sum.f32(float)\n"];
+    assert(!nvmtl_air_ray_grid_only(trace));
+    NSArray<NSString *> *looseLayouts = @[
+        rayEdit(@"!\"air.address_space\", i32 2", @"!\"air.address_space\", i32 1"),
+        rayEdit(@"i32 1, !\"air.indirect_buffer\", !\"air.read\"", @"i32 1, !\"air.indirect_buffer\", !\"air.read_write\""),
+        rayEdit(@"!\"air.indirect_argument\", !6}", @"!\"air.indirect_argument\", !6, i32 8, i32 8, i32 0, !\"uint\", !\"n\", !\"air.indirect_argument\", !6}"),
+        rayEdit(@"!6 = !{i32 0, !\"air.instance_acceleration_structure\", !\"air.read\"}", @"!6 = !{i32 0, !\"air.instance_acceleration_structure\", !\"air.read_write\"}"),
+    ];
+    for (NSString *layout in looseLayouts) {
+        trace->_air = layout;
+        assert(!nvmtl_air_ray_grid_only(trace));
+    }
+    trace->_air = ray;
+    for (NSString *value in @[@"0", @"true", @"2", @""]) {
+        setenv("NVMTL_RAY_TILES", value.UTF8String, 1);
+        pipeline->_gridOnly = 0;
+        nvmtl_tg_reshape(pipeline, shape, result);
+        assert(!memcmp(shape, result, sizeof shape));
+    }
+    setenv("NVMTL_RAY_TILES", "1", 1);
+    NVMTLFunction *plain = [NVMTLFunction new];
+    plain->_fname = @"grid";
+    plain->_air = @"!0 = !{ptr @grid, !1, !2}\n!1 = !{}\n!2 = !{!3}\n!3 = !{i32 0, !\"air.thread_position_in_grid\"}\n";
+    NVMTLComputePipelineState *plainPipeline = [NVMTLComputePipelineState new];
+    plainPipeline->_function = plain;
+    nvmtl_tg_reshape(plainPipeline, shape, result);
+    assert(result[0] == 16 && result[1] == 8 && result[2] == 1);
     unsetenv("NVMTL_RAY_TILES");
     NSString *metadata = @"!0 = !{ptr @grid, !1, !2}\n!1 = !{}\n!2 = !{!3}\n"
                           "!3 = !{i32 0, !\"air.thread_position_in_grid\"}\n"
