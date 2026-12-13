@@ -2,6 +2,7 @@
 """Exercise production copy discovery and byte transfers without a GPU."""
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 
@@ -14,6 +15,9 @@ prepare = events[prepare_start:events.index('- (BOOL)nvmtlSubmitAhead', prepare_
 ahead = events[events.index('- (BOOL)nvmtlSubmitAhead'):events.index('static void nvmtl_gsub_ahead_pass1(void);')]
 advance = events[events.index('- (BOOL)nvmtlAdvancePart'):events.index('- (void)nvmtlSubmitWithEvents')]
 ws = events[events.index('static const void *const nvmtl_ws_marks_key'):events.index('static void nvmtl_surface_finish_writes(')]
+writers = events[events.index('@interface NVMTLPendingSurfaceWrite'):events.index('static BOOL nvmtl_surface_pending_write(')]
+register = events[events.index('static void nvmtl_surface_register_writes('):events.index('// A source edge is recorded')]
+present_copy = events[events.index('static BOOL nvmtl_present_copy_policy('):events.index('- (void)nvmtlSealPartWithSignal')]
 removed_start = events.index('static NSError *nvmtl_device_removed_error(void)')
 removed_error = events[removed_start:events.index('\n}\n', removed_start) + 3]
 objects = (root / 'plugin/NVMTLObjects.m').read_text()
@@ -39,7 +43,9 @@ typedef struct { void *map; size_t size; void *buf; } Buffer;
     MTLStorageMode _storage;
 } @end
 @implementation NVMTLBuffer @end
+typedef struct { unsigned w, h; } nvk_image;
 @interface NVMTLTexture : NSObject { @public
+    nvk_image _i;
     NVMTLBuffer *_backBuf; NVMTLTexture *_parent; MTLTextureUsage _usage;
     IOSurfaceRef _surf; NSUInteger _plane; BOOL _vramOn; int _tag;
     struct { void *img; } _surfaceLinear; struct { void *mem; } _vramBuf;
@@ -146,12 +152,12 @@ submission_fixture = r"""
 @implementation NVMTLEvent @end
 @interface NVMTLSharedEvent : NSObject @end
 @implementation NVMTLSharedEvent @end
-typedef struct { void *cb; uint64_t fx_seq; } Commands;
+typedef struct { void *cb; uint64_t fx_seq; int dead; unsigned in_rp; } Commands;
 typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLSubmissionPart : NSObject { @public
-    Commands commands; NSSet *resources; NSArray *surfaces, *scratch, *signals;
+    Commands commands; NSSet *resources, *surfaces; NSArray *scratch, *signals;
     id waitEvent, signalEvent; uint64_t value;
-    BOOL waitFolded, aheadEmpty, claimed; int aheadFailed; unsigned encoders;
+    BOOL waitFolded, aheadEmpty, claimed, surfaceCopyRecorded; int aheadFailed; unsigned encoders;
     BOOL queueSubmitted;
     nvmtl_inflight *inflight;
     NSArray<NVMTLBuffer *> *copyInputs; BOOL copyInputsPrepared, hasHostCopies;
@@ -162,12 +168,22 @@ typedef struct { int unused; } nvmtl_inflight;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed;
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed copyRecorded:(BOOL)copyRecorded;
+- (BOOL)nvmtlSurfaceCopyable;
 @end
 // every publication is logged in events as "o<tag>:<dirtied>" (dirtied: the commit's VRAM mark stands, nothing is asked
 // of the kernel again)
 @implementation NVMTLTexture (Publication)
 - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied { if (events) [events addObject:[NSString stringWithFormat:@"o%d:%d",_tag,(int)dirtied]]; return YES; }
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed copyRecorded:(BOOL)copyRecorded {
+    assert(copyRecorded);
+    if (confirmed) *confirmed = YES;
+    if (events) [events addObject:[NSString stringWithFormat:@"r%d:%d",_tag,(int)dirtied]];
+    return YES;
+}
+static BOOL surfaceCopyable=YES;
+- (BOOL)nvmtlSurfaceCopyable { return surfaceCopyable; }
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed {
     if (confirmed) *confirmed = YES;
     return [self nvmtlSurfaceOutDirtied:dirtied];
@@ -175,7 +191,7 @@ typedef struct { int unused; } nvmtl_inflight;
 @end
 @interface NVMTLCommandBuffer : NSObject { @public
     BOOL _executionDone, _committed, _commitMarking, _partsRetiring, _gpuUsesUncertain; NSError *_cbError;
-    NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart; id _queue;
+    NVMTLTexture *_present; unsigned _nPresent, _nEnc, _nEnd; NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart; id _queue;
 }
 - (BOOL)nvmtlSubmitAhead;
 - (BOOL)nvmtlAdvancePart;
@@ -264,6 +280,10 @@ static void nvmtl_frame_trace_gpu_fence(NVMTLCommandBuffer *cb, NSUInteger part,
     (void)cb; (void)part; (void)result; (void)submitSeq; (void)gpuDoneTick;
 }
 static void nvmtl_vk_cmd_abandon(Commands *cmd) { cmd->cb=NULL; }
+static unsigned recordedCopies; static int recordResult;
+static int nvmtl_vk_cmd_copy_image(Commands *c, nvk_image *src, uint32_t sx, uint32_t sy, void *dst, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    recordedCopies++; return recordResult;
+}
 static nvmtl_inflight *nvmtl_vk_inflight_new(void) { return allocationFails ? NULL : calloc(1,sizeof(nvmtl_inflight)); }
 static void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
 static void fakeGPU(void) {
@@ -312,7 +332,7 @@ static NVMTLCommandBuffer *commitParts(NSArray *partSurfaces) {
     NSMutableArray *parts=[NSMutableArray new];
     for (NSArray *surfaces in partSurfaces) {
         NVMTLSubmissionPart *p=[NVMTLSubmissionPart new];
-        p->commands.cb=(void *)1; p->encoders=1; p->resources=[NSSet set]; p->surfaces=surfaces; [parts addObject:p];
+        p->commands.cb=(void *)1; p->encoders=1; p->resources=[NSSet set]; p->surfaces=[NSSet setWithArray:surfaces]; [parts addObject:p];
     }
     NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new]; cb->_committed=YES; cb->_parts=parts;
     nvmtl_ws_mark_pending(cb);
@@ -490,6 +510,77 @@ int main(void) { @autoreleasepool {
     assert([cb nvmtlAdvancePart] && !cb->_executionDone && [events isEqual:@[@"o1:0"]]);
     assert([cb nvmtlAdvancePart] && cb->_executionDone && [events isEqual:(@[@"o1:0",@"o1:0"])] && !dirtyCalls);
     CFRelease(shared); CFRelease(other);
+    {
+        const BOOL batching=getenv("EXPECT_BATCH") && !strcmp(getenv("EXPECT_BATCH"),"1");
+        assert(nvmtl_present_copy_policy("1","Safari") && nvmtl_present_copy_policy("1","World of Warcraft"));
+        assert(nvmtl_present_copy_policy(NULL,"World of Warcraft") && !nvmtl_present_copy_policy(NULL,"Safari"));
+        assert(!nvmtl_present_copy_policy("0","World of Warcraft") && !nvmtl_present_copy_policy("","World of Warcraft"));
+        assert(!nvmtl_present_copy_policy("yes","World of Warcraft") && !nvmtl_present_copy_policy("0","Safari"));
+        assert(!nvmtl_present_copy_policy("1","WindowServer") && !nvmtl_present_copy_policy(NULL,"WindowServer"));
+        assert(!nvmtl_present_copy_policy("1",NULL) && !nvmtl_present_copy_policy(NULL,NULL));
+        NSDictionary *plain=@{(id)kIOSurfaceWidth:@16,(id)kIOSurfaceHeight:@16,(id)kIOSurfaceBytesPerElement:@4};
+        IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)plain), rival=IOSurfaceCreate((__bridge CFDictionaryRef)plain);
+        NSObject *queue=[NSObject new], *otherQueue=[NSObject new];
+        NVMTLTexture *drawable=tex(surface,41,YES); drawable->_surfaceLinear.img=(void *)1; drawable->_i.w=16; drawable->_i.h=16;
+        NVMTLCommandBuffer *(^eligible)(NVMTLTexture *)=^NVMTLCommandBuffer *(NVMTLTexture *t) {
+            NVMTLCommandBuffer *c=[NVMTLCommandBuffer new]; c->_queue=queue; c->_present=t; c->_nPresent=1; c->_nEnc=1; c->_nEnd=1;
+            c->_parts=[NSMutableArray new]; return c; };
+        NVMTLSubmissionPart *(^open)(NVMTLTexture *)=^NVMTLSubmissionPart *(NVMTLTexture *t) {
+            NVMTLSubmissionPart *p=[NVMTLSubmissionPart new]; p->commands.cb=(void *)1; p->encoders=1; p->resources=[NSSet set];
+            p->surfaces=[NSSet setWithObject:t]; return p; };
+        BOOL (^records)(NVMTLCommandBuffer *, NVMTLSubmissionPart *)=^BOOL(NVMTLCommandBuffer *c, NVMTLSubmissionPart *p) {
+            const unsigned before=recordedCopies; const BOOL r=nvmtl_record_present_copy(c,p);
+            assert(r ? recordedCopies==before+1 : (recordedCopies==before || recordResult)); return r; };
+        NVMTLCommandBuffer *base=eligible(drawable); NVMTLSubmissionPart *part=open(drawable);
+        assert(records(base,part)==batching);
+        if (batching) {
+            base=eligible(drawable); part=open(drawable); part->signals=@[@1]; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); part->signalEvent=event; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); part->waitEvent=event; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); base->_parts=[NSMutableArray arrayWithObject:[NVMTLSubmissionPart new]]; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); base->_nPresent=2; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); base->_nEnd=0; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); part->commands.in_rp=1; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); part->commands.dead=1; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); part->commands.cb=NULL; assert(!records(base,part));
+            NVMTLTexture *second=tex(rival,42,YES);
+            base=eligible(drawable); part=open(drawable); part->surfaces=[NSSet setWithObjects:drawable,second,nil]; assert(!records(base,part));
+            base=eligible(drawable); part=open(drawable); part->surfaces=[NSSet setWithObject:second]; assert(!records(base,part));
+            NVMTLTexture *view=tex(surface,43,YES); view->_parent=drawable; view->_surfaceLinear.img=(void *)1;
+            base=eligible(view); part=open(view); assert(!records(base,part));
+            NVMTLTexture *untiled=tex(surface,44,YES); untiled->_i.w=16; untiled->_i.h=16;
+            base=eligible(untiled); part=open(untiled); assert(!records(base,part));
+            NVMTLTexture *priv=tex(surface,45,NO); priv->_surfaceLinear.img=(void *)1; priv->_i.w=16; priv->_i.h=16;
+            base=eligible(priv); part=open(priv); assert(!records(base,part));
+            base=eligible(nil); part=open(drawable); assert(!records(base,part));
+            surfaceCopyable=NO; base=eligible(drawable); part=open(drawable); assert(!records(base,part)); surfaceCopyable=YES;
+            recordResult=-1; base=eligible(drawable); part=open(drawable); assert(!records(base,part)); recordResult=0;
+            NVMTLCommandBuffer *writer=eligible(drawable); NVMTLSubmissionPart *writerPart=open(drawable);
+            writer->_parts=[NSMutableArray arrayWithObject:writerPart]; writer->_queue=otherQueue;
+            nvmtl_surface_register_writes(writer);
+            base=eligible(drawable); part=open(drawable); assert(!records(base,part));
+            base=eligible(tex(rival,46,YES)); base->_present->_surfaceLinear.img=(void *)1; base->_present->_i.w=16; base->_present->_i.h=16;
+            part=open(base->_present); assert(records(base,part));
+            writer=nil; writerPart=nil;
+            base=eligible(drawable); part=open(drawable); assert(records(base,part));
+            wsKernelWaits=NO; [events removeAllObjects];
+            NVMTLTexture *shown=tex(surface,31,YES);
+            cb=commitParts(@[@[shown]]); cb->_present=shown; ((NVMTLSubmissionPart *)cb->_parts[0])->surfaceCopyRecorded=YES;
+            assert([cb nvmtlAdvancePart] && cb->_executionDone && !cb->_cbError && [events isEqual:@[@"r31:0"]]);
+            [events removeAllObjects];
+            cb=commitParts(@[@[shown]]); cb->_present=shown;
+            assert([cb nvmtlAdvancePart] && cb->_executionDone && [events isEqual:@[@"o31:0"]]);
+            [events removeAllObjects];
+            cb=commitParts(@[@[shown]]); cb->_present=tex(surface,32,YES); ((NVMTLSubmissionPart *)cb->_parts[0])->surfaceCopyRecorded=YES;
+            assert([cb nvmtlAdvancePart] && cb->_executionDone && [events isEqual:@[@"o31:0"]]);
+            [events removeAllObjects];
+            cb=commitParts(@[@[shown]]); cb->_present=shown; ((NVMTLSubmissionPart *)cb->_parts[0])->surfaceCopyRecorded=YES;
+            submitResult=-1; expectedPixel=gpu[0];
+            assert([cb nvmtlAdvancePart] && cb->_executionDone && cb->_cbError && !events.count);
+            submitResult=0;
+        }
+        CFRelease(surface); CFRelease(rival);
+    }
     // Device loss completes the buffer with a Metal error and leaves its writes unreported.
     submitResult=-2; deviceRemoved=YES; expectedPixel=cpu[0];
     const unsigned copiesBeforeLoss=downloads, signalsBeforeLoss=event->signals;
@@ -514,12 +605,25 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run([str(path / 'test')], check=True)
 
     (path / 'submission.m').write_text(fixture + access + '\n' + shared_copy + '\n' + helper + sync + removed_error +
-                                      submission_fixture.replace('/*WS*/', ws) + prepare + ahead + advance + submission_checks)
+                                      submission_fixture.replace('/*WS*/', ws) + prepare + ahead + advance +
+                                      submission_checks.replace('@end\n', '@end\n' + writers + register + present_copy, 1))
     subprocess.run(['clang', '-fobjc-arc', '-I', str(root / 'plugin'), '-framework', 'Foundation', '-framework', 'IOSurface',
                     '-framework', 'Metal', str(path / 'submission.m'), '-o', str(path / 'submission')], check=True)
+    wow = path / 'World of Warcraft'
+    shutil.copy(path / 'submission', wow)
     for half in ('1', '0'):
-        env = dict(os.environ, KERNEL_HALF=half)
+        env = dict(os.environ, KERNEL_HALF=half, EXPECT_BATCH='0')
         env.pop('NVMTL_GSUB_HOSTPTR_LIFT', None)
+        env.pop('NVMTL_BATCH_PRESENT_COPY', None)
         subprocess.run([str(path / 'submission')], check=True, env=env)
         env['NVMTL_GSUB_HOSTPTR_LIFT'] = '1'
         subprocess.run([str(path / 'submission')], check=True, env=env)
+        env.pop('NVMTL_GSUB_HOSTPTR_LIFT')
+        env['NVMTL_BATCH_PRESENT_COPY'] = '1'
+        env['EXPECT_BATCH'] = '1'
+        subprocess.run([str(path / 'submission')], check=True, env=env)
+        env.pop('NVMTL_BATCH_PRESENT_COPY')
+        subprocess.run([str(wow)], check=True, env=env)
+        env['NVMTL_BATCH_PRESENT_COPY'] = '0'
+        env['EXPECT_BATCH'] = '0'
+        subprocess.run([str(wow)], check=True, env=env)

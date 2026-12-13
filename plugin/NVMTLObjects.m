@@ -2897,6 +2897,9 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     return [self nvmtlSurfaceOutDirtied:dirtied confirmedVRAM:NULL];
 }
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed {
+    return [self nvmtlSurfaceOutDirtied:dirtied confirmedVRAM:confirmed copyRecorded:NO];
+}
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed copyRecorded:(BOOL)copyRecorded {
     if (confirmed) *confirmed = NO;
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return YES;
@@ -2904,7 +2907,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)r->_vramOn,
             (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
-    if (r->_surfaceLinear.img && nvmtl_vk_copy_image(r->_q, &r->_i, 0, 0, &r->_surfaceLinear, 0, 0, r->_i.w, r->_i.h)) return NO;
+    if (!copyRecorded && r->_surfaceLinear.img && nvmtl_vk_copy_image(r->_q, &r->_i, 0, 0, &r->_surfaceLinear, 0, 0, r->_i.w, r->_i.h)) return NO;
     const int marked = !r->_vramOn ? -1 : dirtied ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
                                                    : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
     if (r->_vramOn && (dirtied || !marked)) {

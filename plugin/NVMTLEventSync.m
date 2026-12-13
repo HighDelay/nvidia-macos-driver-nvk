@@ -26,7 +26,7 @@
     BOOL waitFolded;
     BOOL waitNotificationRequested;
     BOOL aheadEmpty;
-    BOOL claimed;
+    BOOL claimed, surfaceCopyRecorded;
     NSArray<NVMTLBuffer *> *copyInputs;
     BOOL copyInputsPrepared, hasHostCopies;
     nvmtl_host_copy_bindings copyBindings;
@@ -817,6 +817,35 @@ static NSError *nvmtl_device_removed_error(void)
     if (_reservation) [_queue->_reservations removeObjectIdenticalTo:_reservation];
     _reservation = nil;
 }
+static BOOL nvmtl_present_copy_policy(const char *option, const char *process) {
+    if (!process || !strcmp(process, "WindowServer")) return NO;
+    if (option) return !strcmp(option, "1");
+    return !strcmp(process, "World of Warcraft");
+}
+static BOOL nvmtl_present_copy_batching(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ enabled = nvmtl_present_copy_policy(getenv("NVMTL_BATCH_PRESENT_COPY"), getprogname()); });
+    return enabled;
+}
+static BOOL nvmtl_record_present_copy(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    if (!nvmtl_present_copy_batching()) return NO;
+    NVMTLTexture *texture = cb->_present;
+    if (!texture || cb->_nPresent != 1 || cb->_parts.count || cb->_nEnc != cb->_nEnd ||
+        !part->commands.cb || part->commands.dead || part->commands.in_rp || part->signals.count ||
+        part->waitEvent || part->signalEvent || part->surfaces.count != 1 || part->surfaces.anyObject != texture ||
+        texture->_parent || !texture->_surf || !texture->_vramOn || !texture->_surfaceLinear.img ||
+        ![texture nvmtlSurfaceCopyable]) return NO;
+    id key = nvmtl_surface_writer_key(texture);
+    for (id queue in nvmtl_surface_writers.keyEnumerator) {
+        NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
+        NVMTLPendingSurfaceWrite *write = writes[key];
+        if (write && write->buffer) return NO;
+    }
+    nvk_image *source = &texture->_i;
+    return nvmtl_vk_cmd_copy_image(&part->commands, source, 0, 0, &texture->_surfaceLinear,
+                                   0, 0, source->w, source->h) == 0;
+}
 - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)restart {
     nvmtl_flush_surfin_batch(self);
     if (!_parts) _parts = [NSMutableArray new];
@@ -830,6 +859,7 @@ static NSError *nvmtl_device_removed_error(void)
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
     nvmtl_vk_get_host_copy_bindings(&part->commands, part->encoders, &part->copyBindings);
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
+    if (!restart && !event) part->surfaceCopyRecorded = nvmtl_record_present_copy(self, part);
     [_parts addObject:part];
     [_surfDirty removeAllObjects]; [_scratch removeAllObjects];
     // The repeated-setBytes cache points at ring chunks without owning them; the part now owns those chunks and frees
@@ -1302,7 +1332,10 @@ static void nvmtl_gsub_ahead_pass1(void) {
             NSMutableArray *settled = [NSMutableArray new];
             NSMutableArray *tracePublished = nvmtl_frame_trace_enabled() ? [NSMutableArray new] : nil;
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
-                if (![texture nvmtlSurfaceOut]) published = NO;
+                BOOL ok = part->surfaceCopyRecorded && texture == _present
+                    ? [texture nvmtlSurfaceOutDirtied:NO confirmedVRAM:NULL copyRecorded:YES]
+                    : [texture nvmtlSurfaceOut];
+                if (!ok) published = NO;
                 else if (tracePublished) [tracePublished addObject:texture];
             }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
