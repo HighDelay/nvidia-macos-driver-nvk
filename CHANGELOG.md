@@ -1,3 +1,11 @@
+## Fork changes after 3.4.1-nvk (unreleased)
+
+- `newBufferWithBytesNoCopy` no longer reads past the caller's mapping. Premiere Pro passes a length that extends
+  beyond its allocation, and the copy fallback crashed at the first unmapped byte. The driver now imports only fully
+  mapped ranges, copies the readable bytes, zeroes the rest and still gives the deallocator the caller's length, by
+  raphaelcborges ([#82](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/82),
+  [#81](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/81)).
+
 ## Fork changes after 3.4 (3.4.1-nvk)
 
 - The installer runs in English, Simplified Chinese or Vietnamese (`--lang=en|zh|vi`, `NULLMOTH_LANG`, or a prompt
