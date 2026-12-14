@@ -51,6 +51,7 @@ jobs:
             test_yuv422_default.py test_yuv422.c test_copy_null_image.py test_utilization_hang.py \
             test_security_hardening.py test_submission_copies.py \
             test_vram_heap_accounting.py test_depth_compression_policy.py test_nvmtl_frame_perf.py \
+            test_nocopy_readable_extent.py \
             test_air_analysis_cache.py test_nvk_bvh_loads.py test_windowserver_caches.py \
             test_surface_publication.py test_surface_pending_lifetime.py \
             test_surface_import_reuse.py test_surface_host_span.py \

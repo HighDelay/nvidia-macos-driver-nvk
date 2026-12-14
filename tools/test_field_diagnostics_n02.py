@@ -4,8 +4,8 @@
   boot hold release (#25): carries uptime and cap-timer wait, so a log shows whether the display armed before or after
   the registry went quiet.
   mach port ownership (#384 class, #623, #686): the plugin's only mach_port_deallocate of a task port is the one that returns
-  the right task_identity_token_get_task_port handed it, once (the fork's other two release a host port and a region
-  object name obtained just before).
+  the right task_identity_token_get_task_port handed it, once (the fork's other three release a host port and two region
+  object names obtained just before).
 
 usage: test_field_diagnostics_n02.py [repo root]"""
 import pathlib, re, sys
@@ -27,8 +27,8 @@ check('the boot hold release line carries uptime and the cap-timer wait',
       'nv_pm_now_ms()' in body and 'fHoldWaitedMs' in body and 'at uptime' in body)
 
 sites, others = [], []
-# The fork adds two releases of rights the code obtained just before: the host port from mach_host_self() (sandboxed
-# sysconf fallback) and the object name mach_vm_region() returns (lazy-binding rebind). Each must sit within a few lines
+# The fork adds three releases of rights the code obtained just before: the host port from mach_host_self() (sandboxed
+# sysconf fallback) and the object names mach_vm_region() returns (lazy-binding rebind, NoCopy readable extent). Each must sit within a few lines
 # of the call that handed it the right; any other site still fails.
 ACQUIRERS = ('mach_host_self()', 'mach_vm_region(')
 for f in list((root / 'plugin').glob('*.[mhc]')) + list((root / 'plugin').glob('*.mm')):
@@ -43,7 +43,7 @@ for f in list((root / 'plugin').glob('*.[mhc]')) + list((root / 'plugin').glob('
         else:
             sites.append(f'{f.name}:{n}')
 check('the plugin has exactly one mach_port_deallocate of a task port (nvmtl_owner_check)', len(sites) == 1, ', '.join(sites))
-check('every other mach_port_deallocate releases a right obtained on the lines just before it', len(others) == 2, ', '.join(others))
+check('every other mach_port_deallocate releases a right obtained on the lines just before it', len(others) == 3, ', '.join(others))
 h = (root / 'plugin/NVMTLObjects.h').read_text()
 j = h.index('static inline kern_return_t nvmtl_owner_check(')
 fn = h[j:h.index('\n}\n', j)]

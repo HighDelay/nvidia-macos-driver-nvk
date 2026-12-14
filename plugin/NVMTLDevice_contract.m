@@ -7,6 +7,8 @@
 #import <Metal/Metal.h>
 #import "NVMTLObjects.h"
 #import <IOSurface/IOSurfaceRef.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 @implementation NVMTLDevice (Contract)
 - (NSUInteger)doubleFPConfig { return 0; }
 - (NSUInteger)featureProfile { return 10002; }
@@ -16,6 +18,24 @@
 - (BOOL)metalAssertionsEnabled { return NO; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)a0 { return 256; }
 static void nvbt(const char *tag, int *count, int max);
+// How many bytes from p are actually mapped readable in this task, up to len. Some callers (Premiere Pro's
+// GF::MetalDeviceBufferManager::RegisterBuffer) pass a length rounded past the end of their allocation: Apple's driver
+// wires only real pages and fails cleanly, but the copy fallback below used to memcpy the whole length and fault on the
+// first unmapped byte (EXC_BAD_ACCESS exactly at the end of the caller's MALLOC_LARGE region).
+static size_t nvmtl_readable_extent(const void *p, size_t len)
+{
+    const mach_vm_address_t start = (mach_vm_address_t)(uintptr_t)p, end = start + len;
+    mach_vm_address_t cur = start;
+    while (cur < end) {
+        mach_vm_address_t ra = cur; mach_vm_size_t rs = 0; mach_port_t obj = MACH_PORT_NULL;
+        vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        const kern_return_t kr = mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || ra > cur || !(info.protection & VM_PROT_READ)) break;
+        cur = ra + rs;
+    }
+    return cur >= end ? len : (size_t)(cur - start);
+}
 - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInteger)a2 deallocator:(id)a3
 {
     const MTLStorageMode sm = (MTLStorageMode)((a2 >> MTLResourceStorageModeShift) & 0xF);
@@ -32,6 +52,12 @@ static void nvbt(const char *tag, int *count, int max);
                   z->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; user(NULL, n); }; }
         { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: NULL pointer, %lu bytes -> a zero-filled buffer of our own; its deallocator gets (NULL, %lu)", (unsigned long)a1, (unsigned long)a1); }
         return z;
+    }
+    // Never read past what the caller really mapped (see nvmtl_readable_extent).
+    const size_t readable = nvmtl_readable_extent(a0, (size_t)a1);
+    if (readable < (size_t)a1) {
+        static int said; if (said++ < 8) nvlog("newBufferWithBytesNoCopy: %lu bytes at %p but only %zu are mapped readable -> the rest reads as zero",
+                                              (unsigned long)a1, a0, readable);
     }
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = sm;
@@ -57,7 +83,7 @@ static void nvbt(const char *tag, int *count, int max);
         nvlog("newBufferWithBytesNoCopy: managed buffers from %lu bytes get a VRAM copy (NVMTL_MANAGED_VRAM_MIN=%s)",
               (unsigned long)vramMin, e ? e : "unset");
     }
-    if (sm == MTLStorageModeManaged && a1 >= vramMin && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+    if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
@@ -71,7 +97,7 @@ static void nvbt(const char *tag, int *count, int max);
     // used to fall to the copy below, where the GPU reads a system-memory copy over PCIe. It now gets a VRAM working
     // copy like an importable one: owned staging memory carries the transfers and the caller's pages stay what contents
     // returns (nvmtl_shared_wc.h finds the changed pages at each submit).
-    if (sm == MTLStorageModeManaged && a1 >= vramMin) {
+    if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1) {
         static int owned = -1;
         if (owned < 0) { const char *e = getenv("NVMTL_MANAGED_OWNED_VRAM"); owned = e && e[0] == '1';
                          nvlog("newBufferWithBytesNoCopy: unimportable managed ranges %s (NVMTL_MANAGED_OWNED_VRAM=%s)", owned ? "get a VRAM copy with owned staging" : "use the system-memory copy", e ? e : "unset"); }
@@ -92,7 +118,7 @@ static void nvbt(const char *tag, int *count, int max);
             nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM copy refused - the system-memory copy", (unsigned long)a1);
         }
     }
-    if (nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+    if (readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
         return b;
     }
@@ -101,8 +127,15 @@ static void nvbt(const char *tag, int *count, int max);
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
         return nil;
     }
-    memcpy(b->_b.map, a0, a1);
-    b->_hostPtr = a0; b->_hostLen = (size_t)a1;
+    if (readable) memcpy(b->_b.map, a0, readable);
+    if (readable < (size_t)a1) {
+        memset((uint8_t *)b->_b.map + readable, 0, (size_t)a1 - readable);
+        // the per-submission resync copies _hostLen bytes each way, and the deallocator gets _hostLen: clamp the first,
+        // and keep handing the caller the length it passed
+        if (a3) { void (^user)(void *, NSUInteger) = [a3 copy]; const NSUInteger n = a1;
+                  b->_hostDealloc = ^(void *p, NSUInteger l) { (void)l; user(p, n); }; }
+    }
+    b->_hostPtr = a0; b->_hostLen = readable;
     { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
                                           (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
     return b;
