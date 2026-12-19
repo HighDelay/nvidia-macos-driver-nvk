@@ -10069,7 +10069,7 @@ static void nvmtl_buffer_grace_reap(void)
         due = e->cool;
         nvmtl_finish_buffer_grace((nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life)));
     }
-    if (n && (g_bg.reaped & 0xFFF) < n) nvlog("vk: buffer grace: %llu freed buffers destroyed after their submits completed so far, %llu held now",
+    if (n && (reaped & 0xFFF) < n) nvlog("vk: buffer grace: %llu freed buffers destroyed after their submits completed so far, %llu held now",
                                             (unsigned long long)reaped, (unsigned long long)cooling);
 }
 static bool nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
