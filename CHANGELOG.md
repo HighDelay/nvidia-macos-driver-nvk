@@ -5,6 +5,20 @@
   mapped ranges, copies the readable bytes, zeroes the rest and still gives the deallocator the caller's length, by
   raphaelcborges ([#82](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/82),
   [#81](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/81)).
+- NoCopy buffers whose pages Vulkan imports keep the caller's deallocator until the import is actually freed
+  after its submits finish, and the deallocator receives the caller's original pointer and length instead of
+  `(NULL, 0)`. A buffer that could not be created no longer runs it. Deallocators now run on a global queue, by dsk320
+  ([#87](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/87)).
+- A texture's backing `buffer` and purgeable-state tracking no longer leave autoreleased references on threads that
+  rarely drain their pool, so metal-cpp callers release buffers promptly, by dsk320
+  ([#85](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/85)).
+- Shader reflection reports 3D, buffer, array, multisample-array and cube-array textures with the right
+  `MTLTextureType` instead of 2D, by dsk320 ([#86](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/86)).
+- Java2D's Metal pipeline (JetBrains IDEs) no longer leaves gaps in opaque spans of rounded controls: full-tile mask
+  samples move to the texel centre. `NVMTL_NO_JBR_MASK_FIX=1` turns it off, by dsk320
+  ([#88](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/88)).
+- The translator folds small switches whose cases all branch to the join into one conditional branch instead of
+  falling back to a state machine, by dsk320 ([#84](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/84)).
 
 ## Fork changes after 3.4 (3.4.1-nvk)
 
