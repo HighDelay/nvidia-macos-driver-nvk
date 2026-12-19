@@ -311,20 +311,6 @@ index 9168ac9..ab5329a 100644
              nir_op_imul_high | nir_op_umul_high => {
                  let signed = alu.op == nir_op_imul_high;
                  let dst64 = b.imul_2x32_64(srcs(0), srcs(1), signed);
-@@ -2996,8 +3031,12 @@ impl<'a> ShaderFromNir<'a> {
-                 let out_of_bounds = self.get_src(&srcs[2]);
- 
-                 let data = self.get_src(&srcs[3]);
-+
-+                let comps = intrin.num_components;
-+                assert!(srcs[3].bit_size() == 32);
-+                assert!(comps == 1 || comps == 2 || comps == 4);
-                 let image_access =
--                    ImageAccess::Formatted(ChannelMask::new(0xf));
-+                    ImageAccess::Formatted(ChannelMask::for_comps(comps));
- 
-                 let flags = intrin.flags();
-                 let offset_mode = match flags {
 diff --git a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
 index e7cc194..eacebbe 100644
 --- a/src/nouveau/compiler/nak/ir.rs
@@ -780,28 +766,6 @@ index a8af942..279e1b7 100644
      except Exception:
          sys.exit(1)
  
-diff --git a/src/nouveau/compiler/nak_nir_lower_image_addrs.c b/src/nouveau/compiler/nak_nir_lower_image_addrs.c
-index 150c891..809bb2b 100644
---- a/src/nouveau/compiler/nak_nir_lower_image_addrs.c
-+++ b/src/nouveau/compiler/nak_nir_lower_image_addrs.c
-@@ -462,7 +462,16 @@ lower_image_access(nir_builder *b, nir_intrinsic_instr *intrin)
-    }
-    case nir_intrinsic_image_deref_store: {
-       nir_def *fmt = load_su_info(b, deref, format_info);
--      nir_sustga_nv(b, addr, fmt, is_oob, intrin->src[3].ssa,
-+      nir_def *data = intrin->src[3].ssa;
-+
-+      if (data->bit_size == 64) {
-+         /* See also shrink_image_store in nak_nir_lower_tex.c */
-+         assert(format == PIPE_FORMAT_R64_UINT ||
-+                format == PIPE_FORMAT_R64_SINT);
-+         data = nir_unpack_64_2x32(b, nir_channel(b, data, 0));
-+      }
-+
-+      nir_sustga_nv(b, addr, fmt, is_oob, data,
-                     .access = nir_intrinsic_access(intrin),
-                     .flags = offset_mode);
-       break;
 diff --git a/src/nouveau/compiler/nak_private.h b/src/nouveau/compiler/nak_private.h
 index 33b8868..cac7f27 100644
 --- a/src/nouveau/compiler/nak_private.h

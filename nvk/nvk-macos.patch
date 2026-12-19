@@ -5521,9 +5521,9 @@ diff -ruN a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
     *pDevice = nvk_device_to_handle(dev);
  
     return VK_SUCCESS;
-@@ -453,6 +482,7 @@
-    if (dev->copy_queries)
-       vk_shader_destroy(&dev->vk, &dev->copy_queries->vk, &dev->vk.alloc);
+@@ -456,6 +485,7 @@
+    if (dev->copy_indirect)
+       vk_shader_destroy(&dev->vk, &dev->copy_indirect->vk, &dev->vk.alloc);
  
 +   nvk_device_finish_accel_struct_state(dev);
     if (dev->nvkmd)
