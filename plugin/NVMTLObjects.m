@@ -6556,6 +6556,28 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
 }
 static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
+typedef struct { float x, y, u, v; } nvmtl_jbr_vertex;
+_Static_assert(sizeof(nvmtl_jbr_vertex) == 16, "JBR vertex ABI");
+static void nvmtl_center_jbr_full_tiles(uint8_t *dst, size_t len) {
+    nvmtl_jbr_vertex q[6];
+    if (len > 4096 || len % sizeof(q)) return;
+    for (size_t off = 0; off < len; off += sizeof(q)) {
+        memcpy(q, dst + off, sizeof(q));
+        unsigned i = 0;
+        while (i < 6 && q[i].u == 224.0f / 256.0f && q[i].v == 128.0f / 160.0f) ++i;
+        if (i != 6) continue;
+        float x0 = q[0].x, y0 = q[0].y, x1 = q[2].x, y1 = q[2].y;
+        if (!(x1 > x0 && y1 > y0 && y1 - y0 <= 32.0f && isfinite(x1 - x0)) ||
+            q[1].x != x1 || q[1].y != y0 || q[3].x != x1 || q[3].y != y1 ||
+            q[4].x != x0 || q[4].y != y1 || q[5].x != x0 || q[5].y != y0) continue;
+        for (i = 0; i < 6; ++i) {
+            q[i].u = 224.5f / 256.0f;
+            q[i].v = 128.5f / 160.0f;
+        }
+        memcpy(dst + off, q, sizeof(q));
+    }
+}
+
 - (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
     size_t roff = 0;
     NVMTLBuffer *nb = nvmtl_bytes_ring(_cb, len, &roff);
@@ -6564,7 +6586,12 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nb = [NVMTLBuffer new];
         if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nb->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
     }
-    if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
+    if (nb->_b.map) {
+        uint8_t *dst = (uint8_t *)nb->_b.map + roff;
+        memcpy(dst, bytes, len);
+        if (set == NVMTL_SET_VERTEX && i == 0 && _ps && _ps->_jbrMaskQuads)
+            nvmtl_center_jbr_full_tiles(dst, len);
+    }
     if (nvmtl_hz_bind_buffer(&_cb->_c, 1, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
     nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
     if (!ring) {
