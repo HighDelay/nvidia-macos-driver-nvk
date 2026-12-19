@@ -1583,16 +1583,18 @@ static void nvmtl_res2_pass(void) {
 
 static void nvmtl_purge_track(id r, MTLPurgeableState s) {
     if (s != MTLPurgeableStateVolatile && s != MTLPurgeableStateEmpty && s != MTLPurgeableStateNonVolatile) return;
-    os_unfair_lock_lock(&gPurgeLock);
-    if (s == MTLPurgeableStateNonVolatile) { [gPurgeVol removeObject:r]; }
-    else {
-        if (!gPurgeVol) gPurgeVol = [NSHashTable weakObjectsHashTable];
-        [gPurgeVol addObject:r];
-        atomic_fetch_add(&gPurgeAsks, 1);
-        nvmtl_purge_report_hook = nvmtl_purge_report;
-        if (!nvmtl_reclaim_hook && nvmtl_res1_on()) nvmtl_reclaim_hook = nvmtl_purge_reclaim;
+    @autoreleasepool {
+        os_unfair_lock_lock(&gPurgeLock);
+        if (s == MTLPurgeableStateNonVolatile) { [gPurgeVol removeObject:r]; }
+        else {
+            if (!gPurgeVol) gPurgeVol = [NSHashTable weakObjectsHashTable];
+            [gPurgeVol addObject:r];
+            atomic_fetch_add(&gPurgeAsks, 1);
+            nvmtl_purge_report_hook = nvmtl_purge_report;
+            if (!nvmtl_reclaim_hook && nvmtl_res1_on()) nvmtl_reclaim_hook = nvmtl_purge_reclaim;
+        }
+        os_unfair_lock_unlock(&gPurgeLock);
     }
-    os_unfair_lock_unlock(&gPurgeLock);
 }
 
 static void nvmtl_purge_report(const char *why) {
@@ -2641,7 +2643,11 @@ static NVMTLP010HostMapping *nvmtl_p010_mapping_get(NVMTLTexture *root, NVMTLTex
     }
 }
 
+@interface NVMTLTexture ()
+@property(nonatomic, strong, readonly) NVMTLBuffer *nvmtlOwnedBackingBuffer;
+@end
 @implementation NVMTLTexture
+@synthesize nvmtlOwnedBackingBuffer = _backBuf;
 // sparse textures (NVMTL_SPARSE_TEXTURES=1): where the mip tail starts, how big it is, and whether unmapped tiles read as zero
 - (NSUInteger)firstMipmapInTail { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? si->first_tail : 0; }
 - (NSUInteger)tailSizeInBytes { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? (NSUInteger)si->tail_size : 0; }
@@ -2976,7 +2982,9 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     if (c) { if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }
 }
 - (MTLTextureUsage)usage { if (_usage) return (MTLTextureUsage)_usage; if (_parent) return [_parent usage]; return MTLTextureUsageShaderRead; }
-- (id<MTLBuffer>)buffer { return _backBuf ? _backBuf : _parent ? [_parent buffer] : nil; }
+- (id<MTLBuffer>)buffer {
+    return [(_backBuf ? self : _parent) nvmtlOwnedBackingBuffer];
+}
 - (NSUInteger)bufferOffset { return _backBuf ? _backOff : _parent ? [_parent bufferOffset] : 0; }
 - (NSUInteger)bufferBytesPerRow { return _backBuf ? _backBPR : _parent ? [_parent bufferBytesPerRow] : 0; }
 - (BOOL)isShareable { return _parent ? NO : _shareable; }
