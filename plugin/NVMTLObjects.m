@@ -1898,17 +1898,32 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)addDebugMarker:(NSString *)m range:(NSRange)r {}
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
+static void nvmtl_retire_import(nvk_buffer *b, struct nvmtl_bgrace *grace, dispatch_block_t completion);
 - (void)dealloc {
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    dispatch_block_t afterFree = nil;
+    nvk_buffer *host = _shadow.imported ? &_shadow : &_b;
+    if (_hostDealloc) {
+        void (^releasePages)(void *, NSUInteger) = _hostDealloc;
+        _hostDealloc = nil;
+        void *ptr = _hostPtr ?: host->map;
+        NSUInteger length = _hostLen ?: host->size;
+        afterFree = ^{ releasePages(ptr, length); };
+    }
+    if (_importGrace) {
+        if (host == &_shadow) nvmtl_vk_buffer_retire(&_b);
+        nvmtl_retire_import(host, _importGrace, afterFree);
+    } else {
+        nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    }
     if (_swc) { nvmtl_swc_free((nvmtl_swc *)_swc); free(_swc); _swc = NULL; }
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
-    if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+    if (afterFree && !_importGrace) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), afterFree);
+}
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); if (_swc) nvmtl_expose_shadow(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
