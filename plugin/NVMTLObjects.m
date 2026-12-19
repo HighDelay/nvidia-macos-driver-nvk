@@ -4326,6 +4326,20 @@ static MTLBindingAccess nvmtl_access_for_air(id q, MTLBindingAccess fallback) {
     return MTLBindingAccessReadOnly;   // read, sample
 }
 static MTLTextureType nvmtl_textype_for_shape(id shape) {
+    if ([shape isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *fields = shape;
+        NSString *dim = [fields[@"dimension"] isKindOfClass:[NSString class]] ? fields[@"dimension"] : nil;
+        BOOL arrayed = [fields[@"arrayed"] isKindOfClass:[NSNumber class]] && [fields[@"arrayed"] boolValue];
+        BOOL ms = [fields[@"multisampled"] isKindOfClass:[NSNumber class]] && [fields[@"multisampled"] boolValue];
+        if ([dim isEqualToString:@"Buffer"]) return MTLTextureTypeTextureBuffer;
+        if ([dim isEqualToString:@"D3"]) return MTLTextureType3D;
+        if ([dim isEqualToString:@"Cube"]) return arrayed ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+        if ([dim isEqualToString:@"D1"]) return arrayed ? MTLTextureType1DArray : MTLTextureType1D;
+        if ([dim isEqualToString:@"D2"]) {
+            if (ms) return arrayed ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+            return arrayed ? MTLTextureType2DArray : MTLTextureType2D;
+        }
+    }
     NSString *s = [shape isKindOfClass:[NSString class]] ? shape : [shape description];
     if (!s.length) return MTLTextureType2D;
     if ([s rangeOfString:@"CubeArray"].location != NSNotFound) return MTLTextureTypeCubeArray;
