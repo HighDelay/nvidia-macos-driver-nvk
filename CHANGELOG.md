@@ -1,5 +1,11 @@
 ## Fork changes after 3.4.1-nvk (unreleased)
 
+- Roblox's Shared buffers of 4 MB or more go to pages the driver pins itself, and a refused one of 1 MB or more falls
+  back to them, so its texture staging no longer fills the kernel's system-memory limit and returns nil (not yet
+  tested in Roblox). The pinned
+  total is capped at an eighth of RAM and nothing is pinned under memory pressure, so an 8 GB Mac fails an allocation
+  instead of freezing. Other apps are unchanged unless `NVMTL_SHARED_HOSTPIN_FIRST_KB` or
+  `NVMTL_SHARED_HOSTPIN_MIN_KB` is set ([Driver-pinned Shared buffers](DEVELOPING.md#driver-pinned-shared-buffers)).
 - NVRM publishes the BAR facts again (`nvrm-bar1-mb`, `nvrm-bar1-firmware-mb`, `nvrm-bar1-addr`, `nvrm-rebar`,
   `nvrm-rebar-max-mb`, `nvrm-above-4g`), so 1401 shows BAR1, Resizable BAR and Above 4G instead of unknown. Upstream
   added them with ASPM, and the fork's NVRM had never carried them. Reported by shan-889

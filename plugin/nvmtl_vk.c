@@ -28,6 +28,7 @@
 #include <vulkan/vulkan.h>
 #include <mach-o/loader.h>
 #include "nvmtl_vk.h"
+#include "nvmtl_hostpin.h"
 #include "nvmtl_dlss.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_fetch_copy.h"
@@ -1952,6 +1953,7 @@ static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
 #define NVMTL_POOL_MAX   (4u << 20)
 #define NVMTL_POOL_KEEP  2
 static size_t g_bar1_bytes; static int g_bar1_off;
+static _Atomic uint64_t g_hostpin_live, g_hostpin_made, g_hostpin_refused;
 static int bar1_on(void)
 {
     static int env = -1;
@@ -2354,6 +2356,53 @@ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
     g_alloc_bytes += size; g_buf_made++;
     nvmtl_live_add(out, NVMTL_LV_IMPORTED);
     { static int said; if (!said++) nvlog("vk: imported the caller's pages as device memory — %zu bytes at %p, memory type %d", size, ptr, mt); }
+    return 0;
+}
+
+static uint64_t g_hostpin_budget_bytes; static pthread_once_t g_hostpin_once = PTHREAD_ONCE_INIT;
+static void nvmtl_hostpin_budget_init(void)
+{
+    uint64_t ram = 0; size_t l = sizeof ram;
+    if (sysctlbyname("hw.memsize", &ram, &l, NULL, 0) || !ram) ram = 8ull << 30;
+    const char *e = getenv("NVMTL_SHARED_HOSTPIN_BUDGET_MB");
+    g_hostpin_budget_bytes = nvmtl_hostpin_budget(ram, e);
+    nvlog("vk: hostpin: driver-pinned Shared buffers may hold %llu MB of %llu MB RAM, none under memory pressure (NVMTL_SHARED_HOSTPIN_BUDGET_MB=%s)",
+          (unsigned long long)(g_hostpin_budget_bytes >> 20), (unsigned long long)(ram >> 20), e ? e : "unset");
+}
+static int nvmtl_vm_pressure_level(void)
+{
+    int level = 0; size_t l = sizeof level;
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &l, NULL, 0) ? 0 : level;
+}
+int nvmtl_vk_buffer_create_hostpin(size_t size, nvk_buffer *out)
+{
+    memset(out, 0, sizeof *out);
+    if (nvmtl_vk_init() || !g_host_import || !g_host_align || !size) return -1;
+    const size_t len = nvmtl_hostpin_round(size, g_host_align);
+    if (!len) return -1;
+    pthread_once(&g_hostpin_once, nvmtl_hostpin_budget_init);
+    const int pressure = nvmtl_vm_pressure_level();
+    uint64_t live = atomic_load(&g_hostpin_live);
+    do {
+        if (!nvmtl_hostpin_admit(live, len, g_hostpin_budget_bytes, pressure)) {
+            const uint64_t n = atomic_fetch_add(&g_hostpin_refused, 1) + 1;
+            if (!(n & (n - 1))) nvlog("vk: hostpin: refused %zu bytes (%llu refusals so far): %llu MB live of %llu MB, memory pressure level %d",
+                                      len, (unsigned long long)n, (unsigned long long)(live >> 20),
+                                      (unsigned long long)(g_hostpin_budget_bytes >> 20), pressure);
+            return -1;
+        }
+    } while (!atomic_compare_exchange_weak(&g_hostpin_live, &live, live + len));
+    void *p = nvmtl_hostpin_map(len, g_host_align);
+    if (!p || nvmtl_vk_buffer_import_host(p, len, out)) {
+        if (p) munmap(p, len);
+        memset(out, 0, sizeof *out);
+        atomic_fetch_sub(&g_hostpin_live, (uint64_t)len);
+        return -1;
+    }
+    out->own_map = p; out->own_len = len; out->size = size; out->fresh = 1;
+    const uint64_t n = atomic_fetch_add(&g_hostpin_made, 1) + 1;
+    if (!(n & (n - 1))) nvlog("vk: hostpin: %llu Shared buffers placed in driver-pinned pages so far; %llu MB live now",
+                              (unsigned long long)n, (unsigned long long)(atomic_load(&g_hostpin_live) >> 20));
     return 0;
 }
 
@@ -10109,6 +10158,7 @@ static bool nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
         g_alloc_bytes -= b->alloc;
         nvmtl_vk_budget_discharge(b->alloc, b->budget_epoch);
     }
+    if (b->own_map && b->own_len) { munmap(b->own_map, b->own_len); atomic_fetch_sub(&g_hostpin_live, (uint64_t)b->own_len); }
     memset(b, 0, sizeof *b);
     return freed;
 }

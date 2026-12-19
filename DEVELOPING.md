@@ -138,6 +138,19 @@ render settings. Verify group sizes with `NVMTL_DISPATCH_TIME=1` and compare ren
 before timing runs with diagnostics off. Run `python3 tools/test_air_analysis_cache.py` for
 metadata and dispatch checks.
 
+### Driver-pinned Shared buffers
+
+Roblox (`RobloxPlayer`) puts each Shared buffer of 4 MB or more in pages the driver maps and pins
+itself. Any Shared buffer of 1 MB or more also falls back to them when system memory is refused.
+This keeps its texture staging out of the kernel's system-memory limit. Other processes are unchanged.
+
+- Pinned pages are locked in RAM, so their total is capped at an eighth of RAM.
+- Nothing is pinned while macOS reports memory pressure. A refused buffer fails as before.
+- `NVMTL_SHARED_HOSTPIN_FIRST_KB` and `NVMTL_SHARED_HOSTPIN_MIN_KB` set the two thresholds for any process,
+  and `0` turns them off.
+- `NVMTL_SHARED_HOSTPIN_BUDGET_MB` sets the cap, up to half of RAM.
+- Run `python3 tools/test_shared_hostpin.py` for the limits and the page lifetime.
+
 ## Rules for changes
 
 - No Apple code. Nothing written by Apple goes into this repository: no binaries, no files copied from macOS, and
