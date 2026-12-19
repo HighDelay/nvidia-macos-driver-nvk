@@ -332,7 +332,8 @@ void nvmtl_heaps_dump(FILE *f, void (*emit)(void *, const char *));   /* NVMTLOb
 // submit that was in flight when the app freed it. vkDestroyBuffer releases the address at once, and NVK does not
 // wait for the GPU, so a per-frame buffer freed while a submit still stored through it was a page-table fault
 // attributed to whatever ran next. Same shape as the image grace and the page lifetime. NVMTL_BUFFER_GRACE=0 turns it off.
-typedef struct nvmtl_bgrace { nvk_buffer b; nvmtl_pl_node life; } nvmtl_bgrace;
+typedef struct nvmtl_bgrace { nvk_buffer b; nvmtl_pl_node life; void *completion; } nvmtl_bgrace;
+static nvmtl_bgrace *nvmtl_reserve_import_grace(void) { return calloc(1, sizeof(nvmtl_bgrace)); }
 static nvmtl_pl_state g_bg; static pthread_mutex_t g_bg_lock = PTHREAD_MUTEX_INITIALIZER;
 static int nvmtl_buffer_grace_on(void)
 {
@@ -10006,14 +10007,26 @@ static int nvmtl_vk_submit_finish_traced(nvmtl_inflight *f, nvmtl_p010_fence_con
 }
 int nvmtl_vk_submit_finish(nvmtl_inflight *f) { return nvmtl_vk_submit_finish_traced(f, NULL); }
 
-static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
+static bool nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
 static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
-void nvmtl_vk_buffer_destroy(nvk_buffer *b)
+static void nvmtl_finish_buffer_grace(nvmtl_bgrace *g)
+{
+    const int previous = t_grace_reaping;
+    t_grace_reaping = 1;
+    const bool released = nvmtl_vk_buffer_destroy_body(&g->b);
+    t_grace_reaping = previous;
+    if (g->completion && released) {
+        dispatch_block_t callback = (__bridge_transfer dispatch_block_t)g->completion;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), callback);
+    }
+    free(g);
+}
+static void nvmtl_destroy_with_grace(nvk_buffer *b, nvmtl_bgrace *reserved)
 {
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b ? b->size : 0;
-    if (b && b->buf && g_state == 1 && !b->bind_lost && nvmtl_buffer_grace_on()) {
-        nvmtl_bgrace *g = calloc(1, sizeof *g);
+    if (reserved || (b && b->buf && g_state == 1 && !b->bind_lost && nvmtl_buffer_grace_on())) {
+        nvmtl_bgrace *g = reserved ? reserved : calloc(1, sizeof *g);
         if (g) {
             nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
             nvmtl_live_relabel(b, NVMTL_LV_DYING);
@@ -10022,13 +10035,19 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
             pthread_mutex_lock(&g_bg_lock); nvmtl_pl_made(&g_bg);
             const int now = nvmtl_pl_release(&g_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
             pthread_mutex_unlock(&g_bg_lock);
-            if (now) { t_grace_reaping = 1; nvmtl_vk_buffer_destroy_body(&g->b); t_grace_reaping = 0; free(g); }
+            if (now) nvmtl_finish_buffer_grace(g);
             nvmtl_perf_note(NVP_BUFDEL, t0, n);
             return;
         }
     }
     nvmtl_vk_buffer_destroy_body(b);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
+}
+void nvmtl_vk_buffer_destroy(nvk_buffer *b) { nvmtl_destroy_with_grace(b, NULL); }
+static void nvmtl_retire_import(nvk_buffer *b, nvmtl_bgrace *grace, dispatch_block_t completion)
+{
+    grace->completion = (__bridge_retained void *)[completion copy];
+    nvmtl_destroy_with_grace(b, grace);
 }
 int nvmtl_vk_buffer_destroy_host_import_now(nvk_buffer *b)
 {
@@ -10041,16 +10060,21 @@ int nvmtl_vk_buffer_destroy_host_import_now(nvk_buffer *b)
 static void nvmtl_buffer_grace_reap(void)
 {
     nvmtl_pl_node *due; unsigned n;
-    pthread_mutex_lock(&g_bg_lock); n = nvmtl_pl_reap(&g_bg, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due); pthread_mutex_unlock(&g_bg_lock);
-    t_grace_reaping = 1;
-    while (due) { nvmtl_pl_node *e = due; due = e->cool; nvmtl_bgrace *g = (nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life)); nvmtl_vk_buffer_destroy_body(&g->b); free(g); }
-    t_grace_reaping = 0;
+    pthread_mutex_lock(&g_bg_lock);
+    n = nvmtl_pl_reap(&g_bg, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due);
+    const uint64_t reaped = g_bg.reaped, cooling = g_bg.ncool;
+    pthread_mutex_unlock(&g_bg_lock);
+    while (due) {
+        nvmtl_pl_node *e = due;
+        due = e->cool;
+        nvmtl_finish_buffer_grace((nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life)));
+    }
     if (n && (g_bg.reaped & 0xFFF) < n) nvlog("vk: buffer grace: %llu freed buffers destroyed after their submits completed so far, %llu held now",
-                                            (unsigned long long)g_bg.reaped, (unsigned long long)g_bg.ncool);
+                                            (unsigned long long)reaped, (unsigned long long)cooling);
 }
-static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
+static bool nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
 {
-    if (g_state != 1 || !b || !b->buf) return;
+    if (g_state != 1 || !b || !b->buf) return false;
     g_buf_gone++;
     if (!t_grace_reaping) nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
     nvmtl_live_remove(b);
@@ -10066,11 +10090,16 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
         if (said++ < 8) nvlog("residency (res3): freeing a buffer whose backing was INDETERMINATE - both allocations stay held (%llu MB in %llu buffers)",
                               (unsigned long long)(g_bind_lost_bytes >> 20), (unsigned long long)g_bind_lost);
         memset(b, 0, sizeof *b);
-        return;
+        return false;
     }
-    if (!b->placed && b->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc;
-                                nvmtl_vk_budget_discharge(b->alloc, b->budget_epoch); }
+    const bool freed = !b->placed && b->mem;
+    if (freed) {
+        pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL);
+        g_alloc_bytes -= b->alloc;
+        nvmtl_vk_budget_discharge(b->alloc, b->budget_epoch);
+    }
     memset(b, 0, sizeof *b);
+    return freed;
 }
 
 void nvmtl_vk_buffer_retire(nvk_buffer *b)
