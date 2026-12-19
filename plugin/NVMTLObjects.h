@@ -135,7 +135,7 @@ extern id gNVMTLMainDevice;
   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
-  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
+  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; BOOL _jbrMaskQuads;
   NVMTLFunction *_descVert, *_descFrag; /* _descriptor's functions, read once instead of two property sends per draw */ } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   // _resSets: the residency sets this queue was given. A set retains its allocations, so holding the

@@ -2667,6 +2667,24 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     nvlog_every("pipeline key: %s %s spv-fnv %08x air %s%s%s pipe %p", stage, fn->_fname.UTF8String ?: "-", x, air,
           fn->_specName.length ? " fc " : "", fn->_specName.length ? fn->_specName.UTF8String : "", pipe);
 }
+static BOOL nvmtl_jbr_mask_pipeline(NVMTLFunction *vs, NVMTLFunction *fs, MTLVertexDescriptor *vd) {
+    NSString *v = vs->_fname, *f = fs->_fname;
+    if (![v hasPrefix:@"vert_txt"] || !vs->_lib || vs->_lib != fs->_lib) return NO;
+    BOOL pair = ([v isEqualToString:@"vert_txt_col"] && [f isEqualToString:@"frag_txt_col"]) ||
+                ([v isEqualToString:@"vert_txt_tp"] && [f isEqualToString:@"frag_txt_tp"]) ||
+                ([v isEqualToString:@"vert_txt_grad"] && ([f isEqualToString:@"frag_txt_grad"] ||
+                  [f isEqualToString:@"frag_txt_lin_grad"] || [f isEqualToString:@"frag_txt_rad_grad"]));
+    if (!pair || ![vs->_lib isKindOfClass:[NVMTLLibrary class]]) return NO;
+    NSDictionary *stages = ((NVMTLLibrary *)vs->_lib)->_stages;
+    if (!stages[@"frag_gmc_text"] || !stages[@"vert_txt_col"] || !stages[@"frag_txt_col"] ||
+        !stages[@"vert_txt_grad"] || !stages[@"frag_txt_rad_grad"]) return NO;
+    MTLVertexAttributeDescriptor *pos = vd.attributes[0], *uv = vd.attributes[1];
+    return vd.layouts[0].stride == 16 && vd.layouts[0].stepRate == 1 &&
+           vd.layouts[0].stepFunction == MTLVertexStepFunctionPerVertex &&
+           pos.bufferIndex == 0 && pos.offset == 0 && pos.format == MTLVertexFormatFloat2 &&
+           uv.bufferIndex == 0 && uv.offset == 8 && uv.format == MTLVertexFormatFloat2;
+}
+
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
     if (err) *err = nil;
     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
@@ -2735,6 +2753,11 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
     nvk_blend_state blend = rt.blend[0]; uint32_t cvk = rt.cfmt[0];
     ps->_vname = vf->_fname; ps->_fname = ff->_fname;
+    if (cvk && d.colorAttachments[0].pixelFormat == MTLPixelFormatBGRA8Unorm && [vf->_fname hasPrefix:@"vert_txt_"] &&
+        !getenv("NVMTL_NO_JBR_MASK_FIX")) {
+        ps->_jbrMaskQuads = nvmtl_jbr_mask_pipeline(vf, ff, d.vertexDescriptor);
+        if (ps->_jbrMaskQuads) { static int said; if (!said++) nvlog("pipeline: Java2D mask quads %s/%s get texel-centred full tiles (NVMTL_NO_JBR_MASK_FIX=1 disables)", vf->_fname.UTF8String, ff->_fname.UTF8String); }
+    }
     ps->_blend = [NSString stringWithFormat:@"%u rgb(%u,%u,op %u) a(%u,%u,op %u) mask %x fmt %u", blend.enabled, blend.src_rgb, blend.dst_rgb,
         blend.op_rgb, blend.src_alpha, blend.dst_alpha, blend.op_alpha, blend.write_mask, (unsigned)cvk];
     if (blend.enabled || blend.write_mask != 0xf) nvlog("pipeline: blend %u rgb(%u,%u,op %u) alpha(%u,%u,op %u) vkmask %x", blend.enabled,
