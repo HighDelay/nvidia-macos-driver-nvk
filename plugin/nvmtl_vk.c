@@ -10009,23 +10009,34 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f) { return nvmtl_vk_submit_finish_tr
 
 static bool nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
 static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
+static void nvmtl_complete_buffer_grace(nvmtl_bgrace *g, bool released)
+{
+    if (g->completion) {
+        dispatch_block_t callback = (__bridge_transfer dispatch_block_t)g->completion;
+        g->completion = NULL;
+        if (released) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), callback);
+    }
+    free(g);
+}
 static void nvmtl_finish_buffer_grace(nvmtl_bgrace *g)
 {
     const int previous = t_grace_reaping;
     t_grace_reaping = 1;
     const bool released = nvmtl_vk_buffer_destroy_body(&g->b);
     t_grace_reaping = previous;
-    if (g->completion && released) {
-        dispatch_block_t callback = (__bridge_transfer dispatch_block_t)g->completion;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), callback);
-    }
-    free(g);
+    nvmtl_complete_buffer_grace(g, released);
 }
 static void nvmtl_destroy_with_grace(nvk_buffer *b, nvmtl_bgrace *reserved)
 {
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b ? b->size : 0;
-    if (reserved || (b && b->buf && g_state == 1 && !b->bind_lost && nvmtl_buffer_grace_on())) {
+    const bool live = b && b->buf && g_state == 1 && !b->bind_lost;
+    if (reserved && !live) {
+        nvmtl_complete_buffer_grace(reserved, nvmtl_vk_buffer_destroy_body(b));
+        nvmtl_perf_note(NVP_BUFDEL, t0, n);
+        return;
+    }
+    if (reserved || (live && nvmtl_buffer_grace_on())) {
         nvmtl_bgrace *g = reserved ? reserved : calloc(1, sizeof *g);
         if (g) {
             nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
