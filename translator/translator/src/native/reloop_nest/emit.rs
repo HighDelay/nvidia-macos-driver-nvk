@@ -728,6 +728,24 @@ impl Emitter<'_, '_> {
         next: Option<&Shape>,
         stack: &[Frame],
     ) -> Result<(), String> {
+        let term = match (&term, next) {
+            (Term::Switch(selector, default, cases), Some(Shape::Simple { label: join, .. }))
+                if (2..=8).contains(&cases.len())
+                    && default != join
+                    && cases.iter().all(|(_, target)| target == join) =>
+            {
+                let ty = self
+                    .blocks
+                    .values()
+                    .flat_map(|b| &b.instructions)
+                    .find(|i| i.result_id == Some(*selector))
+                    .and_then(|i| i.result_type);
+                self.tc
+                    .fold_single_target(ty, *selector, *default, cases, block)
+                    .unwrap_or(term)
+            }
+            _ => term,
+        };
         match term {
             Term::Return => {
                 block

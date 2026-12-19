@@ -372,6 +372,51 @@ impl<'a> TypeCtx<'a> {
         self.array_strides.insert(pointer, stride);
     }
 
+    pub(super) fn fold_single_target(
+        &mut self,
+        ty: Option<Word>,
+        selector: Word,
+        default: Word,
+        cases: &[(u64, Word)],
+        block: &mut Block,
+    ) -> Option<Term> {
+        let &(_, target) = cases.first()?;
+        let ty = ty?;
+        if target == default
+            || self.int_widths.get(&ty) != Some(&32)
+            || cases
+                .iter()
+                .any(|&(value, to)| value > u32::MAX as u64 || to != target)
+        {
+            return None;
+        }
+        let boolean = self.bool_ty();
+        let mut predicate = None;
+        for &(value, _) in cases {
+            let constant = self.int_const(ty, value);
+            let equal = self.fresh();
+            block.instructions.push(Instruction::new(
+                Op::IEqual,
+                Some(boolean),
+                Some(equal),
+                vec![Operand::IdRef(selector), Operand::IdRef(constant)],
+            ));
+            predicate = Some(if let Some(previous) = predicate {
+                let either = self.fresh();
+                block.instructions.push(Instruction::new(
+                    Op::LogicalOr,
+                    Some(boolean),
+                    Some(either),
+                    vec![Operand::IdRef(previous), Operand::IdRef(equal)],
+                ));
+                either
+            } else {
+                equal
+            });
+        }
+        Some(Term::BranchCond(predicate?, target, default))
+    }
+
     pub(super) fn int_const(&mut self, ty: Word, value: u64) -> Word {
         if let Some(&id) = self.int_consts.get(&(ty, value)) {
             return id;
@@ -2287,6 +2332,57 @@ OpExecutionMode %main OriginUpperLeft
             .as_ref()
             .and_then(|label| label.result_id)
             .expect("block label id")
+    }
+
+    #[test]
+    fn single_target_cases_preserve_both_paths() {
+        let mut bound = 100;
+        let mut tc = TypeCtx::new(&Module::new(), &mut bound);
+        let ty = tc.i32_ty();
+        let mut block = Block::new();
+        let cases = [(7, 41), (9, 41), (5, 41)];
+        let branch = tc.fold_single_target(Some(ty), 1, 42, &cases, &mut block);
+        let Some(Term::BranchCond(condition, 41, 42)) = branch else {
+            panic!("expected one conditional branch");
+        };
+        for value in (0..=255).chain([u32::MAX as u64, 0x8000_0000]) {
+            let mut results = HashMap::default();
+            for inst in &block.instructions {
+                let left = id_ref(&inst.operands[0]);
+                let right = id_ref(&inst.operands[1]);
+                let result = match inst.class.opcode {
+                    Op::IEqual => {
+                        assert_eq!(left, 1);
+                        tc.int_consts.get(&(ty, value)) == Some(&right)
+                    }
+                    Op::LogicalOr => results[&left] || results[&right],
+                    _ => panic!("unexpected instruction"),
+                };
+                results.insert(inst.result_id.unwrap(), result);
+            }
+            assert_eq!(results[&condition], matches!(value, 5 | 7 | 9));
+        }
+    }
+
+    #[test]
+    fn single_target_cases_leave_other_shapes_untouched() {
+        let mut bound = 100;
+        let mut tc = TypeCtx::new(&Module::new(), &mut bound);
+        let ty = tc.i32_ty();
+        let wide = tc.int_ty(64, 0);
+        let mut block = Block::new();
+        let cases: &[(u64, Word)] = &[(5, 41), (9, 41)];
+        for (kind, arms) in [
+            (None, cases),
+            (Some(wide), cases),
+            (Some(ty), &[][..]),
+            (Some(ty), &[(1, 41), (2, 43)][..]),
+            (Some(ty), &[(1, 42), (2, 42)][..]),
+            (Some(ty), &[(1, 41), (0x1_0000_0000, 41)][..]),
+        ] {
+            assert!(tc.fold_single_target(kind, 1, 42, arms, &mut block).is_none());
+            assert!(block.instructions.is_empty());
+        }
     }
 
     fn id_ref(operand: &Operand) -> Word {
