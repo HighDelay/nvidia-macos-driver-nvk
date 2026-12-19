@@ -208,7 +208,7 @@ build/accel_build_all.sh kexts/NVRM <out>
 ```
 
 这些命令会构建转译器、Metal 插件、NVK、kext 以及两个系统版本的加速器。
-NVK 构建脚本会从 `nvk/MESA_BASE` 导出官方 Mesa **26.3.1**，并应用
+NVK 构建脚本会从 `nvk/MESA_BASE` 导出官方 Mesa **26.3.2**，并应用
 完整的 620 兼容补丁链，包括与之匹配的原生编译器工具。
 [Mesa 构建输入与验证](docs/NVK-BASE-AND-HEADERS.md)。
 每当 `nvrm_vram_abi.h` 或 `nvrm_gpuva_abi.h` 发生变化时，

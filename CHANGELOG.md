@@ -1,5 +1,9 @@
 ## Fork changes after 3.4.1-nvk (unreleased)
 
+- NVK and Zink use Mesa **26.3.2**, which fixes NAK image stores, frees NVK's indirect-copy shader at device
+  teardown and carries NIR, Vulkan runtime and Zink fixes. `nvk-macos.patch` follows the new teardown call and
+  `nvk-upstream-nak-nov2026.patch` drops the SuStGa hunks that 26.3.2 now contains. See
+  [Mesa base](docs/NVK-BASE-AND-HEADERS.md#mesa-base).
 - `newBufferWithBytesNoCopy` no longer reads past the caller's mapping. Premiere Pro passes a length that extends
   beyond its allocation, and the copy fallback crashed at the first unmapped byte. The driver now imports only fully
   mapped ranges, copies the readable bytes, zeroes the rest and still gives the deallocator the caller's length, by

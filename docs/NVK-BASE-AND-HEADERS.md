@@ -2,25 +2,31 @@
 
 ## Mesa base
 
-`nvk/MESA_BASE` pins official Mesa **26.3.1** at
-`fec8830e9c94b1d67f3d8469467d5529fb2978cd`. The default `3.0` profile uses the
+`nvk/MESA_BASE` pins official Mesa **26.3.2** at
+`959338a325b2ef29977b68cd67fd34df39a97093`. The default `3.0` profile uses the
 capability-negotiated mapping ABI with NVIDIA 620.70.06 and retains the fork's
 BAR-aware memory layout and GPU-copy frontends. Native Zink uses the same Mesa
 revision with its own source check and Gallium overlay. The two components
 communicate through Vulkan. [Zink build instructions](ZINK-OPENGL.md#build-commands)
 
-Mesa 26.3.1 corrects Zink shader packing, client-pointer uploads, render
-attachment state and batch memory accounting. It also contains shared NIR,
-SPIR-V and Vulkan runtime fixes. All 22 patches in the default NVK chain
-applied without fuzz, and the signed renderer retained all 2,335 exports from
-the 26.3.0 build. [Mesa 26.3.1 release notes](https://docs.mesa3d.org/relnotes/26.3.1.html)
+Mesa 26.3.2 fixes NAK image stores (SuStGa channel masks and 64-bit stores),
+frees NVK's indirect-copy shader at device teardown, limits 64-bit float
+atomics to Turing and newer, and carries NIL image-layout error handling,
+Vulkan runtime buffer-alignment and memory-budget helpers, NIR fixes and a Zink
+resolve fix. The release archive matches the `mesa-26.3.2` tag file for file.
+All 48 patches of the default `3.1` NVK chain, the `3.0` and `2.8` chains and
+the optional `nvk-upstream-nak` patch apply without fuzz after two rebases:
+the `nvk-macos` device-teardown hunk follows the new `copy_indirect` free, and
+the SuStGa hunks that 26.3.2 now contains left `nvk-upstream-nak-nov2026`.
+The renderer keeps all 2,325 exports of the 26.3.1 build.
+[Mesa 26.3.2 release notes](https://docs.mesa3d.org/relnotes/26.3.2.html)
 
-On RTX 2060 SUPER with Tahoe 26.7.1 and 8 GiB BAR1, the private candidate passed
-70 Zink checks, Java/LWJGL rendering and resize, native Vulkan resize and a
-384 MiB mapped upload/readback, and Wine DXVK and VKD3D rendering and resize.
-The user also confirmed the private build worked on the same GPU with both
-256 MiB and 8 GiB BAR1. Full-package testing and qualification on other
-hardware remain pending.
+On RTX 2060 SUPER with Tahoe 26.7.3, a complete local package built from the
+26.3.2 base passed the bundle tests on the installed 3.4.1 kernel driver:
+native Minecraft and the Wine frontend, 43 Zink OpenGL cases, and Windows
+Vulkan, D3D11 through DXVK 3.2 and D3D12 through vkd3d in a fresh Wine 11.0
+prefix, plus the package, provider and runtime checks. Installed-driver and
+in-game testing on 26.3.2 and qualification on other hardware remain pending.
 
 The native `mesa_clc` and `vtn_bindgen2` tools must come from the exact patched
 Mesa source used for the renderer. The builder records their source inputs and
@@ -29,7 +35,7 @@ libraries/frameworks; MacPorts LLVM and SPIR-V packages are build dependencies.
 
 The optional `nvk/nvk-upstream-nak.patch` requires reconciling an overlapping
 SM120 latency hunk and revalidating the compiler before use with stable Mesa.
-The earlier qualification records cover the previous 26.3.0 baseline.
+The earlier qualification records cover the 26.3.0 baseline.
 [NVK 26.3.0 evaluation](MESA-26.3.0-UPDATE.md) · [Zink 26.3.0 evaluation](ZINK-MESA-26.3.0.md)
 
 ## NVRM headers

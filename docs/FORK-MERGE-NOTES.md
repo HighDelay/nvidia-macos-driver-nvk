@@ -281,17 +281,20 @@ also shows a WebKit sandbox denial. The boot-guard repair addresses a separate
 
 Defer the 3.1 VFX translator and late NAK load splitting until the shared
 compiler changes have browser, login-window and native NVK coverage against
-Mesa 26.3.1. Keep the existing GPU-copy frontends and leave the software Metal
+the current Mesa base. Keep the existing GPU-copy frontends and leave the software Metal
 WSI profile out. The complete fork package ships firmware and omits the RyzenAdj
 helper, so the 3.1 firmware downloader and RyzenAdj linker fixes do not apply
 to the current installer.
 
-## Mesa 26.3.1
+## Mesa 26.3.2
 
-Keep NVK and Zink on the stable release at `fec8830e9c94b1d67f3d8469467d5529fb2978cd`.
-Use matching native Mesa compiler tools, the retained `3.0` NVK patch chain
-and the independently verified native Zink overlay. The private build passed
-the automated rendering checks and the user's 256 MiB and 8 GiB BAR1 trials.
+Keep NVK and Zink on the stable release at `959338a325b2ef29977b68cd67fd34df39a97093`.
+Use matching native Mesa compiler tools, the retained NVK patch chain and the
+independently verified native Zink overlay. 26.3.2 frees NVK's `copy_indirect`
+shader in `nvk_DestroyDevice`, so the `nvk-macos` teardown hunk sits after that
+call, and it ships the SuStGa mask and 64-bit `sustga` fixes that
+`nvk-upstream-nak-nov2026` used to backport. On the next Mesa update, drop any
+backported hunk that upstream now contains instead of forcing it with fuzz.
 [Mesa source and validation](NVK-BASE-AND-HEADERS.md#mesa-base)
 
 ## Runtime power and display backports

@@ -208,7 +208,7 @@ build/accel_build_all.sh kexts/NVRM <out>
 ```
 
 Các lệnh này dựng trình dịch, plugin Metal, NVK, các kext và cả hai accelerator cho hai phiên bản hệ điều hành.
-Trình dựng NVK xuất Mesa **26.3.1** chính thức từ `nvk/MESA_BASE` và áp dụng
+Trình dựng NVK xuất Mesa **26.3.2** chính thức từ `nvk/MESA_BASE` và áp dụng
 toàn bộ chuỗi bản vá tương thích 620, bao gồm các công cụ biên dịch gốc khớp phiên bản.
 [Đầu vào dựng Mesa và việc kiểm chứng](docs/NVK-BASE-AND-HEADERS.md).
 Hãy dựng lại **cả hai accelerator** mỗi khi `nvrm_vram_abi.h` hoặc `nvrm_gpuva_abi.h`

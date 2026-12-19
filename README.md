@@ -194,7 +194,7 @@ build/accel_build_all.sh kexts/NVRM <out>
 ```
 
 These build the translator, Metal plugin, NVK, kexts and both OS accelerators.
-The NVK builder exports official Mesa **26.3.1** from `nvk/MESA_BASE` and applies
+The NVK builder exports official Mesa **26.3.2** from `nvk/MESA_BASE` and applies
 the complete 620-compatible patch chain, including matched native compiler tools.
 [Mesa build inputs and validation](docs/NVK-BASE-AND-HEADERS.md).
 Rebuild **both accelerators** whenever `nvrm_vram_abi.h` or `nvrm_gpuva_abi.h`
