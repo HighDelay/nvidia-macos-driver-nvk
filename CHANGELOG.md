@@ -1,5 +1,9 @@
 ## Fork changes after 3.4.1-nvk (unreleased)
 
+- NVRM publishes the BAR facts again (`nvrm-bar1-mb`, `nvrm-bar1-firmware-mb`, `nvrm-bar1-addr`, `nvrm-rebar`,
+  `nvrm-rebar-max-mb`, `nvrm-above-4g`), so 1401 shows BAR1, Resizable BAR and Above 4G instead of unknown. Upstream
+  added them with ASPM, and the fork's NVRM had never carried them. Reported by shan-889
+  ([#83](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/83)).
 - NVK and Zink use Mesa **26.3.2**, which fixes NAK image stores, frees NVK's indirect-copy shader at device
   teardown and carries NIR, Vulkan runtime and Zink fixes. `nvk-macos.patch` follows the new teardown call and
   `nvk-upstream-nak-nov2026.patch` drops the SuStGa hunks that 26.3.2 now contains. See
