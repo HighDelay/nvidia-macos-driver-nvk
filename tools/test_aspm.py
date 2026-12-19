@@ -65,6 +65,7 @@ arm("shutdown keeps the interrupt on through the standby and disables it after s
     sd.count("fIntSrc->disable()") == 1 and sd.index("rm_power_management") < sd.index("fIntSrc->disable()") < sd.index("return true"))
 restore = nvrm[nvrm.index("void NVRM::restoreAspm()"):nvrm.index("void NVRM::free()")]
 arm("restoring ASPM retains current non-ASPM link bits", restore.count("& ~3u") == 2)
+arm("the BAR facts are published for the app", all(k in nvrm for k in ('"nvrm-bar1-mb"', '"nvrm-bar1-firmware-mb"', '"nvrm-rebar"', '"nvrm-rebar-max-mb"', '"nvrm-above-4g"', '"nvrm-aspm"')))
 if failures:
     print("FAILED:", ", ".join(failures)); sys.exit(1)
 print("PASS")

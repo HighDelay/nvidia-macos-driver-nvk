@@ -246,6 +246,8 @@ private:
     void readBARs();
     void publishGpuProfile();
     bool placeLargeBar1();
+    void publishBarFacts();
+    struct RebarFacts { bool cap; UInt32 supported; UInt64 firmwareSize; } fRebar = {};
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interruptOccurred(IOInterruptEventSource *src, int count);
 };
@@ -837,6 +839,7 @@ bool NVRM::start(IOService *provider)
     const bool bar1Placed = placeLargeBar1();
     fBar1Placed = bar1Placed;
     readBARs();
+    publishBarFacts();
     if (!fConsolePhysLost && !fConsole && nv->fb && getPlatform()) {
         PE_Video video = {};
         if (getPlatform()->getConsoleInfo(&video) == kIOReturnSuccess)
@@ -1599,6 +1602,22 @@ static bool nvrmBar1GrowArg()
     return PE_parse_boot_argn("nvrmbar1grow", &v, sizeof v) && v;
 }
 
+static bool nvrmAbove4GRouted(UInt64 ownBar3)
+{
+    if (ownBar3 >= (4ULL << 30)) return true;
+    bool above = false;
+    if (OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"))) {
+        while (!above) {
+            IOService *d = OSDynamicCast(IOService, it->getNextObject());
+            if (!d) break;
+            for (unsigned i = 0, n = d->getDeviceMemoryCount(); i < n && !above; i++)
+                if (IODeviceMemory *dm = d->getDeviceMemoryWithIndex(i)) above = dm->getPhysicalAddress() >= (4ULL << 30);
+        }
+        it->release();
+    }
+    return above;
+}
+
 bool NVRM::placeLargeBar1()
 {
     static const UInt64 kBigBase = 0x10000000000ULL;
@@ -1616,6 +1635,7 @@ bool NVRM::placeLargeBar1()
         if ((h & 0xffff) == 0x15) { cap = off; break; }
         off = h >> 20;
     }
+    fRebar = {};
     if (!cap) { LOG("bar1: no Resizable BAR capability — BAR1 left as IOPCIFamily placed it"); return false; }
     UInt32 nbars = (fPCI->extendedConfigRead32(cap + 8) >> 5) & 7;
     UInt64 bar1Size = 0;
@@ -1629,6 +1649,7 @@ bool NVRM::placeLargeBar1()
     }
     LOG("bar1: Resizable BAR capability @0x%x says BAR1 = %llu MB (sizes supported mask 0x%x)", cap, bar1Size >> 20, rbSupported);
     const UInt64 fwBar1Size = bar1Size;   // the size the firmware decoded, before any resize below
+    fRebar.cap = true; fRebar.supported = rbSupported; fRebar.firmwareSize = bar1Size;
     // 10-07: with "Resizable BAR" off in the BIOS (or a card the firmware leaves at 256 MB) the firmware places a small
     // BAR1 over the boot screen and the driver had nothing to move. The card itself can resize: take the largest size it
     // supports between 4 GB and 8 GB, written below once the destination is proven free.
@@ -2361,6 +2382,21 @@ void NVRM::restoreAspm()
     if (ec) fPCI->configWrite16(ec + 0x10, (fPCI->configRead16(ec + 0x10) & ~3u) | fOrigEpLnkCtl);
     if (uc) up->configWrite16(uc + 0x10, (up->configRead16(uc + 0x10) & ~3u) | fOrigUpLnkCtl);
     fOrigEpLnkCtl = 0xffff;
+}
+
+void NVRM::publishBarFacts()
+{
+    const UInt64 now = fNv.bars[NV_GPU_BAR_INDEX_FB].size;
+    UInt64 maxSz = 0;
+    for (int k = 31; fRebar.cap && k >= 0; k--) if ((fRebar.supported >> k) & 1) { maxSz = 1ULL << (20 + k); break; }
+    const UInt64 fw = fRebar.cap ? fRebar.firmwareSize : 0;
+    fPCI->setProperty("nvrm-bar1-mb", now >> 20, 64);
+    fPCI->setProperty("nvrm-bar1-firmware-mb", fw >> 20, 64);
+    fPCI->setProperty("nvrm-bar1-addr", fNv.bars[NV_GPU_BAR_INDEX_FB].cpu_address, 64);
+    fPCI->setProperty("nvrm-rebar-max-mb", maxSz >> 20, 64);
+    fPCI->setProperty("nvrm-rebar", nvrmRebarState(fRebar.cap, fw));
+    const UInt64 bar3 = fNv.bars[NV_GPU_BAR_INDEX_IMEM].cpu_address;
+    fPCI->setProperty("nvrm-above-4g", nvrmAbove4GRouted(bar3 > fNv.bars[NV_GPU_BAR_INDEX_FB].cpu_address ? bar3 : fNv.bars[NV_GPU_BAR_INDEX_FB].cpu_address) ? "yes" : "no");
 }
 
 void NVRM::free()
