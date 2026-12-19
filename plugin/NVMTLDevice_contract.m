@@ -62,7 +62,14 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = sm;
     b->_ropt = a2 & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
-    b->_hostDealloc = a3 ? [a3 copy] : nil;
+    void (^onImport)(void *, NSUInteger) = nil;
+    if (a3) {
+        void (^user)(void *, NSUInteger) = [a3 copy];
+        onImport = ^(void *unused, NSUInteger ignored) {
+            (void)unused; (void)ignored;
+            user(a0, a1);
+        };
+    }
     // Managed on a discrete GPU means the GPU works on its own copy, synchronized by didModifyRange (CPU -> GPU) and
     // synchronizeResource (GPU -> CPU). Apple's OpenCL wraps every cl_mem this way; importing the pages zero-copy put
     // every kernel access across PCIe instead (a 5600x4200 byte-image rotate: 6.6 s per dispatch, Geekbench 6 OpenCL
@@ -84,6 +91,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
               (unsigned long)vramMin, e ? e : "unset");
     }
     if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+        b->_hostDealloc = onImport;
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
@@ -106,6 +114,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
             memset(&b->_shadow, 0, sizeof b->_shadow);
             if (s && nvmtl_swc_init(s, a1) == 0 && nvmtl_vk_buffer_create(a1, 1, &b->_shadow) == 0 && b->_shadow.map &&
                 nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0 && !b->_b.map) {
+                b->_hostDealloc = a3 ? [a3 copy] : nil;
                 b->_hostPtr = a0; b->_hostLen = (size_t)a1; b->_swc = s;
                 { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes at %p cannot be imported -> VRAM copy with owned staging", (unsigned long)a1, a0); }
                 return b;
@@ -119,6 +128,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
         }
     }
     if (readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+        b->_hostDealloc = onImport;
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
         return b;
     }
@@ -127,6 +137,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
         return nil;
     }
+    b->_hostDealloc = a3 ? [a3 copy] : nil;
     if (readable) memcpy(b->_b.map, a0, readable);
     if (readable < (size_t)a1) {
         memset((uint8_t *)b->_b.map + readable, 0, (size_t)a1 - readable);
