@@ -2753,8 +2753,11 @@ static BOOL nvmtl_jbr_mask_pipeline(NVMTLFunction *vs, NVMTLFunction *fs, MTLVer
     rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
     nvk_blend_state blend = rt.blend[0]; uint32_t cvk = rt.cfmt[0];
     ps->_vname = vf->_fname; ps->_fname = ff->_fname;
-    if (cvk && d.colorAttachments[0].pixelFormat == MTLPixelFormatBGRA8Unorm && [vf->_fname hasPrefix:@"vert_txt_"])
+    if (cvk && d.colorAttachments[0].pixelFormat == MTLPixelFormatBGRA8Unorm && [vf->_fname hasPrefix:@"vert_txt_"] &&
+        !getenv("NVMTL_NO_JBR_MASK_FIX")) {
         ps->_jbrMaskQuads = nvmtl_jbr_mask_pipeline(vf, ff, d.vertexDescriptor);
+        if (ps->_jbrMaskQuads) { static int said; if (!said++) nvlog("pipeline: Java2D mask quads %s/%s get texel-centred full tiles (NVMTL_NO_JBR_MASK_FIX=1 disables)", vf->_fname.UTF8String, ff->_fname.UTF8String); }
+    }
     ps->_blend = [NSString stringWithFormat:@"%u rgb(%u,%u,op %u) a(%u,%u,op %u) mask %x fmt %u", blend.enabled, blend.src_rgb, blend.dst_rgb,
         blend.op_rgb, blend.src_alpha, blend.dst_alpha, blend.op_alpha, blend.write_mask, (unsigned)cvk];
     if (blend.enabled || blend.write_mask != 0xf) nvlog("pipeline: blend %u rgb(%u,%u,op %u) alpha(%u,%u,op %u) vkmask %x", blend.enabled,
