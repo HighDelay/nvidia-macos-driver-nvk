@@ -1,5 +1,8 @@
 ## Fork changes after 3.4.1-nvk (unreleased)
 
+- NVRMFB counts the work of each background VRAM pre-zero run: `debug.nvrmfb_vram_prezero_runs`, `_zeroed_bytes`,
+  `_zero_us`, `_run_max_blocks`, `_run_max_bytes` and `_run_max_us`. They are read-only and change no pool limit. For
+  the I226-V network report raised by GeekAudio ([#89](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/89)).
 - Roblox's Shared buffers of 4 MB or more go to pages the driver pins itself, and a refused one of 1 MB or more falls
   back to them, so its texture staging no longer fills the kernel's system-memory limit and returns nil (not yet
   tested in Roblox). The pinned

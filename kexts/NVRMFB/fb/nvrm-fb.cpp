@@ -5498,6 +5498,7 @@ static SInt64 gCntPrezeroHits, gCntPrezeroMisses, gCntPrezeroRefills, gCntPrezer
 static SInt64 gCntPrezeroBlocked, gCntPrezeroBlockedZeroCold;
 static SInt64 gLastPrezeroBlockedColdSlots, gLastPrezeroBlockedColdBytes;
 static SInt64 gPrezeroPoolSlots, gPrezeroPoolBytes, gPrezeroMaxSlotsSeen, gPrezeroMaxBytesSeen;
+static SInt64 gPrezeroRuns, gPrezeroZeroedBytes, gPrezeroZeroUs, gPrezeroRunMaxBlocks, gPrezeroRunMaxBytes, gPrezeroRunMaxUs;
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_prezero, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPrezero, 0, "1 = pre-zero fresh VRAM blocks off-lock for hot surface sizes (0 disables and drains)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroHits, "vramGrant hits served from fresh pre-zeroed supply");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_misses, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroMisses, "eligible vramGrant misses that ran foreground zeroing");
@@ -5512,6 +5513,12 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_pool_slots, CTLFLAG_RD | CTLFL
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_pool_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroPoolBytes, "current pre-zeroed supply bytes held in pool");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_max_slots, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroMaxSlotsSeen, "high-water mark of pre-zeroed supply slots in a single framebuffer");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_max_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroMaxBytesSeen, "high-water mark of pre-zeroed supply bytes in a single framebuffer");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_runs, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroRuns, "background worker runs that zeroed at least one block");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_zeroed_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroZeroedBytes, "bytes zeroed by the background worker");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_zero_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroZeroUs, "microseconds the background worker spent zeroing, up to the read-back of each block");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_run_max_blocks, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroRunMaxBlocks, "most blocks zeroed in one background run");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_run_max_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroRunMaxBytes, "most bytes zeroed in one background run");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_run_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroRunMaxUs, "longest background run in microseconds, with allocation, eviction and lock waits");
 static bool gFbSysctl = false;
 static void nvrmfbInstallSysctl(void)
 {
@@ -5534,6 +5541,12 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_pool_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_max_slots);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_max_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_runs);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_zeroed_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_zero_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_run_max_blocks);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_run_max_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_run_max_us);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
@@ -5565,6 +5578,26 @@ static inline void prezeroUpdateMax(SInt64 *slot, SInt64 val)
     SInt64 cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
     while (val > cur && !__atomic_compare_exchange_n(slot, &cur, val, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
+}
+
+struct NVPrezeroRun {
+    uint64_t beginAbs, zeroAbs;
+    NvU64 bytes;
+    unsigned blocks;
+};
+
+static void prezeroRunFinish(const NVPrezeroRun &run, uint64_t endAbs)
+{
+    if (!run.blocks) return;
+    uint64_t zeroNs = 0, runNs = 0;
+    absolutetime_to_nanoseconds(run.zeroAbs, &zeroNs);
+    absolutetime_to_nanoseconds(endAbs - run.beginAbs, &runNs);
+    OSAddAtomic64(1, &gPrezeroRuns);
+    OSAddAtomic64((SInt64)run.bytes, &gPrezeroZeroedBytes);
+    OSAddAtomic64((SInt64)(zeroNs / 1000), &gPrezeroZeroUs);
+    prezeroUpdateMax(&gPrezeroRunMaxBlocks, (SInt64)run.blocks);
+    prezeroUpdateMax(&gPrezeroRunMaxBytes, (SInt64)run.bytes);
+    prezeroUpdateMax(&gPrezeroRunMaxUs, (SInt64)(runNs / 1000));
 }
 
 bool NVRMNVDAFramebuffer::prezeroIsHotSizeLocked(NvU64 sz) const
@@ -5786,6 +5819,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
 
     const unsigned maxSlots = me->prezeroMaxSlots();
     const NvU64 maxBytes = me->prezeroMaxBytes();
+    NVPrezeroRun run = {mach_absolute_time(), 0, 0, 0};
     unsigned evictAttempts = 0;
     bool havePlan = true;
     bool blockedRecorded = needEvict;
@@ -5879,10 +5913,14 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
             if (!ok) break;
         }
 
+        const uint64_t zeroBegin = mach_absolute_time();
         nvu_zero_wide(kva, (size_t)allocSize);
         volatile NvU64 *q = (volatile NvU64 *)kva;
         q[0] = 0x5A5AA5A5C0FFEE01ull;
         const NvU64 back = q[0];
+        run.zeroAbs += mach_absolute_time() - zeroBegin;
+        run.bytes += allocSize;
+        run.blocks++;
         q[0] = 0;
         const bool live = (back == 0x5A5AA5A5C0FFEE01ull);
 
@@ -5911,6 +5949,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
             break;
         }
     }
+    prezeroRunFinish(run, mach_absolute_time());
 
     IOLockLock(me->fPrezeroLock);
     me->fPrezeroWorking = false;
