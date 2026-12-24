@@ -59,7 +59,7 @@ link_tools() {
 }
 
 use_rust() {
-  rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-apple-darwin
+  rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools --target x86_64-apple-darwin
   export RUSTUP_TOOLCHAIN=$RUST_VERSION
 }
 

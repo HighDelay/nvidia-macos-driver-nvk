@@ -70,6 +70,7 @@ jobs:
             ~/nvk-release/**/*.log
             ~/nvk-release/**/*.err
             ~/nvk-release/**/meson-logs/*.txt
+            !~/nvk-release/**/mesa/src/**
           retention-days: 7
 
   package:
