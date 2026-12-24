@@ -4,6 +4,7 @@
 Usage: python3 tools/test_gl_translation.py /path/to/libnvmtl_translate.dylib
        --spirv-val /path/to/spirv-val --spirv-as /path/to/spirv-as
 The validator must support Vulkan 1.2 and --scalar-block-layout.
+The library must be a debug build or have the diag-dump feature: release builds leave out the retry dump this test reads.
 """
 import argparse
 import ctypes

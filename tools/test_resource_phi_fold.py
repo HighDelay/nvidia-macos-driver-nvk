@@ -18,9 +18,14 @@ candidates = [args.deps] if args.deps else [
     ROOT / 'out/translator/x86_64-apple-darwin/release/deps',
     ROOT / 'out/translator-wrapper-tests/x86_64-apple-darwin/release/deps',
 ]
-library = next((p for d in candidates for p in sorted(d.glob('libspirv-*.rlib'))), None)
+def rlibs(deps, name):
+    return [*sorted(deps.glob(name)), *sorted(deps.parent.glob('build/*/*/out/' + name))]
+
+
+library = next((p for d in candidates for p in rlibs(d, 'libspirv-*.rlib')), None)
 if not library:
     raise SystemExit('Build the translator first; its spirv dependency is needed by this test.')
+search = sorted({p.parent for d in candidates for p in rlibs(d, '*.rlib')})
 source = ROOT / 'translator/translator/src'
 modules = ''.join('#[path=' + json.dumps(str(source / filename)) + '] mod ' + name + ';\n'
                   for name, filename in [('fxhash', 'fxhash.rs'), ('float16', 'float16.rs'), ('spirv_operand', 'spirv_operand.rs'),
@@ -38,6 +43,6 @@ with tempfile.TemporaryDirectory() as directory:
     path = pathlib.Path(directory)
     (path / 'check.rs').write_text(code)
     subprocess.run(['rustc', '--edition=2021', '--test', '-O', str(path / 'check.rs'),
-                    '--extern', 'spirv=' + str(library), '-L', 'dependency=' + str(library.parent),
+                    '--extern', 'spirv=' + str(library), *(f'-Ldependency={folder}' for folder in search),
                     '-o', str(path / 'check')], check=True)
     subprocess.run([str(path / 'check'), 'resource_phi_fold'], check=True)
