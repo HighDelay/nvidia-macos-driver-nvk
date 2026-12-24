@@ -62,8 +62,9 @@ link_tools() {
 }
 
 use_rust() {
-  rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools --target x86_64-apple-darwin
+  rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools --component rustfmt --target x86_64-apple-darwin
   export RUSTUP_TOOLCHAIN=$RUST_VERSION
+  mkdir -p "$(rustc --print target-libdir --target x86_64-apple-darwin)/self-contained"
 }
 
 system_zlib_pkgconfig() {
