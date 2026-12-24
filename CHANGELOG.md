@@ -1,5 +1,7 @@
-## Fork changes after 3.4.1-nvk (unreleased)
+## Fork changes after 3.4.1 (3.4.2-nvk)
 
+- GitHub Actions can build, stage and check the complete release package, so a release no longer needs a local Mac
+  ([Release builds in CI](DEVELOPING.md#release-builds-in-ci)).
 - NVRMFB counts the work of each background VRAM pre-zero run: `debug.nvrmfb_vram_prezero_runs`, `_zeroed_bytes`,
   `_zero_us`, `_run_max_blocks`, `_run_max_bytes` and `_run_max_us`. They are read-only and change no pool limit. For
   the I226-V network report raised by GeekAudio ([#89](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/89)).

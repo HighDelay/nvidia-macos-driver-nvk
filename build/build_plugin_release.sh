@@ -10,6 +10,7 @@ REV=${1:?git revision}; OUT=${2:?output directory}
 H=${NULLMOTH_BUILD_HOST:?set NULLMOTH_BUILD_HOST to the build Mac ssh host}
 BASE=${NULLMOTH_BUILD_ROOT:?set NULLMOTH_BUILD_ROOT to the build folder on that Mac}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
+[ "$H" != local ] || . "$HERE/build/local_host.sh"
 R=$BASE/build/plugin-release
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
