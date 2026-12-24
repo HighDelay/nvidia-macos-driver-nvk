@@ -53,6 +53,8 @@ link_tools() {
     [ -x "$CONDA_PREFIX/bin/$tool" ] || die "the tool environment has no $tool"
     ln -s "$CONDA_PREFIX/bin/$tool" "$dir/$tool"
   done
+  [ -x "$CONDA_PREFIX/bin/m4" ] || die "the tool environment has no m4"
+  export M4=$CONDA_PREFIX/bin/m4
 }
 
 system_zlib_pkgconfig() {
