@@ -128,7 +128,8 @@ The run keeps the archives with `SHA256SUMS` as `release-assets` and the logs an
 not create a release: download the assets, check them and attach those exact files to a draft. The runners have no NVIDIA
 GPU, so a passing run says nothing about booting, displays or rendering.
 
-For the next release, change `release.env`: the new version, the previous version and the digest of its driver archive.
+For the next release, change `release.env`: the new version, the previous version and the digests of its driver and ARM
+scripts archives. The signed ARM runtime is taken from that ARM archive and checked against `tools/arm-apps/source.json`.
 If the source of an inherited file changed, add its build to `build/ci/` first.
 
 `NULLMOTH_BUILD_HOST=local` makes the plugin, translator and codec build scripts run on the current Mac without SSH.
