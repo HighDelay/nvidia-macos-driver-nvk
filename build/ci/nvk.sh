@@ -21,7 +21,7 @@ export PKG_CONFIG_PATH=$WORK/sysroot/lib/pkgconfig:$CONDA_PREFIX/lib/pkgconfig:$
 BUILD=$WORK/nvk
 if ! bash "$ROOT/build/build_nvk.sh" "$WORK/mesa" "$WORK/nvidia-610" "$BUILD" 3.1; then
   for log in clc-native.setup.log clc-native.log setup.log build.log; do
-    [ ! -f "$BUILD/$log" ] || { echo "== $log"; grep -nE 'error|ERROR|FAILED' "$BUILD/$log" | head -40; tail -60 "$BUILD/$log"; }
+    [ ! -f "$BUILD/$log" ] || { echo "== $log"; grep -nE 'ERROR|FAILED|error:' "$BUILD/$log" | tail -40 || true; tail -60 "$BUILD/$log"; }
   done
   exit 1
 fi

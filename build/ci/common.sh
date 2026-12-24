@@ -47,12 +47,15 @@ fetch_vulkan_headers() {
 }
 
 link_tools() {
-  local dir=$1 tool
+  local dir=$1 tool program
   shift
   mkdir -p "$dir"
   for tool in "$@"; do
-    [ -x "$CONDA_PREFIX/bin/$tool" ] || die "the tool environment has no $tool"
-    ln -s "$CONDA_PREFIX/bin/$tool" "$dir/$tool"
+    program=$CONDA_PREFIX/bin/$tool
+    [ "$tool" != pkg-config ] || program=$program.bin
+    [ -x "$program" ] || die "the tool environment has no $tool"
+    printf '#!/bin/bash\nexec "%s" "$@"\n' "$program" > "$dir/$tool"
+    chmod +x "$dir/$tool"
   done
   [ -x "$CONDA_PREFIX/bin/m4" ] || die "the tool environment has no m4"
   export M4=$CONDA_PREFIX/bin/m4
