@@ -3,6 +3,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 WORK=${RELEASE_WORK:-$HOME/nvk-release}
 OUT=$WORK/out
 JOBS=$(sysctl -n hw.ncpu)
+RUST_VERSION=1.100.1
 export JOBS
 mkdir -p "$WORK" "$OUT"
 
@@ -55,6 +56,11 @@ link_tools() {
   done
   [ -x "$CONDA_PREFIX/bin/m4" ] || die "the tool environment has no m4"
   export M4=$CONDA_PREFIX/bin/m4
+}
+
+use_rust() {
+  rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-apple-darwin
+  export RUSTUP_TOOLCHAIN=$RUST_VERSION
 }
 
 system_zlib_pkgconfig() {

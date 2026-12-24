@@ -1,10 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
-RUST=1.100.1
-rustup toolchain install "$RUST" --profile minimal --target x86_64-apple-darwin
-export NULLMOTH_BUILD_HOST=local NULLMOTH_BUILD_ROOT=$WORK/root NULLMOTH_RUST_VERSION=$RUST
-NULLMOTH_RUST_BIN=$(dirname "$(rustup which --toolchain "$RUST" rustc)")
+use_rust
+export NULLMOTH_BUILD_HOST=local NULLMOTH_BUILD_ROOT=$WORK/root NULLMOTH_RUST_VERSION=$RUST_VERSION
+NULLMOTH_RUST_BIN=$(dirname "$(rustup which --toolchain "$RUST_VERSION" rustc)")
 export NULLMOTH_RUST_BIN ROOT OUT WORK
 mkdir -p "$NULLMOTH_BUILD_ROOT/build/gpu-src"
 fetch_mesa "$NULLMOTH_BUILD_ROOT/build/gpu-src/mesa"

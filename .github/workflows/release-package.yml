@@ -25,7 +25,7 @@ jobs:
       matrix:
         include:
           - { part: kernel, runner: macos-26-intel }
-          - { part: nvk, runner: macos-26, tools: build/ci/tools-nvk.yml }
+          - { part: nvk, runner: macos-26-intel, tools: build/ci/tools-nvk.yml }
           - { part: zink, runner: macos-26-intel, tools: build/ci/tools.yml }
           - { part: userland, runner: macos-26-intel, tools: build/ci/tools.yml }
           - { part: optional, runner: macos-26-intel }

@@ -19,5 +19,3 @@ dependencies:
   - libclc=22.1.8
   - llvm-spirv=22.1.6
   - libllvmspirv=22.1.6
-  - bindgen-cli=0.73.2
-  - cbindgen=0.29
