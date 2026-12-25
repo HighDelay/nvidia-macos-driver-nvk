@@ -10838,12 +10838,33 @@ static int nvmtl_surfin_run_staged(nvk_queue *q, const nvmtl_host_upload_item *i
         if (per_rc) per_rc[idxs[j]] = rc;
     return rc ? -1 : 0;
 }
+static size_t nvmtl_surfin_tail_row(const nvmtl_host_upload_item *it, void **base,
+                                      size_t *span, size_t *offset)
+{
+    const nvk_image *img = it->img;
+    const size_t bpp = img->bpp, row = it->row_bytes;
+    if ((bpp != 4 && bpp != 8) || !img->w || img->w > (64u << 10) / bpp ||
+        img->h < 2 || img->h > INT32_MAX || img->mips != 1 || img->layers > 1 ||
+        img->samples > 1 || img->bw > 1 || img->bh > 1 || row < g_host_align) return 0;
+    const size_t tight = (size_t)img->w * bpp;
+    if (row < tight || it->bytes < tight || img->h - 1 > (it->bytes - tight) / row) return 0;
+    void *start = it->base;
+    size_t bytes = it->bytes, at = 0;
+    if (nvmtl_host_page_span(&start, &bytes, bpp, row, img->w, img->h - 1, &at)) return 0;
+    if ((size_t)(img->h - 1) * row + tight <= bytes - at) return 0;
+    *base = start;
+    *span = bytes;
+    *offset = at;
+    return tight;
+}
+
 static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *items,
-                                 const unsigned *idxs, unsigned n, int *per_rc, unsigned *submitted_out)
+                                 const unsigned *idxs, unsigned n, int *per_rc, unsigned *submitted_out,
+                                 bool split_tail)
 {
     nvk_buffer tmps[64];
     nvk_buffer *hps[64];
-    size_t ats[64];
+    size_t ats[64], tail_sizes[64] = {0}, tail_offsets[64], total = 0;
     unsigned valid[64];
     unsigned nvalid = 0;
     for (unsigned j = 0; j < n; j++) {
@@ -10855,14 +10876,37 @@ static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *ite
         void *base = items[k].base;
         size_t bytes = items[k].bytes;
         size_t at = 0;
-        if (img->bw > 1 || img->bh > 1 || nvmtl_host_page_span(&base, &bytes, bpp, items[k].row_bytes, img->w, img->h, &at)) continue;
+        if (img->bw > 1 || img->bh > 1) continue;
+        if (nvmtl_host_page_span(&base, &bytes, bpp, items[k].row_bytes, img->w, img->h, &at)) {
+            if (!split_tail || nvmtl_copy_aspect(img) != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+            tail_sizes[j] = nvmtl_surfin_tail_row(&items[k], &base, &bytes, &at);
+            if (!tail_sizes[j]) continue;
+        }
         nvmtl_vk_image_upload_barrier(img);
         nvk_buffer *hp = nvmtl_host_pages(items[k].cache, base, bytes, &tmps[j]);
         if (!hp) continue;
         hps[j] = hp; ats[j] = at;
+        tail_offsets[j] = total;
+        total += (tail_sizes[j] + 15u) & ~(size_t)15u;
         valid[nvalid++] = j;
+    }
+    nvmtl_upstage *stage = total ? nvmtl_upstage_get(total) : NULL;
+    unsigned ready = 0;
+    for (unsigned m = 0; m < nvalid; m++) {
+        const unsigned j = valid[m], k = idxs[j];
+        if (tail_sizes[j]) {
+            if (!stage || !stage->buf.map) {
+                nvmtl_host_pages_done(items[k].cache, hps[j]);
+                continue;
+            }
+            const size_t last = (size_t)(items[k].img->h - 1) * items[k].row_bytes;
+            nvmtl_copy_from_surface((uint8_t *)stage->buf.map + tail_offsets[j],
+                                     (const uint8_t *)items[k].base + last, tail_sizes[j]);
+        }
+        valid[ready++] = j;
         if (per_rc) per_rc[k] = 0;
     }
+    nvalid = ready;
     if (!nvalid) return 0;
     if (submitted_out) *submitted_out += nvalid;
     nvk_cmdbuf c;
@@ -10899,9 +10943,17 @@ static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *ite
         const unsigned j = valid[m], k = idxs[j];
         nvk_image *img = items[k].img;
         const size_t bpp = img->bpp ? img->bpp : 4;
+        const uint32_t rows = img->h - (tail_sizes[j] ? 1u : 0u);
         VkBufferImageCopy bic = { (VkDeviceSize)ats[j], (uint32_t)(items[k].row_bytes / bpp), 0,
-                                  { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+                                  { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, rows, 1 } };
         pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hps[j]->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        if (tail_sizes[j]) {
+            bic.bufferOffset = tail_offsets[j];
+            bic.bufferRowLength = 0;
+            bic.imageOffset.y = (int32_t)rows;
+            bic.imageExtent.height = 1;
+            pvkCmdCopyBufferToImage(c.cb, (VkBuffer)stage->buf.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        }
     }
     pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                           0, 0, NULL, 0, NULL, nvalid, toRead);
@@ -10971,7 +11023,9 @@ int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *
         }
     }
     if (nhost) {
-        const int hr = nvmtl_surfin_run_host(q, items, h_idx, nhost, per_rc, &submitted);
+        const char *name = getprogname();
+        const bool split_tail = stage_on && name && !strcmp(name, "WindowServer");
+        const int hr = nvmtl_surfin_run_host(q, items, h_idx, nhost, per_rc, &submitted, split_tail);
         if (hr && !overall_rc) overall_rc = hr;
     }
     // Serialize any duplicate VkImage targets strictly in input order.
@@ -10987,7 +11041,7 @@ int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *
                 continue;
             }
         }
-        const int hr = nvmtl_surfin_run_host(q, items, &k, 1, per_rc, &submitted);
+        const int hr = nvmtl_surfin_run_host(q, items, &k, 1, per_rc, &submitted, false);
         if (hr && !overall_rc) overall_rc = hr;
     }
     return submitted ? overall_rc : -1;
