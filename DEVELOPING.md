@@ -133,11 +133,13 @@ The run keeps the archives with `SHA256SUMS` as `release-assets` and the logs an
 not create a release: download the assets, check them and attach those exact files to a draft. The runners have no NVIDIA
 GPU, so a passing run says nothing about booting, displays or rendering.
 
-After the draft is reviewed and its commit is merged into `main`, start
-[Publish release](.github/workflows/publish-release.yml) with the tag and `preview` or `latest`. It checks the draft's
+After the draft is reviewed and its commit is merged into `main`, push the tag and start
+[Publish release](.github/workflows/publish-release.yml) with `preview` or `latest`. The tag comes first because GitHub
+does not let a workflow tag a commit whose workflow files differ from `main`. The workflow checks the draft's
 archives against `SHA256SUMS`, publishes the same files and notes from the GitHub Actions account and removes the draft:
 
 ```sh
+git tag -a v<version>-nvk -m "v<version>-nvk" <commit of the draft> && git push origin v<version>-nvk
 gh workflow run publish-release.yml -f tag=v<version>-nvk -f channel=preview
 ```
 

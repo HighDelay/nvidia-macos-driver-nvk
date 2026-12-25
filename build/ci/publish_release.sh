@@ -30,6 +30,8 @@ case $(gh api "$API/compare/main...$COMMIT" --jq .status) in
   behind|identical) ;;
   *) die "commit $COMMIT is not in main" ;;
 esac
+TAGGED=$(gh api "$API/commits/$TAG" --jq .sha) || die "push the tag first: git tag -a $TAG -m $TAG $COMMIT && git push origin $TAG"
+[ "$TAGGED" = "$COMMIT" ] || die "$TAG does not point to the draft's commit $COMMIT"
 
 jq -r '.assets[] | "\(.id) \(.name)"' "$WORK/draft.json" > "$WORK/list"
 while read -r id name; do
@@ -42,8 +44,9 @@ diff <(awk '{print $2}' "$WORK/assets/SHA256SUMS" | sort) <(cd "$WORK/assets" &&
   || die "SHA256SUMS does not cover exactly the uploaded archives"
 
 jq --argjson prerelease "$PRERELEASE" \
-  '{tag_name, target_commitish, name, body, draft: true, prerelease: $prerelease}' "$WORK/draft.json" > "$WORK/new.json"
-NEW=$(gh api -X POST "$API/releases" --input "$WORK/new.json" --jq .id)
+  '{tag_name, name, body, draft: true, prerelease: $prerelease}' "$WORK/draft.json" > "$WORK/new.json"
+CREATED=$(gh api -X POST "$API/releases" --input "$WORK/new.json" --jq .id) || die "the release could not be created"
+NEW=$CREATED
 while read -r _ name; do
   digest=$(gh api -X POST -H 'Content-Type: application/octet-stream' --input "$WORK/assets/$name" \
     "https://uploads.github.com/$API/releases/$NEW/assets?name=$name" --jq .digest)
@@ -54,5 +57,4 @@ done < "$WORK/list"
 gh api -X PATCH "$API/releases/$NEW" -F draft=false -F prerelease="$PRERELEASE" -f make_latest="$LATEST" \
   --jq '"published by \(.author.login): \(.html_url)"' | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 NEW=
-[ "$(gh api "$API/commits/$TAG" --jq .sha)" = "$COMMIT" ] || die "$TAG does not point to $COMMIT"
 gh api -X DELETE "$API/releases/$OLD"
