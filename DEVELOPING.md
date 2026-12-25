@@ -113,6 +113,40 @@ LLVM C exports, weak binding records, signatures, and zstd identity before
 sealing the Metal bundle. Run `tools/test_air_runtime.py` with `AIR_RUNTIME`
 set to the rebuilt dylib to exercise both LLVM load orders.
 
+### Release builds in CI
+
+The [Release package](.github/workflows/release-package.yml) workflow builds the release set by
+[`build/ci/release.env`](build/ci/release.env). It only runs when it is started by hand: Actions → Release package →
+Run workflow, then choose the branch. From a terminal:
+
+```sh
+gh workflow run release-package.yml --ref release/<version>
+```
+
+1. Five jobs build the kexts, NVK, Zink, the Metal plugin with its translator, and the optional components.
+2. `build/prepare_release_base.py` takes the previous public release, checks its digest, and sets the new version and
+   renderer. `build/stage_package.py` and `build/package_zink.py` then add the new binaries. Files whose sources did not
+   change are kept from the previous release, and `build/ci/verify_package.py` checks that they are identical.
+3. The kexts are linked into an isolated auxiliary collection on macOS 15 and 26.
+
+The run keeps the archives with `SHA256SUMS` as `release-assets` and the logs and identities as `build-records`. It does
+not create a release: download the assets, check them and attach those exact files to a draft. The runners have no NVIDIA
+GPU, so a passing run says nothing about booting, displays or rendering.
+
+After the draft is reviewed and its commit is merged into `main`, start
+[Publish release](.github/workflows/publish-release.yml) with the tag and `preview` or `latest`. It checks the draft's
+archives against `SHA256SUMS`, publishes the same files and notes from the GitHub Actions account and removes the draft:
+
+```sh
+gh workflow run publish-release.yml -f tag=v<version>-nvk -f channel=preview
+```
+
+For the next release, change `release.env`: the new version, the previous version and the digests of its driver and ARM
+scripts archives. The signed ARM runtime is taken from that ARM archive and checked against `tools/arm-apps/source.json`.
+If the source of an inherited file changed, add its build to `build/ci/` first.
+
+`NULLMOTH_BUILD_HOST=local` makes the plugin, translator and codec build scripts run on the current Mac without SSH.
+
 ## Testing on real hardware
 
 - A bad kernel driver stops the Mac from starting. Before you install a build of your own, make sure you can get
