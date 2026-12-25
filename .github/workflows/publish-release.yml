@@ -1,0 +1,42 @@
+name: Publish release
+
+run-name: Publish ${{ inputs.tag }} (${{ inputs.channel }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the reviewed draft, such as v3.4.2-nvk
+        required: true
+        type: string
+      channel:
+        description: Publish as a preview or as the latest release
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - latest
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+
+jobs:
+  publish:
+    name: Publish the reviewed draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the publishing script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the draft and publish it from the Actions account
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
+        run: bash build/ci/publish_release.sh

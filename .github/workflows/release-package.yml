@@ -1,9 +1,6 @@
 name: Release package
 
 on:
-  push:
-    branches:
-      - 'release/**'
   workflow_dispatch:
 
 permissions:
