@@ -74,6 +74,7 @@ static bool nvAccelLateRegistrationRequested()
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm_copy_present.h"
+#include "nvrm_vrr_present.h"
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
@@ -1599,6 +1600,83 @@ static int nvAccelFramebufferKmsHead(IOService *fb)
     OSNumber *head = fb ? OSDynamicCast(OSNumber, fb->getProperty("NVRMKMSHead")) : nullptr;
     return head && head->unsigned64BitValue() < 32 ? (int)head->unsigned64BitValue() : -1;
 }
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL)
+extern "C" {
+extern const int version_major;
+void _ZN18IOAccelDisplayPipe18reportVRRStampInfoEP34IOAccelDisplayPipeVRRTimeStampInfo(void *pipe, const NVRMVrrStamp *stamp);
+}
+enum { kTxnTimestamp = 0x40, kTxnDirty = 0x48, kTxnMinExtension = 0x128, kTxnMaxExtension = 0x130,
+       kPipeStampBuffer = 0x2b8, kPipeStampClient = 0x2c0, kPipeStampSource = 0x2c8 };
+static const uint64_t kTxnHasTimestamp = 1ull << 8, kTxnHasExtension = 1ull << 16;
+static SInt64 gVrrFrames, gVrrVariable, gVrrMinExt, gVrrMaxExt, gVrrTimed, gVrrLeadUs, gVrrLeadMaxUs, gVrrReports, gVrrClient;
+static int gVrrHold = 0;
+static IOLock *gVrrLock;
+static NVDisplayPipe *gVrrPipe[kNvMaxFB];
+static inline uint64_t nvVrrField(const void *object, unsigned offset)
+{
+    return *reinterpret_cast<const volatile uint64_t *>(static_cast<const uint8_t *>(object) + offset);
+}
+static void nvAccelVrrReport(unsigned head, const NVRMVrrStamp *stamp)
+{
+    if (head >= kNvMaxFB || !stamp || !gVrrLock) return;
+    IOLockLock(gVrrLock);
+    NVDisplayPipe *pipe = gVrrPipe[head];
+    if (pipe) pipe->retain();
+    IOLockUnlock(gVrrLock);
+    if (!pipe) return;
+    const bool client = nvVrrField(pipe, kPipeStampClient) != 0;
+    gVrrClient = client;
+    if (client && nvVrrField(pipe, kPipeStampBuffer) && nvVrrField(pipe, kPipeStampSource)) {
+        _ZN18IOAccelDisplayPipe18reportVRRStampInfoEP34IOAccelDisplayPipeVRRTimeStampInfo(pipe, stamp);
+        OSAddAtomic64(1, &gVrrReports);
+    }
+    pipe->release();
+}
+static void nvAccelVrrFrame(NVDisplayPipe *pipe, IOService *fb, unsigned head, const IOAccelDisplayPipeTransaction2 *txn)
+{
+    static const OSSymbol *fn;
+    if (version_major != 25 || head >= kNvMaxFB || !fb->metaCast("NVRMNVDAFramebuffer")) return;
+    if (!gVrrLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gVrrLock)) IOLockFree(l); }
+    if (!fn) {
+        const OSSymbol *f = OSSymbol::withCStringNoCopy(NVRM_VRR_FN);
+        if (f && !OSCompareAndSwapPtr(nullptr, (void *)f, (void *volatile *)&fn)) f->release();
+    }
+    if (!gVrrLock || !fn) return;
+    const uint64_t dirty = nvVrrField(txn, kTxnDirty);
+    NVRMVrrFrame frame = {NVRM_VRR_ABI_VERSION, head, (dirty & kTxnHasExtension) != 0, 0, 0, nvAccelVrrReport, false};
+    if (frame.hasExtension) {
+        frame.minExtension = nvVrrField(txn, kTxnMinExtension);
+        frame.maxExtension = nvVrrField(txn, kTxnMaxExtension);
+        gVrrMinExt = (SInt64)frame.minExtension; gVrrMaxExt = (SInt64)frame.maxExtension;
+        OSAddAtomic64(1, &gVrrFrames);
+        if (frame.maxExtension) OSAddAtomic64(1, &gVrrVariable);
+    }
+    IOLockLock(gVrrLock);
+    NVDisplayPipe *old = gVrrPipe[head];
+    if (old != pipe) { pipe->retain(); gVrrPipe[head] = pipe; }
+    IOLockUnlock(gVrrLock);
+    if (old && old != pipe) old->release();
+    (void)fb->callPlatformFunction(fn, false, &frame, nullptr, nullptr, nullptr);
+
+    if (!(dirty & kTxnHasTimestamp)) return;
+    const uint64_t target = nvVrrField(txn, kTxnTimestamp), now = mach_absolute_time();
+    if (!target) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(target > now ? target - now : now - target, &ns);
+    const SInt64 lead = target > now ? (SInt64)(ns / 1000) : -(SInt64)(ns / 1000);
+    gVrrLeadUs = lead;
+    if (lead > gVrrLeadMaxUs) gVrrLeadMaxUs = lead;
+    OSAddAtomic64(1, &gVrrTimed);
+    if (!gVrrHold || !frame.variable || lead <= 0) return;
+    uint64_t end = 0;
+    clock_interval_to_deadline(lead < 21000 ? (uint32_t)lead : 21000u, kMicrosecondScale, &end);
+    IOLockLock(gVrrLock);
+    while (mach_absolute_time() < end)
+        if (IOLockSleepDeadline(gVrrLock, (event_t)&gVrrHold, end, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+    IOLockUnlock(gVrrLock);
+}
+#endif
+
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1617,6 +1695,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL)
+    nvAccelVrrFrame(this, fb, head, txn);
+#endif
     // Keep the entry writer for copies that may page off. The private VRAM route can
     // resolve a publication made during the wait before selecting its backing.
     const bool traceCopy = nvAccelFrameTraceEnabled() && fb->metaCast("NVRMNVDAFramebuffer");
@@ -1914,6 +1995,18 @@ SYSCTL_PROC(_debug, OID_AUTO, nvaccelfb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCK
             "register the NVIDIA framebuffer with the accelerator display machine (1 = found_framebuffer, 2 = family sweep)");
 #define NVACCEL_CNT(nm, var, desc) SYSCTL_QUAD(_debug, OID_AUTO, nm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&var, desc)
 NVACCEL_CNT(nvaccel_vm_alloc,         gCntVmAlloc,        "NVVidMemory::allocPhysical successes");
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL)
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vrr_hold, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrHold, 0, "1 = a variable-refresh frame that arrives early waits for WindowServer's time (at most 21 ms), 0 = present at once (default)");
+NVACCEL_CNT(nvaccel_vrr_frames,       gVrrFrames,         "transactions that carried a blanking extension");
+NVACCEL_CNT(nvaccel_vrr_variable,     gVrrVariable,       "of those, the ones that allow a longer blank");
+NVACCEL_CNT(nvaccel_vrr_min,          gVrrMinExt,         "last minimum blanking extension, lines");
+NVACCEL_CNT(nvaccel_vrr_max,          gVrrMaxExt,         "last maximum blanking extension, lines");
+NVACCEL_CNT(nvaccel_vrr_timed,        gVrrTimed,          "transactions that carried a target time");
+NVACCEL_CNT(nvaccel_vrr_lead_us,      gVrrLeadUs,         "last target time minus arrival, microseconds (negative: already past)");
+NVACCEL_CNT(nvaccel_vrr_lead_max_us,  gVrrLeadMaxUs,      "longest of them");
+NVACCEL_CNT(nvaccel_vrr_reports,      gVrrReports,        "frame times reported to WindowServer");
+NVACCEL_CNT(nvaccel_vrr_client,       gVrrClient,         "1 = WindowServer listens for frame times");
+#endif
 NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted to NVVidMemory");
 NVACCEL_CNT(nvaccel_vm_dealloc,       gCntVmDealloc,      "NVVidMemory::deallocPhysical calls with a handle");
 NVACCEL_CNT(nvaccel_vm_dealloc_bytes, gCntVmDeallocBytes, "bytes of VRAM given back by NVVidMemory");
@@ -2783,6 +2876,18 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_empty);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_res);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_surf);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r);
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL)
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_hold);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_frames);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_variable);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_min);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_max);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_timed);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_lead_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_lead_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_reports);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vrr_client);
+#endif
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
