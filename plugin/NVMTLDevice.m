@@ -1694,8 +1694,17 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     t->_stex = t->_i.storage == 1;
     t->_rbSwap = rbSwap;
     t->_usage = d.usage;
-    if (wantStex && !t->_stex) { static unsigned long lost; lost++;
-        if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, lost); }
+    if (wantStex && !t->_stex) {
+        if (nvmtl_vk_srgb_format(t->_i.fmt) && (t->_i.mtl_type == 2 || t->_i.mtl_type == 3)) {
+            static _Atomic unsigned announced;
+            if (!atomic_load_explicit(&announced, memory_order_relaxed) && !atomic_exchange(&announced, 1))
+                nvlog("sRGB storage: compute writes resolve through linear RGBA16F at dispatch");
+        } else {
+            static _Atomic unsigned long count;
+            const unsigned long n = atomic_fetch_add(&count, 1) + 1;
+            if (!(n & (n - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, n);
+        }
+    }
     nvmtl_texture_desc_swizzle(t, d);
     nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
 
