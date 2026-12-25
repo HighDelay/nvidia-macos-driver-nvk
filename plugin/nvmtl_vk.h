@@ -78,6 +78,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t db_dyn;   /* the depth bounds test and its range are dynamic state of this pipeline (depth attachment + depthBounds feature) */
     uint32_t view_mask;   /* multiview: the views this pipeline's render pass runs (vertex amplification), 0 for an ordinary pass */
     uint8_t layout_shared, compute_no_set1;
+    uint64_t compute_storage_slots[2];
 } nvk_pipeline;
 static inline int nvmtl_compute_has_storage_bias(const nvk_pipeline *p)
 {
@@ -661,6 +662,7 @@ int  nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *
 int  nvmtl_vk_cmd_copy_image_sub(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 /* Level 0, layer 0, colour: copies with format conversion (an sRGB side is decoded on read and encoded on write). */
 int  nvmtl_vk_cmd_blit_image_2d(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst, uint32_t w, uint32_t h);
+int  nvmtl_vk_cmd_blit_storage_twin(nvk_cmdbuf *c, nvk_image *image, uint32_t level, uint32_t slice, nvk_image *twin, int writeback);
 /* 1 when the VkFormat is an 8-bit sRGB colour format. */
 int  nvmtl_vk_srgb_format(uint32_t fmt);
 int  nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz, nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t depth);

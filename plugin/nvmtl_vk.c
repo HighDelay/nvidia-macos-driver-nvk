@@ -2535,7 +2535,7 @@ static int nvmtl_vk_view_guard(const nvk_image *img, uint32_t vkfmt, int a8, VkI
                                              | ((img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && nvmtl_fbfetch_on() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0)) };
     return 1;
 }
-static uint32_t nvmtl_spirv_stex_hi(const void *p, size_t n)
+static uint32_t nvmtl_spirv_stex_hi(const void *p, size_t n, uint64_t *slots)
 {
     enum { STEX0 = 480, NSTEX = 128 };
     const uint32_t *w = (const uint32_t *)p; size_t nw = n / 4; uint32_t hi = 0;
@@ -2545,7 +2545,11 @@ static uint32_t nvmtl_spirv_stex_hi(const void *p, size_t n)
         if (!wc || i + wc > nw) break;
         if (op == 71 && wc == 4 && w[i + 2] == 33) {
             uint32_t b = w[i + 3];
-            if (b >= STEX0 && b < STEX0 + NSTEX && b - STEX0 + 1 > hi) hi = b - STEX0 + 1;
+            if (b >= STEX0 && b < STEX0 + NSTEX) {
+                uint32_t index = b - STEX0;
+                if (index + 1 > hi) hi = index + 1;
+                if (slots) slots[index >> 6] |= UINT64_C(1) << (index & 63);
+            }
         }
         i += wc;
     }
@@ -6730,7 +6734,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     out->has_stencil = rt->dfmt >= VK_FORMAT_S8_UINT && rt->dfmt <= VK_FORMAT_D32_SFLOAT_S8_UINT;
     out->view_mask = g_mv_views ? rt->view_mask : 0u;
     for (uint32_t i = 0; samples > 1 && i < rt->ncol; i++) if (rt->cfmt[i]) out->rmask |= 1u << i;
-    out->stex_hi[0] = nvmtl_spirv_stex_hi(vs, vn); out->stex_hi[1] = nvmtl_spirv_stex_hi(fs, fn);
+    out->stex_hi[0] = nvmtl_spirv_stex_hi(vs, vn, NULL); out->stex_hi[1] = nvmtl_spirv_stex_hi(fs, fn, NULL);
     if (!nvmtl_spirv_texel_mask(vs, vn, out->tbm[0]) || !nvmtl_spirv_texel_mask(fs, fn, out->tbm[1])) return -1;
     out->tbany = 0; for (int k = 0; k < 4; k++) out->tbany |= (out->tbm[0][k] | out->tbm[1][k]) != 0;
     (void)vkfmt;
@@ -7071,7 +7075,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
         atomic_fetch_add(&g_ag_guarded, 1);
     }
     if (!nvmtl_spirv_ok(cs, n, "compute module")) return -1;
-    out->stex_hi[0] = nvmtl_spirv_stex_hi(cs, n);
+    out->stex_hi[0] = nvmtl_spirv_stex_hi(cs, n, out->compute_storage_slots);
     if (!nvmtl_spirv_texel_mask(cs, n, out->tbm[0])) return -1;
     memset(out->tbm[1], 0, sizeof out->tbm[1]);
     out->tbany = (out->tbm[0][0] | out->tbm[0][1] | out->tbm[0][2] | out->tbm[0][3]) != 0;
@@ -14592,6 +14596,34 @@ int nvmtl_vk_cmd_blit_image_2d(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst, ui
                     (VkImage)dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_NEAREST);
     img_to(c, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    nvmtl_xfer_end(c);
+    return 0;
+}
+int nvmtl_vk_cmd_blit_storage_twin(nvk_cmdbuf *c, nvk_image *image, uint32_t level, uint32_t slice, nvk_image *twin, int writeback)
+{
+    if (!c || !c->cb || c->in_rp || !image || !twin || !image->img || !twin->img || image->img == twin->img ||
+        level >= 32 || level >= (image->mips ? image->mips : 1) || slice >= (image->layers ? image->layers : 1) ||
+        !twin->layers || twin->layers > (image->layers ? image->layers : 1) - slice || twin->mips != 1 ||
+        image->samples > 1 || twin->samples > 1 || image->mtl_type == 7 || twin->mtl_type == 7 ||
+        !nvmtl_vk_srgb_format(image->fmt) || twin->fmt != VK_FORMAT_R16G16B16A16_SFLOAT) return -1;
+    const uint32_t w = twin->w, h = twin->h;
+    if (!w || !h || w != ((image->w >> level) ?: 1u) || h != ((image->h >> level) ?: 1u)) return -1;
+    nvk_image *src = writeback ? twin : image, *dst = writeback ? image : twin;
+    VkImageSubresourceLayers base = { VK_IMAGE_ASPECT_COLOR_BIT, level, slice, twin->layers };
+    VkImageSubresourceLayers linear = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, twin->layers };
+    const VkImageBlit r = { writeback ? linear : base, { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } },
+                            writeback ? base : linear, { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } } };
+    nvmtl_xfer_lead(c);
+    img_to(c, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    img_to(c, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    pvkCmdBlitImage(c->cb, (VkImage)src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    (VkImage)dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_NEAREST);
+    img_to(c, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, writeback ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+           VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    img_to(c, twin, VK_IMAGE_LAYOUT_GENERAL, writeback ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT,
+           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     nvmtl_xfer_end(c);
     return 0;
 }

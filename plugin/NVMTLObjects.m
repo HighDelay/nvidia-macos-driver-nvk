@@ -2006,20 +2006,33 @@ uint64_t nvmtl_function_air_key(id f)
 }
 static void nvmtl_heap_register(NVMTLHeap *heap, id resource);
 static void nvmtl_use_heap(NVMTLCommandBuffer *cb, id<MTLHeap> heap);
+static inline BOOL nvmtl_twin_writable(__unsafe_unretained NVMTLTexture *t) {
+    return nvmtl_texture_usage_writable(t->_usage) ||
+        (t->_viewParent && t->_parent && !t->_parent->_usage && t->_fmt == t->_parent->_fmt &&
+         nvmtl_vk_srgb_format(t->_parent->_i.fmt));
+}
 // `writes`: the shader declares a storage binding there. A texture made with MTLTextureUsageUnknown (0) may be used
 // any way Metal allows - ImageIO makes its HDR output IOSurface textures that way and writes them.
 static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOOL writes) {
     if (!t) return NULL;
     if (writes || t->_stex) nvmtl_mips_written(t);
     if (t->_stex) return [t nvview];
-    const MTLTextureUsage usage = (MTLTextureUsage)t->_usage;   // not -usage, which answers ShaderRead for Unknown
-    if (!writes || !cb || cb->_c.in_rp || t->_parent || (usage && !(usage & MTLTextureUsageShaderWrite))) return NULL;
+    if (!writes || !cb || cb->_c.in_rp || !nvmtl_twin_writable(t)) return NULL;
     nvk_image *im = [t nvi];
+    if (!im || !im->img || !im->w || !im->h || im->bw > 1) return NULL;
+    const BOOL srgb = nvmtl_vk_srgb_format(im->fmt);
+    const uint32_t type = t->_parent ? t->_viewType : im->mtl_type;
+    const uint32_t layers = t->_parent ? t->_viewSlices : (im->layers ?: 1);
+    const uint32_t level = t->_baseLevel;
+    if (level >= 32 || level >= (im->mips ?: 1) || !layers || t->_baseSlice >= (im->layers ?: 1) ||
+        layers > (im->layers ?: 1) - t->_baseSlice) return NULL;
+    const uint32_t width = (im->w >> level) ?: 1u, height = (im->h >> level) ?: 1u;
+    if (t->_parent && (!srgb || t->_fmt != t->_parent->_fmt || (t->_hasSwz && !t->_swzView))) return NULL;
     // a multisampled attachment gets a storage twin only for a tile function (NVMTL_TILE_SHADING=1, shaderStorageImageMultisample)
-    const BOOL ms = im && (im->samples ? im->samples : 1) > 1;
+    const BOOL ms = im->samples > 1;
     const BOOL msOk = ms && im->mtl_type == 4 && nvmtl_tile_on() && nvmtl_vk_ms_storage_ok();
-    if (!im || !im->img || !im->w || !im->h || (im->mips ? im->mips : 1) > 1 || (im->layers ? im->layers : 1) > 1
-        || (ms ? !msOk : im->mtl_type != 2) || im->bw > 1) return NULL;
+    if (srgb ? (ms || (type != 2 && type != 3) || im->mtl_type == 7 || (type == 2 && layers != 1))
+             : (im->mips > 1 || layers != 1 || (ms ? !msOk : type != 2))) return NULL;
     // Created once per texture; two command buffers may encode the same texture on different threads at once.
     @synchronized (t) {
         if (!t->_stTwin.img) {
@@ -2028,9 +2041,9 @@ static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOO
             // An sRGB format cannot be a storage image in Vulkan at all. Its twin is half float, filled and written back by
             // blits that decode and encode sRGB, so a kernel writes linear values and the texture ends up sRGB-encoded,
             // as a write to an sRGB texture does on Apple GPUs (Blender's edit-mode overlay wrote RGBA8Unorm_sRGB).
-            const int srgb = nvmtl_vk_srgb_format(im->fmt);
-            int made = ms ? (srgb ? -1 : nvmtl_vk_image_create_ms_storage(im->w, im->h, im->fmt, im->bpp, im->samples, &t->_stTwin))
-                          : nvmtl_vk_image_create_typed(im->w, im->h, srgb ? 97u : im->fmt, srgb ? 8u : im->bpp, 0, 1, 1, 2, 1, &t->_stTwin);
+            int made = ms ? nvmtl_vk_image_create_ms_storage(im->w, im->h, im->fmt, im->bpp, im->samples, &t->_stTwin)
+                          : nvmtl_vk_image_create_typed(width, height, srgb ? VK_FORMAT_R16G16B16A16_SFLOAT : im->fmt,
+                                                       srgb ? 8u : im->bpp, 0, 1, 1, type, layers, &t->_stTwin);
             if (ms && !made) t->_stTwin.storage = 1;
             if (made || !t->_stTwin.storage) {
                 if (t->_stTwin.img) nvmtl_vk_image_destroy(&t->_stTwin);
@@ -2038,17 +2051,18 @@ static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOO
                 nvlog("storage twin: VkFormat %u %ux%u cannot be a storage image in optimal tiling either - shader writes to it are LOST", im->fmt, im->w, im->h);
                 return NULL;
             }
-            static int said; if (said++ < 4) nvlog("storage twin: %ux%u VkFormat %u%s is written through an optimal-tiled storage copy", im->w, im->h, im->fmt, t->_surf ? " (IOSurface)" : "");
+            static _Atomic unsigned said;
+            if (atomic_fetch_add(&said, 1) < 4) nvlog("storage twin: %ux%u x%u VkFormat %u%s -> %u, mip %u slice %u", width, height, layers, im->fmt, t->_surf ? " (IOSurface)" : "", t->_stTwin.fmt, level, t->_baseSlice);
         }
     }
     if (!cb->_stTwins) cb->_stTwins = [NSMutableSet new];
     if (![cb->_stTwins containsObject:t]) {
-        if (t->_stTwin.fmt != im->fmt ? nvmtl_vk_cmd_blit_image_2d(&cb->_c, im, &t->_stTwin, im->w, im->h)
+        if (t->_stTwin.fmt != im->fmt ? nvmtl_vk_cmd_blit_storage_twin(&cb->_c, im, level, t->_baseSlice, &t->_stTwin, 0)
                                       : nvmtl_vk_cmd_copy_image_sub(&cb->_c, im, 0, 0, 0, 0, &t->_stTwin, 0, 0, 0, 0, im->w, im->h)) return NULL;
         [cb->_stTwins addObject:t];
         nvmtl_retain_resource(cb, t);
     }
-    nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, &t->_stTwin, 1);
+    if (!srgb && nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, &t->_stTwin, 1)) return NULL;
     return t->_stTwin.view;
 }
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
@@ -2064,15 +2078,27 @@ static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index) {
     }
     return NO;
 }
-static void nvmtl_storage_twins_out(NVMTLCommandBuffer *cb) {
+static void nvmtl_storage_twins_out(NVMTLCommandBuffer *cb, BOOL executed) {
+    NSUInteger converted = 0;
     for (NVMTLTexture *t in cb->_stTwins) {
         nvk_image *im = [t nvi];
-        if (t->_stTwin.fmt != im->fmt ? nvmtl_vk_cmd_blit_image_2d(&cb->_c, &t->_stTwin, im, im->w, im->h)
-                                      : nvmtl_vk_cmd_copy_image_sub(&cb->_c, &t->_stTwin, 0, 0, 0, 0, im, 0, 0, 0, 0, im->w, im->h)) {
-            nvlog("storage twin: copy back to the %ux%u texture FAILED", im->w, im->h); continue; }
-        nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, &t->_stTwin, 1);
+        const BOOL srgb = t->_stTwin.fmt != im->fmt;
+        converted += srgb;
+        if (!executed) continue;
+        if (srgb ? nvmtl_vk_cmd_blit_storage_twin(&cb->_c, im, t->_baseLevel, t->_baseSlice, &t->_stTwin, 1)
+                 : nvmtl_vk_cmd_copy_image_sub(&cb->_c, &t->_stTwin, 0, 0, 0, 0, im, 0, 0, 0, 0, im->w, im->h)) {
+            nvlog("storage twin: copy back to the %ux%u texture FAILED", im->w, im->h);
+            if (srgb) [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                userInfo:@{NSLocalizedDescriptionKey: @"Could not store the converted sRGB compute texture"}]];
+            continue;
+        }
+        if (!srgb) nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, &t->_stTwin, 1);
         nvmtl_surf_dirty(cb, t);
     }
+    if (!converted) return;
+    if (converted == cb->_stTwins.count) [cb->_stTwins removeAllObjects];
+    else for (NVMTLTexture *t in cb->_stTwins.allObjects)
+        if (t->_stTwin.fmt != [t nvi]->fmt) [cb->_stTwins removeObject:t];
 }
 static int g_trace_lines;
 static int g_trace_bigonly, g_trace_mute;
@@ -8313,6 +8339,7 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     // usage wins. An indirect dispatch reaches them only through argument buffers, so nothing else moves them into the
     // layout a shader access needs; see nvmtlPrepareIndirectImages.
     NSMutableDictionary *_indirectImages;
+    NSMutableDictionary<NSNumber *, NVMTLTexture *> *_srgbBindings;
     NSData *_e78Key;
     NVMTLComputePipelineState *_e78VarFor, *_e78VarSel;
     NSUInteger _e78NDisp; BOOL _e78Concurrent, _e78Loose;
@@ -8884,6 +8911,21 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
     // The setter already retained the base state. Only a selected variant or
     // an internal convolution pipeline assigned directly needs another hold.
     if (selected != _ps || _nvcIn) nvmtl_retain_resource(_cb, selected);
+    if (_srgbBindings && selected->_p.stex_hi[0]) {
+        for (NSNumber *key in _srgbBindings) {
+            uint32_t slot = key.unsignedIntValue;
+            if (slot >= 128 || !(selected->_p.compute_storage_slots[slot >> 6] & (UINT64_C(1) << (slot & 63)))) continue;
+            NVMTLTexture *t = _srgbBindings[key];
+            void *view = nvmtl_storage_view_for(_cb, t, YES);
+            if (!view || nvmtl_hz_bind_storage(&_cb->_c, &t->_stTwin, nvmtl_hz_untracked_tex(t), NVMTL_SET_VERTEX, slot, view)) {
+                nvmtl_storage_twins_out(_cb, NO);
+                nvlog("sRGB storage: failed to bind compute slot %u, pixelFormat %lu", slot, (unsigned long)t->_fmt);
+                [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                    userInfo:@{NSLocalizedDescriptionKey: @"Could not prepare the sRGB compute texture"}]];
+                return nil;
+            }
+        }
+    }
     nvmtl_bind_embedded_enc(_cb, NVMTL_SET_VERTEX, _ps->_function, self);
     return selected;
 }
@@ -9060,6 +9102,13 @@ static void nvmtl_zprobe_drain(void) {
         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
         if (nt) _sassTextures[@(i)] = nt; else [_sassTextures removeObjectForKey:@(i)];
     }
+    if (_srgbBindings && _srgbBindings[@(i)]) {
+        [_srgbBindings removeObjectForKey:@(i)];
+        if (!nt) {
+            nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
+            nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
+        }
+    }
     if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
     nvmtl_mip_written(nt, 0);
     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
@@ -9077,7 +9126,15 @@ static void nvmtl_zprobe_drain(void) {
     if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, im, nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
     const int bind = nvmtl_hz_bind_texture(&_cb->_c, im, ut, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_sample_view(nt, im));
     if (bind) nvlog("compute setTexture: bind FAILED"); else frameBound = YES;
-    nvmtl_hz_bind_storage(&_cb->_c, im, ut, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_storage_view_for(_cb, nt, nt->_stex || nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i)));
+    if (i < 128 && !nt->_stex && nvmtl_twin_writable(nt) && nvmtl_vk_srgb_format(im->fmt) &&
+        (!nt->_parent || (nt->_fmt == nt->_parent->_fmt && (!nt->_hasSwz || nt->_swzView))) &&
+        (nt.textureType == MTLTextureType2D || nt.textureType == MTLTextureType2DArray)) {
+        if (!_srgbBindings) _srgbBindings = [NSMutableDictionary new];
+        _srgbBindings[@(i)] = nt;
+        nvmtl_hz_bind_storage(&_cb->_c, im, ut, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
+    } else {
+        nvmtl_hz_bind_storage(&_cb->_c, im, ut, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_storage_view_for(_cb, nt, nt->_stex || nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i)));
+    }
     }
     if (nvmtl_frame_trace_on() && i < NVMTL_NBUFAT) {
         _frameTextures[i] = frameBound ? nt : nil;
@@ -9173,7 +9230,7 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
-        if (ran) { if (ran > 0) { if (nvmtl_frame_trace_enabled()) nvmtl_frame_trace_compute_dispatch(self); if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb); } return; }
+        if (ran) { if (ran > 0) { if (nvmtl_frame_trace_enabled()) nvmtl_frame_trace_compute_dispatch(self); if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, YES); } return; }
     }
     if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) {
         _cb->_c.host_copy_untracked = 1;
@@ -9183,7 +9240,10 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
     uint32_t t[3] = { (uint32_t)(grid.width * tg.width), (uint32_t)(grid.height * tg.height), (uint32_t)(grid.depth * tg.depth) };
-    if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
+    if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) {
+        if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, NO);
+        return;
+    }
     nvmtl_zprobe_dispatch(_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, t, l);
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_);
         nvtrace("DISPATCH %s | threads %ux%ux%u tg %ux%ux%u", (_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL) ?: "-", t[0], t[1], t[2], l[0], l[1], l[2]);
@@ -9196,18 +9256,21 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
         dispatched = nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
     } else dispatched = 1;
     if (dispatched && nvmtl_frame_trace_enabled()) nvmtl_frame_trace_compute_dispatch(self);
-    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, dispatched != 0);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
-        if (ran) { if (ran > 0) { if (nvmtl_frame_trace_enabled()) nvmtl_frame_trace_compute_dispatch(self); if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb); } return; }
+        if (ran) { if (ran > 0) { if (nvmtl_frame_trace_enabled()) nvmtl_frame_trace_compute_dispatch(self); if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, YES); } return; }
     }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
     uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
-    if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
+    if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) {
+        if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, NO);
+        return;
+    }
     nvmtl_zprobe_dispatch(_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, t, l);
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_);
         nvtrace("DISPATCH %s | threads %ux%ux%u tg %ux%ux%u", (_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL) ?: "-", t[0], t[1], t[2], l[0], l[1], l[2]);
@@ -9220,7 +9283,7 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
         dispatched = nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
     } else dispatched = 1;
     if (dispatched && nvmtl_frame_trace_enabled()) nvmtl_frame_trace_compute_dispatch(self);
-    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, dispatched != 0);
 }
 - (void)setBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     if (i < NVMTL_NBUFAT && _baN[i]) { _baOff[i] = off; _baN[i] = 2; }
@@ -9367,7 +9430,7 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) {
         const NSUInteger i = r.location + k;
-        if (t[k]) [self setTexture:t[k] atIndex:i];
+        if (t[k] || (_srgbBindings && _srgbBindings[@(i)])) [self setTexture:t[k] atIndex:i];
         else if (nvmtl_frame_trace_on() && i < NVMTL_NBUFAT) { _frameTextures[i] = nil; _frameWriteTextures[i] = nil; }
     }
 }
@@ -9388,12 +9451,19 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("indirect dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
-    if (nvmtl_vk_tg_reject(l, NULL, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
+    if (nvmtl_vk_tg_reject(l, NULL, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) {
+        if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, NO);
+        return;
+    }
     [self nvmtlE78Barrier:YES];
-    if (![self nvmtlPrepareIndirectImages]) return;
+    if (![self nvmtlPrepareIndirectImages]) {
+        if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, NO);
+        return;
+    }
     nvmtl_compute_dispatch_diagnostics(_cb, selected->_function);
+    const uint32_t skipped = _cb->_c.skipped;
     nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
-    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, l[0] && l[1] && l[2] && !_cb->_c.nobind && skipped == _cb->_c.skipped);
 }
 // Before an indirect dispatch, every texture the encoder declared with useResource:usage: is brought in for this command
 // buffer and moved to the layout the access needs: GENERAL when it may be written as a storage image, read-only otherwise.
@@ -9455,7 +9525,7 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
     // this point, as in Apple's encoders. WAS: kept until dealloc, which MPS defers to the completion handler; by then
     // Espresso had recycled the objects they named and .cxx_destruct released freed memory (mediaanalysisd, issue #107).
     for (unsigned k = 0; k < NVMTL_NBUFAT; k++) { _baObj[k] = nil; _baN[k] = 0; }
-    _samplers = nil; _tgLen = nil; _e78Key = nil;
+    _samplers = nil; _tgLen = nil; _e78Key = nil; _srgbBindings = nil;
 }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
