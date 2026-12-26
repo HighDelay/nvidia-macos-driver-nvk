@@ -924,6 +924,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     uint64_t fFlipSubmitAbs = 0;
     unsigned fLatchLateLogs = 0;
     enum { kPriorDone = 0, kPriorLate = 1, kPriorStuck = 2 };
+    unsigned fLostFlips = 0;
+    bool lostFlipRecoverable(const char *why);
     uint64_t flipWaitUs();
     int priorFlipState();
     void publishFlipWait();
@@ -2815,6 +2817,7 @@ static int gFlipLatchDeferred = 0;
 // A flip still pending this long after its submit is a display that is not flipping (the head is faulted, as before).
 // Inside it, a pending flip is only late: the frame path skips one present and the mode-set path waits on.
 static const uint64_t kFlipStuckUs = 100000;
+static const unsigned kLostFlipLimit = 12;
 // What the compositor's presents did over a window of activity, one line per head, so a "windows stutter, cursor smooth"
 // report is decided by the log alone: flips per second against the panel rate, how many missed their vblank, how many
 // presents were skipped for a flip still on its way, and the longest completion wait. A window opens at the first
@@ -2899,12 +2902,23 @@ void NVRMNVDAFramebuffer::flipFaultLog(const char *why)
     FBLOG("presentation blocked: %s on head %u (%llu us since its submit; latch waits %d timeouts %d late %d max %d us)",
           why, fHead, (unsigned long long)(ns / 1000), gFlipLatchWaits, gFlipLatchTimeouts, gFlipLatchLate, gFlipLatchMaxUs);
 }
+bool NVRMNVDAFramebuffer::lostFlipRecoverable(const char *why)
+{
+    if (fLostFlips >= kLostFlipLimit) {
+        flipFaultLog(why);
+        fSubmissionFaulted = true;
+        return false;
+    }
+    ++fLostFlips;
+    FBLOG("%s on head %u: presenting again (%u of %u)", why, fHead, fLostFlips, kLostFlipLimit);
+    return true;
+}
 NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg,
                                             struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit, bool bootstrap,
                                             bool cursorOnly, bool frame, int hdrMode, bool deferLatch, bool waitForLatch, IOIndex modeDepth,
                                             const NVRMFrameTraceInfo *frameTrace)
 {
-    if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted || fHidden) return NV_FALSE;
+    if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || (fSubmissionFaulted && !cursorOnly) || fHidden) return NV_FALSE;
     if (fStandby && !fOwnsHead) return NV_FALSE;
     const bool surround = fSurActive || fSurBuilding;
     if (surround && cursorOnly) return NV_FALSE;
@@ -2962,9 +2976,10 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         int prior = priorFlipState();
         while (prior == kPriorLate && !frame) prior = priorFlipState();
         if (prior == kPriorStuck) {
-            flipFaultLog("prior completion unavailable");
-            fSubmissionFaulted = true; return NV_FALSE;
+            if (!lostFlipRecoverable("prior completion unavailable")) return NV_FALSE;
+            fSubmissionSeen = false;
         }
+        if (prior == kPriorDone) fLostFlips = 0;
         if (prior == kPriorLate) {
             OSIncrementAtomic((volatile SInt32 *)&gFlipLatchLate);
             if (frame && presentStatsNote(fHead, flipWaitUs(), false, false, true, 0)) PRESENT_STATS_LOG();
@@ -3120,6 +3135,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - submit0, &ns);
         if (ns / 1000 >= kFlipStuckUs) break;
     }
+    if (!waitForLatch && !surround) return lostFlipRecoverable("submitted completion unavailable") ? NV_TRUE : NV_FALSE;
     flipFaultLog("submitted completion unavailable");
     fSubmissionFaulted = true; return NV_FALSE;
 }
@@ -6967,10 +6983,7 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
             // these non-front slots. A late flip costs this present (the caller keeps the frame); a stuck one faults.
             const int prior = priorFlipState();
             if (prior != kPriorDone) {
-                if (prior == kPriorStuck) {
-                    flipFaultLog("prior completion unavailable (surface reuse)");
-                    fSubmissionFaulted = true;
-                }
+                if (prior == kPriorStuck && lostFlipRecoverable("prior completion unavailable (surface reuse)")) fSubmissionSeen = false;
                 if (prior == kPriorLate) OSIncrementAtomic((volatile SInt32 *)&gFlipLatchLate);
                 if (rcOut) *rcOut = prior == kPriorLate ? (int)NV_KMS_FLIP_RESULT_IN_PROGRESS : -1;
                 return false;
