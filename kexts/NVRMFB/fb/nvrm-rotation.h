@@ -8,7 +8,7 @@ enum { kNVRMSetTransform = 0x00000400u, kNVRMTransformShift = 16 };
 
 static inline bool nvrmRotationSupportedKernel(int major)
 {
-    return major == 25; // macOS Tahoe 26; later private layouts need validation.
+    return major == 24 || major == 25; // macOS 15 and 26; later private layouts need validation.
 }
 
 static inline bool nvrmRotationBits(unsigned degrees, uint32_t *bits)
