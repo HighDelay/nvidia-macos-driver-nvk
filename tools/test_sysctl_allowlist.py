@@ -18,7 +18,7 @@ SOURCES = ["kexts/NVRM/NVRM.cpp", "kexts/NVRM/os-xnu2.cpp", "kexts/NVRM/os-nvkms
            "kexts/NMIntelFB/intelfb.cpp"]
 # Writable sysctls: root-only (no CTLFLAG_ANYBODY), each a display or WindowServer-path switch support asks users to
 # set with sudo. Reviewed 2.6.6.
-WRITABLE = {"nvrmfb_vrr", "nvrmfb_vrr_pace", "nvrmfb_rgb10_swap", "nvaccel_vrr_hold",
+WRITABLE = {"nvrmfb_vrr", "nvrmfb_vrr_pace", "nvrmfb_vrr_steady", "nvrmfb_rgb10_swap", "nvaccel_vrr_hold",
             "nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
             "nvaccel_iop_async", "nvaccel_crc_head", "nvaccel_svdiag", "nvrmfb_agdc", "nvrmfb_vram_display_aware",
             "nvrmfb_vramtest", "nvrmfb_vramtest_mode", "nvrmfb_flip_latch", "nvrmfb_flip_lean", "nvrmfb_flip_interval",

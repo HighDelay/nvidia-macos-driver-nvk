@@ -11,7 +11,9 @@ accel = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
 for need in ['isEqualTo(NVRM_VRR_FN)', 'me->reportVrrFrame(me->fHwVblLast);', 'if (frame->hasExtension) fVrrAsked = frame->maxExtension;', 'blocked ? 0 : vrrModeExtension()',
              'me->fVrrOn ? me->vrrLongestPeriodAbs() : me->vblPeriodAbs()', 'static int gVrrPolicy = kNvrmVrrFollow;', 'static int gVrrPace = 0;', 'me->paceVrr();',
              'if (!vrrAllowed() || !OSCompareAndSwap(0, 1, &once)) return;', '        vrrBootDefaults();\n',
-             'if (!nvrmVrrListed(hz, vrrHdrRate(d))) d.verticalBlankingExtension = 0;']:
+             'if (!nvrmVrrListed(hz, vrrHdrRate(d))) d.verticalBlankingExtension = 0;',
+             'static int gVrrSteadyOnly = 1;', 'sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_steady);', 'nvrmVrrSteady(&fVrrSteady, nowNs, fixedNs, 1000000000ull / fVrrMinHz)',
+             '(steady || !__atomic_load_n(&gVrrSteadyOnly, __ATOMIC_RELAXED)) &&']:
     assert need in fb, 'NVRMFB: ' + need
 for need in ['version_major != 25', 'nvAccelVrrFrame(this, fb, head, txn);', 'static int gVrrHold = 0;',
              'nvVrrField(pipe, kPipeStampBuffer) && nvVrrField(pipe, kPipeStampSource)']:
@@ -31,8 +33,35 @@ assert body.index('nvAccelVrrFrame(this') < body.index('nvAccelIopFlip(fb'), 'th
 fixture = r'''
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include "nvrm_vrr_present.h"
+struct Run {
+    NVRMVrrSteady s = {}; unsigned long long now = 5000000000ull; int switches = 0;
+    void frames(double seconds, std::initializer_list<double> ms) {   // the gaps, over and over
+        for (double t = 0; t < seconds * 1000;) for (double g : ms) {
+            now += (unsigned long long)(g * 1e6); t += g;
+            const bool was = s.on; switches += nvrmVrrSteady(&s, now, 8333333, 20833333) != was;
+        }
+    }
+};
 int main() {
+    { Run r; r.frames(1.5, {13.3}); assert(!r.s.on); r.frames(1, {13.3}); assert(r.s.on);          // 75 fps, after two even seconds
+      r.frames(60, {12.1, 14.5, 13.3}); r.frames(0.03, {33}); assert(r.s.on && r.switches == 1);   // one dropped frame is no reason to stop
+      r.frames(0.2, {8.3, 33}); assert(!r.s.on);                                                    // uneven: the fixed rate again
+      r.frames(3, {13.3}); assert(r.s.on);
+      r.frames(0.5, {500}); assert(!r.s.on); }                                                      // a still screen ends it at the next frame
+    { Run r; r.frames(3, {16.7, 25}); assert(!r.s.on); }                                            // 48 fps, no faster than the slowest refresh
+    { Run r; r.frames(2.1, {16.7, 16.7, 16.7, 16.7, 16.7, 25}); assert(r.s.on); }                   // 55 fps, rounded up by the fixed rate
+    { Run r; r.frames(60, {16.7, 14.8, 18.9, 20.1}); assert(r.switches == 1); }                     // 57 fps with its usual jitter
+    for (double fps : {24., 30., 40.}) { Run r; r.frames(60, {1000 / fps}); assert(!r.s.on && !r.switches); }
+    { Run r; r.frames(120, {8.3, 8.3, 8.3, 8.3, 33.3, 8.3, 16.7, 41.7}); assert(!r.switches); }     // a desktop
+    { Run r; for (int i = 0; i < 40; i++) { r.frames(4, {8.3}); r.frames(1, {8.3, 40}); }           // bursts of movement: each try waits longer
+      assert(r.switches <= 60);
+      r.frames(10.5, {13.3}); assert(r.s.on); }                                                      // and a game after a busy desktop still gets it soon
+    { Run r; r.frames(60, {8.3, 8.3, 16.7, 8.3, 25, 8.3, 8.3}); assert(!r.switches); }              // scrolling: fast, but 25 ms is more than rounding
+    { Run r; r.frames(3, {13.3}); assert(r.s.on); r.frames(0.4, {8.3, 8.3, 19, 8.3, 20}); assert(!r.s.on); }   // jumps inside the panel's range flicker too
+    { Run r; r.frames(3, {13.3}); for (double g = 13.3; g < 19; g += 0.1) r.frames(0.1, {g}); assert(r.s.on && r.switches == 1); }   // a game slowing down
+    { Run r; r.frames(60, {8.33}); assert(!r.switches); r.frames(3, {10}); assert(r.s.on); }       // the full rate needs none, 100 fps does
 
     assert(nvrmVrrWanted(1, 2314, 2314) && !nvrmVrrWanted(1, 2314, 0));
 

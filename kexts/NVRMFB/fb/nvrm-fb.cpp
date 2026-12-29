@@ -700,6 +700,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned vrrHdrRate(const IODetailedTimingInformationV2 &timing) const;
     IOReturn setVrr(bool on);
     unsigned long long fVrrAsked = 0;
+    NVRMVrrSteady fVrrSteady = {};   // noteVrrFrame only
     unsigned long long fVrrOwnInterval = 0, fVrrWrittenInterval = 0;
     void paceVrr();
     NVRMVrrReport fVrrReport = nullptr;
@@ -2845,6 +2846,7 @@ static int gFlipLatch = 1;
 static int gFlipLatchAuto = 1;
 static int gVrrPolicy = kNvrmVrrFollow;
 static int gVrrPace = 0;
+static int gVrrSteadyOnly = 1;
 static int gVrrIntervalUs = 0;
 static int gVrrBlocked = 0;
 static int gVrrActive = 0;
@@ -5519,6 +5521,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch, CTLFLAG_RW | CTLFLAG_LOCKED, &gF
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrPolicy, 0, "variable refresh with nvfbvrr=1: 0 off, 1 only when WindowServer asks, 2 every frame (default)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_rgb10_swap, CTLFLAG_RW | CTLFLAG_LOCKED, &gRgb10Swap, 0, "1 = a 30-bit head (HDR10 or 10-bit colour) flips to the frame's own surface; 0 = copy each frame into the scanout. Starts at 1 with nvfbvrr=1, else 0");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_pace, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrPace, 0, "while the head runs at a variable rate, WindowServer places frames on 1/N of the refresh interval: 2 to 8, 0 = the whole interval (default)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_steady, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrSteadyOnly, 0, "1 = a variable rate only while frames come evenly and faster than the panel's slowest refresh (default), 0 = for every frame, which can flicker");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_interval_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrIntervalUs, 0, "the vblank interval last published for nvrmfb_vrr_pace, microseconds");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_blocked, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrBlocked, 0, "why the last frame could not run at a variable rate: 1 no mode, 2 surround, 4 hidden, 8 asleep, 16 disconnected, 32 standby, 64 the mode cannot stretch, 128 10-bit frames are copied (nvrmfb_rgb10_swap)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_active, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrActive, 0, "1 = the last frame ran at a variable rate");
@@ -5628,6 +5631,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_active);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_blocked);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_pace);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_steady);
     sysctl_register_oid(&sysctl__debug_nvrmfb_rgb10_swap);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_interval_us);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_switches);
@@ -7318,7 +7322,13 @@ IOReturn NVRMNVDAFramebuffer::noteVrrFrame(NVRMVrrFrame *frame)
                         (requiresScanoutCopy() && (fScan30 || fScanWant30) && !directRgb10() ? 128 : 0);
     gVrrBlocked = blocked;
     if (frame->hasExtension) fVrrAsked = frame->maxExtension;
-    const bool on = nvrmVrrWanted(__atomic_load_n(&gVrrPolicy, __ATOMIC_RELAXED), blocked ? 0 : vrrModeExtension(), fVrrAsked);
+    uint64_t now = 0, nowNs = 0, fixedNs = 0;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &nowNs);
+    absolutetime_to_nanoseconds(vblPeriodAbs(), &fixedNs);
+    const bool steady = fVrrMinHz && nvrmVrrSteady(&fVrrSteady, nowNs, fixedNs, 1000000000ull / fVrrMinHz);
+    const bool on = (steady || !__atomic_load_n(&gVrrSteadyOnly, __ATOMIC_RELAXED)) &&
+        nvrmVrrWanted(__atomic_load_n(&gVrrPolicy, __ATOMIC_RELAXED), blocked ? 0 : vrrModeExtension(), fVrrAsked);
     frame->variable = on;
     fVrrPipe = frame->head;
     __atomic_store_n(&fVrrReport, on ? frame->report : nullptr, __ATOMIC_RELEASE);
