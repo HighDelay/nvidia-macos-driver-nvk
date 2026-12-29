@@ -9,6 +9,11 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+
+#ifndef NVMTL_REBIND_VM_REGION
+#define NVMTL_REBIND_VM_REGION mach_vm_region
+#endif
 
 static int nvmtl_linkedit_range(const struct segment_command_64 *le, uint64_t off, uint64_t bytes)
 {
@@ -88,14 +93,47 @@ static int nvmtl_rebind_import(const void *inside, const char *symbol, void *rep
                 vm_region_basic_info_data_64_t info;
                 mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
                 mach_port_t object = MACH_PORT_NULL;
-                const kern_return_t rc = mach_vm_region(mach_task_self(), &region, &bytes, VM_REGION_BASIC_INFO_64,
+                const kern_return_t rc = NVMTL_REBIND_VM_REGION(mach_task_self(), &region, &bytes, VM_REGION_BASIC_INFO_64,
                                                        (vm_region_info_t)&info, &count, &object);
                 if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-                if (rc != KERN_SUCCESS || region > address || bytes < sizeof(void *)
+                const mach_vm_address_t page = address & ~(mach_vm_address_t)(vm_page_size - 1);
+                if (rc != KERN_SUCCESS) {
+                    /* Sequoia's com.apple.WebKit.GPU sandbox denies syscall-mig 321
+                     * (mach_vm_region). Fall back to Mach-O segment flags and POSIX
+                     * mprotect() so writable __DATA and read-only __DATA_CONST import
+                     * slots can still be rebound. */
+                    if (!(sg->initprot & VM_PROT_READ)) continue;
+                    if (__atomic_load_n(&slots[e], __ATOMIC_ACQUIRE) == replacement) { rebound++; continue; }
+                    const int is_const = (sg->flags & SG_READ_ONLY) != 0
+                        || !strncmp(sg->segname, "__DATA_CONST", sizeof sg->segname);
+                    const int fallback_writable = !is_const && ((sg->initprot & VM_PROT_WRITE) != 0);
+                    if (fallback_writable) {
+                        __atomic_store_n(&slots[e], replacement, __ATOMIC_RELEASE);
+                        rebound++;
+                        continue;
+                    }
+                    if (mprotect((void *)(uintptr_t)page, (size_t)vm_page_size, PROT_READ | PROT_WRITE) == 0) {
+                        __atomic_store_n(&slots[e], replacement, __ATOMIC_RELEASE);
+                        if (mprotect((void *)(uintptr_t)page, (size_t)vm_page_size, PROT_READ) != 0) {
+                            pthread_mutex_unlock(&lock); return -1;
+                        }
+                        rebound++;
+                        continue;
+                    }
+                    if (mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
+                        __atomic_store_n(&slots[e], replacement, __ATOMIC_RELEASE);
+                        if (mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ) != KERN_SUCCESS) {
+                            pthread_mutex_unlock(&lock); return -1;
+                        }
+                        rebound++;
+                    }
+                    continue;
+                }
+                if (region > address || bytes < sizeof(void *)
                     || address - region > bytes - sizeof(void *) || !(info.protection & VM_PROT_READ)) continue;
                 if (__atomic_load_n(&slots[e], __ATOMIC_ACQUIRE) == replacement) { rebound++; continue; }
                 const int writable = (info.protection & VM_PROT_WRITE) != 0;
-                const mach_vm_address_t page = address & ~(mach_vm_address_t)(vm_page_size - 1);
                 if (!writable && mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
                                                 info.protection | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
                 __atomic_store_n(&slots[e], replacement, __ATOMIC_RELEASE);

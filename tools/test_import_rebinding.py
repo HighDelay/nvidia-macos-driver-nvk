@@ -14,6 +14,19 @@ HARNESS = r'''
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
+#ifdef SIMULATE_VM_REGION_DENIED
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+static kern_return_t denied_vm_region(vm_map_read_t map, mach_vm_address_t *addr,
+                                      mach_vm_size_t *size, vm_region_flavor_t flavor,
+                                      vm_region_info_t info, mach_msg_type_number_t *count,
+                                      mach_port_t *object) {
+    (void)map; (void)addr; (void)size; (void)flavor; (void)info; (void)count;
+    if (object) *object = MACH_PORT_NULL;
+    return KERN_NO_ACCESS;
+}
+#define NVMTL_REBIND_VM_REGION denied_vm_region
+#endif
 #include "nvmtl_rebind_import.h"
 static int replacement(const char *path,int flags,...) { (void)path;(void)flags;return -12345; }
 static vm_prot_t protection(void *address) {
@@ -73,6 +86,7 @@ int main(int argc,char **argv) {
     void *real=dlsym(RTLD_DEFAULT,"open");assert(real);
     assert(nvmtl_rebind_import((void *)first,"_open",real)>0&&protection(slot)==original);
     fd=first("/dev/null");assert(fd>=0);close(fd);
+#ifndef SIMULATE_VM_REGION_DENIED
     // Exercise initially writable __DATA_CONST too; never forcibly downgrade it.
     mach_vm_address_t page=(uintptr_t)slot&~(mach_vm_address_t)(vm_page_size-1);
     assert(mach_vm_protect(mach_task_self(),page,vm_page_size,FALSE,original|VM_PROT_WRITE|VM_PROT_COPY)==KERN_SUCCESS);
@@ -81,6 +95,7 @@ int main(int argc,char **argv) {
     assert(protection(slot)==writable&&first("/dev/null")==-12345);
     assert(nvmtl_rebind_import((void *)first,"_open",real)>0);
     assert(mach_vm_protect(mach_task_self(),page,vm_page_size,FALSE,original)==KERN_SUCCESS);
+#endif
     dlclose(b);dlclose(a);
     puts("PASS: image isolation, reversible imports, page protections, 512 repeated binds without port leaks");
 }
@@ -90,9 +105,13 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-rebind-') as directory:
     source = root/'library.c'; source.write_text(LIBRARY)
     for name in ['first','second']:
         subprocess.run(['xcrun','clang','-dynamiclib',str(source),'-o',str(root/(name+'.dylib'))],check=True)
+    for name in ['first-data','second-data']:
+        subprocess.run(['xcrun','clang','-dynamiclib','-Wl,-no_data_const',str(source),'-o',str(root/(name+'.dylib'))],check=True)
     for language in ['c','c++']:
         source=root/('test.c' if language=='c' else 'test.cpp');source.write_text(HARNESS)
-        binary=root/('test-'+language)
-        subprocess.run(['xcrun','clang++' if language=='c++' else 'clang','-O1','-g',
-                        '-fsanitize=address,undefined','-I'+str(ROOT/'plugin'),str(source),'-o',str(binary)],check=True)
-        subprocess.run([str(binary),str(root/'first.dylib'),str(root/'second.dylib')],check=True)
+        for mode, extra in [('normal', []), ('vm-region-denied', ['-DSIMULATE_VM_REGION_DENIED'])]:
+            binary=root/f'test-{language}-{mode}'
+            subprocess.run(['xcrun','clang++' if language=='c++' else 'clang','-O1','-g',
+                            '-fsanitize=address,undefined','-I'+str(ROOT/'plugin'),*extra,str(source),'-o',str(binary)],check=True)
+            subprocess.run([str(binary),str(root/'first.dylib'),str(root/'second.dylib')],check=True)
+            subprocess.run([str(binary),str(root/'first-data.dylib'),str(root/'second-data.dylib')],check=True)
