@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise production Tahoe defaults, opt-outs and matched-accelerator probe guards."""
+"""Exercise production Sequoia and Tahoe defaults, opt-outs and matched-accelerator probe guards."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,7 +23,7 @@ fixture=r'''
 #include "nvrm-rotation.h"
 using UInt32=uint32_t;using SInt32=int32_t;using UInt64=uint64_t;using SInt64=int64_t;
 using IOOptionBits=uint32_t;using IOReturn=int;
-enum{kIOFBUserRequestProbe=1,kIOReturnSuccess=0,kIOReturnBadArgument=-1,kIOReturnNotReady=-2,kIOReturnBusy=-3};
+enum{kIOFBUserRequestProbe=1,kIOReturnSuccess=0,kIOReturnBadArgument=-1,kIOReturnNotReady=-2,kIOReturnBusy=-3,kIOReturnUnsupported=-4};
 static const char *kIOFBProbeOptionsKey="IOFBProbeOptions";
 static int version_major=25,bootArg=-1;
 static void PE_parse_boot_argn(const char *name,int *out,size_t n){assert(!strcmp(name,"nvrmrotation")&&n==sizeof(*out));if(bootArg!=-1)*out=bootArg;}
@@ -55,6 +55,7 @@ struct NVRMNVDAFramebuffer:Base{
     using super=Base;
     bool fRotationEnabled=false;volatile SInt32 fRotationRequesting=0,fRotationRequestedBits=0,fStopping=0;
     volatile SInt64 fRotationEpoch=1;unsigned fIndex=0;IOService pci;
+    bool fHidden=false;bool surroundActive()const{return false;}
     IOService *pciNub(){return &pci;}
     OSDictionary *serviceMatching(const char *){return &match;}
     OSIterator *getMatchingServices(OSDictionary *){iterator.at=0;return &iterator;}
@@ -63,13 +64,13 @@ struct NVRMNVDAFramebuffer:Base{
 @@METHODS@@
 int main(){
     unsigned configs=0;
-    for(int os:{24,25,26})for(int property:{-1,0,1})for(int argument:{-1,0,1,2}){
+    for(int os:{23,24,25,26})for(int property:{-1,0,1})for(int argument:{-1,0,1,2}){
         NVRMNVDAFramebuffer fb;version_major=os;bootArg=argument;
         fb.setProperty(kIOFBProbeOptionsKey,0x200ULL,32);
         if(property!=-1)fb.setProperty("NVRMRotationEnabled",property?kOSBooleanTrue:kOSBooleanFalse);
         fb.configureRotation();
         const int selected=argument!=-1?argument:(property==-1?1:property);
-        const bool wanted=os==25&&selected==1;
+        const bool wanted=(os==24||os==25)&&selected==1;
         assert(fb.fRotationEnabled==wanted);
         assert(fb.getProperty("NVRMRotationEnabled")== (wanted?kOSBooleanTrue:kOSBooleanFalse));
         const auto flags=OSDynamicCast(OSNumber,fb.getProperty(kIOFBProbeOptionsKey))->unsigned32BitValue();
@@ -98,7 +99,7 @@ int main(){
     assert(fb.requestProbe(0x400)==0&&fb.last==0x400);
     fb.fRotationEnabled=false;
     assert(fb.requestProbe(0x300400)==0&&fb.last==0x300400); // original family dispatch
-    printf("PASS: %u production enablement cases; Tahoe default and property/boot opt-outs; OS gate, matching GPU/protocol, normalized transforms, failed/busy/stopping requests, accelerator-independent Standard restore\n",configs);
+    printf("PASS: %u production enablement cases; Sequoia and Tahoe defaults and property/boot opt-outs; OS gate, matching GPU/protocol, normalized transforms, failed/busy/stopping requests, accelerator-independent Standard restore\n",configs);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='nm-rotation-enable-') as directory:

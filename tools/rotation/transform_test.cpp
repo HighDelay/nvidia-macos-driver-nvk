@@ -19,6 +19,6 @@ int main()
     assert(!nvrmRotationNormalizeProbe(0, &result));
     assert(!nvrmRotationNormalizeProbe(kNVRMSetTransform, nullptr));
     assert(!nvrmRotationBits(45, &result));
-    assert(nvrmRotationSupportedKernel(25) && !nvrmRotationSupportedKernel(24) && !nvrmRotationSupportedKernel(26));
-    printf("PASS: 65536 transform encodings, %u accepted; canonical scaler encoding, unknown/reflected/mixed refusal and Tahoe gate\n", accepted);
+    assert(nvrmRotationSupportedKernel(24) && nvrmRotationSupportedKernel(25) && !nvrmRotationSupportedKernel(23) && !nvrmRotationSupportedKernel(26));
+    printf("PASS: 65536 transform encodings, %u accepted; canonical scaler encoding, unknown/reflected/mixed refusal and OS gate\n", accepted);
 }

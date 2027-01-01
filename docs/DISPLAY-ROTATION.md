@@ -3,7 +3,8 @@
 Standard, 90°, 180° and 270° are available in System Settings → Displays → Rotation
 on macOS Tahoe (Darwin 25). Rotation is enabled by default. `nvrmrotation=0` or an
 explicit false `NVRMRotationEnabled` property disables it; the boot argument wins.
-Other macOS versions keep the existing unrotated mode/scaler path.
+On macOS Sequoia (Darwin 24) the same setting makes CoreDisplay compose a HiDPI desktop into the physical raster, as
+on Tahoe, instead of leaving the downscale to the head. Other macOS versions keep the existing unrotated mode/scaler path.
 
 ## Current implementation
 
