@@ -1,0 +1,124 @@
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -123,6 +123,7 @@
+    struct list_head unused_copy_structs_list;
+ 
+    bool has_non_ssa_src_entries;
++   nir_variable_mode cross_mode_sources;
+ 
+    bool progress;
+ };
+@@ -415,6 +416,20 @@
+    struct util_dynarray *copies_array =
+       copies_array_for_deref(state, copies, deref);
+ 
++   /* Some generated compute kernels initialize many thousands of distinct
++    * elements in a single variable. Both lookups and alias invalidation
++    * scan this bucket. Bound their cost by forgetting optimization facts,
++    * never by skipping the invalidation of any retained entry. The bucket
++    * belongs to this branch (copy-on-write) and append already invalidates
++    * entry pointers. Keep a tail for nearby loads and redundant stores.
++    */
++   if (util_dynarray_num_elements(copies_array, struct copy_entry) >= 256 &&
++       state->impl->function->shader->info.stage == MESA_SHADER_COMPUTE) {
++      struct copy_entry *entries = util_dynarray_begin(copies_array);
++      memmove(entries, entries + 128, 128 * sizeof(*entries));
++      copies_array->size = 128 * sizeof(*entries);
++   }
++
+    struct copy_entry new_entry = {
+       .dst = *deref,
+    };
+@@ -568,7 +583,8 @@
+       hash_table_foreach(&copies->ht, ht_entry) {
+          nir_variable *var = (nir_variable *)ht_entry->key;
+          if (deref->_path->path[0]->deref_type == nir_deref_type_var &&
+-             var->data.mode != deref->_path->path[0]->var->data.mode)
++             var->data.mode != deref->_path->path[0]->var->data.mode &&
++             !(state->cross_mode_sources & deref->_path->path[0]->var->data.mode))
+             continue;
+ 
+          struct copies_dynarray *copies_array =
+@@ -611,14 +627,16 @@
+       }
+ 
+       /*
+-       * Other same-mode variable buckets can't have aliasing destinations,
++       * Other variable buckets can't have aliasing destinations,
+        * but their sources might alias the write target. Use the cheaper
+        * source-only check rather than the full dst+src check.
+        */
+       if (state->has_non_ssa_src_entries) {
+          hash_table_foreach(&copies->ht, ht_entry) {
+             nir_variable *var = (nir_variable *)ht_entry->key;
+-            if (var == write_var || var->data.mode != write_var->data.mode)
++            if (var == write_var ||
++                (var->data.mode != write_var->data.mode &&
++                 !(state->cross_mode_sources & write_var->data.mode)))
+                continue;
+ 
+             struct copies_dynarray *other_cpda =
+@@ -1428,6 +1446,15 @@
+             break;
+          }
+ 
++         /* A previous SSA fact may have been evicted above. A copy of
++          * that value can now refer to its source by deref instead. The
++          * destination bucket's mode need not match the source mode, so
++          * never filter out those buckets when invalidating the source.
++          * Track this conservatively across branches within this function.
++          */
++         if (!value.is_ssa && value.deref.instr->modes != dst.instr->modes)
++            state->cross_mode_sources |= value.deref.instr->modes;
++
+          struct copy_entry *dst_entry =
+             get_entry_and_kill_aliases(state, copies, &dst, full_mask);
+          value_set_from_value(&dst_entry->src, &value, 0, full_mask);
+--- a/src/compiler/nir/nir_opt_dead_write_vars.c
++++ b/src/compiler/nir/nir_opt_dead_write_vars.c
+@@ -73,7 +73,7 @@
+ }
+ 
+ static bool
+-update_unused_writes(struct util_dynarray *unused_writes,
++update_unused_writes(nir_shader *shader, struct util_dynarray *unused_writes,
+                      nir_intrinsic_instr *intrin,
+                      nir_deref_instr *dst, nir_component_mask_t mask)
+ {
+@@ -96,6 +96,18 @@
+             progress = true;
+          }
+       }
++   }
++
++   /* Bound quadratic scans of long sequences of independent writes in
++    * generated compute kernels. Forgetting a candidate leaves its store
++    * intact, even if a later store could have eliminated it. Keep a tail
++    * for nearby overwrites, including their masks and release scopes.
++    */
++   if (util_dynarray_num_elements(unused_writes, struct write_entry) >= 256 &&
++       shader->info.stage == MESA_SHADER_COMPUTE) {
++      struct write_entry *entries = util_dynarray_begin(unused_writes);
++      memmove(entries, entries + 128, 128 * sizeof(*entries));
++      unused_writes->size = 128 * sizeof(*entries);
+    }
+ 
+    /* Add the new write to the unused array. */
+@@ -281,7 +293,7 @@
+          }
+ 
+          nir_component_mask_t mask = nir_intrinsic_write_mask(intrin);
+-         progress |= update_unused_writes(unused_writes, intrin, dst, mask);
++         progress |= update_unused_writes(shader, unused_writes, intrin, dst, mask);
+          break;
+       }
+ 
+@@ -304,7 +316,7 @@
+ 
+          clear_unused_for_read(unused_writes, src);
+          nir_component_mask_t mask = (1 << glsl_get_vector_elements(dst->type)) - 1;
+-         progress |= update_unused_writes(unused_writes, intrin, dst, mask);
++         progress |= update_unused_writes(shader, unused_writes, intrin, dst, mask);
+          break;
+       }
+ 
