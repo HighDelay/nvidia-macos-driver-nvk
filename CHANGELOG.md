@@ -1,3 +1,34 @@
+## Fork changes after 3.4.2
+
+- `nvmtl_rebind_import()` falls back to Mach-O segment metadata and `mprotect()` (with `mach_vm_protect()` fallback)
+  when `mach_vm_region` is denied in Sequoia's `com.apple.WebKit.GPU` sandbox, restoring Safari WebGL and hardware
+  video decode on macOS 15, by dfdfwff ([#99](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/99)).
+- Metallib dynamic-library imports resolve `@executable_path/` and `@loader_path/` (with fallback beside the importing
+  library) and defer specialized functions calling dynamic libraries to pipeline creation, by hangyuan2024-hue
+  ([#97](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/97)).
+- NVRMFB recovers from isolated lost flip completions after the 100 ms limit (faulting only after 12 consecutive lost
+  completions, or at once for latched/Surround flips) and keeps cursor-only commits working after a presentation fault,
+  by hangyuan2024-hue ([#96](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/96)).
+- NVRMFB lets CoreDisplay compose HiDPI desktops into the physical raster on Sequoia (Darwin 24) as on Tahoe, avoiding
+  head-scaler flip stalls (`nvrmrotation=0` restores the old path), by hangyuan2024-hue
+  ([#95](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/95)).
+- With `nvfbvrr=1`, variable refresh runs together with HDR10 and 10-bit output, flips 30-bit surfaces directly with
+  red/blue channel swap in the input matrix, paces vblank reporting, activates only while frames arrive evenly
+  (`debug.nvrmfb_vrr_steady=0` opts out) and exposes `NVRMVariableRefresh` (`0`/`1`/`2`), by Druboo666
+  ([#94](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/94)).
+- Opt-in NVK patch `nvk/nvk-nir-store-chain.patch` (`NVK_EXTRA_PATCHES=nvk-nir-store-chain`, off by default) bounds
+  quadratic NIR copy-propagation and dead-write scans in large compute shaders, by dsk320
+  ([#93](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/93)).
+- WindowServer IOSurface host-import batches whose final pixels spill past the last full page now import the complete
+  rows and stage only the last row instead of falling back to a full CPU copy, by dsk320
+  ([#92](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/92)).
+- Compute encoders resolve sRGB 2D and 2D-array storage texture bindings (including nonzero mip/slice views) at dispatch
+  through linear RGBA16F twins regardless of texture/pipeline bind order, by dsk320
+  ([#91](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/91)).
+- The translator drops dead local pointer stores in write-only stack wrappers of sampled indirect-buffer fragment
+  shaders so opaque handles no longer trigger raw buffer-address emission, by dsk320
+  ([#90](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/90)).
+
 ## Fork changes after 3.4.1 (3.4.2-nvk)
 
 - GitHub Actions can build, stage and check the complete release package, so a release no longer needs a local Mac
