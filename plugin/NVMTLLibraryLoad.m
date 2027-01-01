@@ -67,6 +67,7 @@ static nvmtl_translate_fn xlate;
 #include "nvmtl_spvcache_name.h"
 #include "nvmtl_pretranslate.h"
 #include "nvmtl_cache_file.h"
+#include "nvmtl_dylib_path.h"
 int nvmtl_vk_lost(void);
 // The cache tag: the translator build (sha256-<64 hex>, 71 characters) plus every mode suffix. This buffer was 80 bytes,
 // so a tag with -u2 and -p5 had room for only "-a" of "-as1", and any suffix after it was silently dropped: entries
@@ -2991,6 +2992,17 @@ static NSError *nvmtl_b41_err(NSString *m) {
     return [NSError errorWithDomain:@"NVMTL" code:5 userInfo:@{NSLocalizedDescriptionKey: m}];
 }
 
+static NSString *nvmtl_dylib_file(NSString *name, NVMTLLibrary *owner)
+{
+    NSString *asking = [objc_getAssociatedObject(owner, &gNVMTLLibFileAssoc) firstObject];
+    char file[PATH_MAX];
+    for (unsigned attempt = 0; attempt < NVMTL_DYLIB_ATTEMPTS; attempt++)
+        if (nvmtl_dylib_candidate(name.UTF8String, nvmtl_process_exe_path(), asking.fileSystemRepresentation,
+                                  attempt, file, sizeof file) && access(file, R_OK) == 0)
+            return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:file length:strlen(file)];
+    return name;
+}
+
 static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSError **err)
 {
     NSMutableSet<NSString *> *decl = [NSMutableSet new], *def = [NSMutableSet new];
@@ -3016,11 +3028,17 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
     }
     NSArray<NSString *> *imports = nil;
     NVMTLLibrary *owner = [fn->_lib isKindOfClass:[NVMTLLibrary class]] ? (NVMTLLibrary *)fn->_lib : nil;
-    if (owner) nvmtl_mtlb_dynamic(owner->_raw, NULL, &imports);
-    for (NSString *path in imports) {
+    if (owner) {
+        NSData *raw = owner->_raw;
+        if (!raw.length && owner->_rawPath.length)
+            raw = [NSData dataWithContentsOfFile:owner->_rawPath options:NSDataReadingMappedIfSafe error:NULL];
+        nvmtl_mtlb_dynamic(raw, NULL, &imports);
+    }
+    for (NSString *name in imports) {
         BOOL dup = NO;
-        for (id dl in offered) if ([dl isKindOfClass:[NVMTLDynamicLibrary class]] && [((NVMTLDynamicLibrary *)dl)->_installName isEqualToString:path]) dup = YES;
+        for (id dl in offered) if ([dl isKindOfClass:[NVMTLDynamicLibrary class]] && [((NVMTLDynamicLibrary *)dl)->_installName isEqualToString:name]) dup = YES;
         if (dup) continue;
+        NSString *path = nvmtl_dylib_file(name, owner);
         if (![[NSFileManager defaultManager] fileExistsAtPath:path]) { [from appendFormat:@" [installName %@ NOT ON DISK]", path]; continue; }
         NSError *le = nil;
         id l = [(id<MTLDevice>)gNVMTLMainDevice newLibraryWithURL:[NSURL fileURLWithPath:path] error:&le];
@@ -3085,6 +3103,11 @@ BOOL nvmtl_air_reads_function_table(NSString *air)
     return NO;
 }
 
+BOOL nvmtl_air_calls_dynamic_library(NSString *air)
+{
+    return air.length && [air rangeOfString:@"@air.dyld_flat_table" options:NSLiteralSearch].location != NSNotFound;
+}
+
 // Whether a function needs linking before it can be translated: it calls visible functions it does not define,
 // so the pipeline's linked functions have to supply them. This used to be decided by reading the translator's
 // error text, and when the translator stopped refusing every visible-function reference outright, its message for
@@ -3138,7 +3161,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound || nvmtl_air_calls_dynamic_library(fn->_air))) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;

@@ -3907,6 +3907,7 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
 NSArray<NSDictionary *> *nvmtl_argbuf_fields(NVMTLFunction *function, NSUInteger ownerBufferIndex);
 NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger bufferIndex, NSUInteger *size, NSUInteger *align);
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why);
+BOOL nvmtl_air_calls_dynamic_library(NSString *air);
 void nvmtl_fc_expect_link(int on);
 NSData *nvmtl_translate_with_fc(NSString *air, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
                                 const uint8_t *const *payloads, size_t n, NSString **err);
@@ -4920,14 +4921,15 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     // The reference query is cheap, so defer at once. NVMTL_EAGER_LINK_PROBE=1 restores the translate-first order.
     static int eagerProbe = -1;
     if (eagerProbe < 0) { const char *ep = getenv("NVMTL_EAGER_LINK_PROBE"); eagerProbe = ep && ep[0] == '1'; }
-    const BOOL linkFirst = !eagerProbe && _airs[name] && nvmtl_needs_visible_link(_airs[name], nil);
+    const BOOL linkFirst = !eagerProbe && _airs[name] &&
+        (nvmtl_air_calls_dynamic_library(_airs[name]) || nvmtl_needs_visible_link(_airs[name], nil));
     NSData *spec = nil;
     if (!linkFirst) {
         nvmtl_fc_expect_link(1);
         spec = nvmtl_translate_with_fc_cached(_airs[name], _stages[name], name, constants, idx, sz, pay, n, &e);
         nvmtl_fc_expect_link(0);
     }
-    if (!spec && _airs[name] && (linkFirst || nvmtl_needs_visible_link(_airs[name], e))) {
+    if (!spec && _airs[name] && (linkFirst || nvmtl_air_calls_dynamic_library(_airs[name]) || nvmtl_needs_visible_link(_airs[name], e))) {
         nvlog("newFunctionWithName:constantValues: \"%s\" has visible-function references - DEFERRED to pipeline creation (%zu constant(s))", name.UTF8String, n);
         if (error) *error = nil;
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @"");
