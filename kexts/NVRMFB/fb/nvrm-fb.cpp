@@ -2403,6 +2403,8 @@ void NVRMNVDAFramebuffer::adoptSwappedDisplay()
     fVrrSupported = r->vrr && vrrAllowed();
     fVrrOn = false;
     fVrrAsked = 0;
+    fVrrSteady = {};
+    __atomic_store_n(&fVrrReport, nullptr, __ATOMIC_RELEASE);
     takeEdid(r->edid, r->edidSize);
     publishDisplayAudioProperties();
     const NvU64 keepAlloc = fAllocSize;
@@ -4220,6 +4222,8 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
         fStopping = 1;
         IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
     }
+    __atomic_store_n(&fVrrReport, nullptr, __ATOMIC_RELEASE);
+    fVrrOn = false;
     // No new primary transaction may start after fStopping. Wait for the
     // accepted one before removing completion callbacks or other head state.
     // Drop both guards before draining workers that can enter this same head.
@@ -7317,6 +7321,7 @@ uint64_t NVRMNVDAFramebuffer::vrrLongestPeriodAbs()
 IOReturn NVRMNVDAFramebuffer::noteVrrFrame(NVRMVrrFrame *frame)
 {
     if (!frame || frame->version != NVRM_VRR_ABI_VERSION) return kIOReturnBadArgument;
+    if (OSAddAtomic(0, &fStopping)) return kIOReturnNotReady;
     const int blocked = (fModeSet ? 0 : 1) | (fSurActive || fSurBuilding ? 2 : 0) | (fHidden ? 4 : 0) | (fHeadSlept ? 8 : 0) |
                         (fDpyLost ? 16 : 0) | (fStandby ? 32 : 0) | (vrrModeExtension() ? 0 : 64) |
                         (requiresScanoutCopy() && (fScan30 || fScanWant30) && !directRgb10() ? 128 : 0);

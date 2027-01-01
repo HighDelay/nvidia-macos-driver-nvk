@@ -16,8 +16,13 @@ for need in ['isEqualTo(NVRM_VRR_FN)', 'me->reportVrrFrame(me->fHwVblLast);', 'i
              '(steady || !__atomic_load_n(&gVrrSteadyOnly, __ATOMIC_RELAXED)) &&']:
     assert need in fb, 'NVRMFB: ' + need
 for need in ['version_major != 25', 'nvAccelVrrFrame(this, fb, head, txn);', 'static int gVrrHold = 0;',
+             'fb->getProperty(NVRM_VRR_POLICY_KEY) != kOSBooleanTrue', 'nvAccelVrrStop();',
              'nvVrrField(pipe, kPipeStampBuffer) && nvVrrField(pipe, kPipeStampSource)']:
     assert need in accel, 'NVAccel: ' + need
+note = fb[fb.index('IOReturn NVRMNVDAFramebuffer::noteVrrFrame('):]; note = note[:note.index('\n}\n')]
+assert 'OSAddAtomic(0, &fStopping)' in note, 'noteVrrFrame must refuse calls after stop starts'
+stop = fb[fb.index('void NVRMNVDAFramebuffer::stop('):]; stop = stop[:stop.index('\n}\n')]
+assert '__atomic_store_n(&fVrrReport, nullptr, __ATOMIC_RELEASE);' in stop, 'stop must clear the VRR report callback'
 defaults = fb[fb.index('void NVRMNVDAFramebuffer::vrrBootDefaults()'):]; defaults = defaults[:defaults.index('\n}\n')]
 for need in ['gVrrPolicy = kNvrmVrrForce;', 'gVrrPace = kNvrmVrrBootPace;', 'gRgb10Swap = 1;']:
     assert need in defaults, 'nvfbvrr=1 alone must be enough: ' + need

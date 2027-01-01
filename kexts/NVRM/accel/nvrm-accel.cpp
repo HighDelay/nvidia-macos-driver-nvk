@@ -251,6 +251,9 @@ OSDefineMetaClassAndStructors(IOAccelNVRMCarrier, IOService)
 #include "../nv_rtd3_demand.h"
 static IOService *nvAccelNVRM();
 #endif
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL)
+static void nvAccelVrrStop(void);
+#endif
 
 class NVAccel : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(NVAccel)
@@ -1143,6 +1146,9 @@ public:
         stopTemperature();
         stopUtilization();
         if (fGopNote) { fGopNote->remove(); fGopNote = nullptr; }
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL)
+        nvAccelVrrStop();
+#endif
         IOGraphicsAccelerator2::stop(provider);
         OSSafeReleaseNULL(fGopCopy);
         IOService *gop = fFBs[kNvrmGopSlot];
@@ -1635,7 +1641,8 @@ static void nvAccelVrrReport(unsigned head, const NVRMVrrStamp *stamp)
 static void nvAccelVrrFrame(NVDisplayPipe *pipe, IOService *fb, unsigned head, const IOAccelDisplayPipeTransaction2 *txn)
 {
     static const OSSymbol *fn;
-    if (version_major != 25 || head >= kNvMaxFB || !fb->metaCast("NVRMNVDAFramebuffer")) return;
+    if (version_major != 25 || head >= kNvMaxFB || !fb->metaCast("NVRMNVDAFramebuffer") ||
+        fb->getProperty(NVRM_VRR_POLICY_KEY) != kOSBooleanTrue) return;
     if (!gVrrLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gVrrLock)) IOLockFree(l); }
     if (!fn) {
         const OSSymbol *f = OSSymbol::withCStringNoCopy(NVRM_VRR_FN);
@@ -1674,6 +1681,19 @@ static void nvAccelVrrFrame(NVDisplayPipe *pipe, IOService *fb, unsigned head, c
     while (mach_absolute_time() < end)
         if (IOLockSleepDeadline(gVrrLock, (event_t)&gVrrHold, end, THREAD_UNINT) == THREAD_TIMED_OUT) break;
     IOLockUnlock(gVrrLock);
+}
+static void nvAccelVrrStop(void)
+{
+    if (!gVrrLock) return;
+    NVDisplayPipe *pipes[kNvMaxFB] = {};
+    IOLockLock(gVrrLock);
+    for (unsigned i = 0; i < kNvMaxFB; i++) {
+        pipes[i] = gVrrPipe[i];
+        gVrrPipe[i] = nullptr;
+    }
+    IOLockUnlock(gVrrLock);
+    for (unsigned i = 0; i < kNvMaxFB; i++)
+        if (pipes[i]) pipes[i]->release();
 }
 #endif
 
