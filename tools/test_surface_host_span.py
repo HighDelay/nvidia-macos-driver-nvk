@@ -11,6 +11,7 @@ from test_support import method
 
 source = (root / 'plugin/nvmtl_vk.c').read_text()
 body = method(source, 'static int nvmtl_host_page_span(')
+tail = method(source, 'static size_t nvmtl_surfin_tail_row(')
 pair = method(source, 'static int nvmtl_vk_image_write_host_pair_impl(')
 owner_check = method((root / 'plugin/NVMTLObjects.m').read_text(), 'static bool nvmtl_surface_host_importable(')
 fixture = r'''
@@ -27,6 +28,8 @@ static void *IOSurfaceGetBaseAddress(Surface *s) { return s->base; }
 @@OWNER@@
 @@BODY@@
 typedef struct { unsigned bpp, samples, bw, bh, mips, layers, w, h; } nvk_image;
+typedef struct { nvk_image *img; void *base; size_t row_bytes, bytes; } nvmtl_host_upload_item;
+@@TAIL@@
 typedef struct { int begun; } nvk_cmdbuf;
 typedef int nvk_buffer;
 typedef int nvk_queue;
@@ -80,7 +83,57 @@ static int span(uintptr_t address, size_t bytes, size_t bpp, size_t row, uint32_
     } else { assert(base==(void *)address && size==bytes && offset==SIZE_MAX); }
     return result;
 }
+static void check_tail_rows(void) {
+    for (size_t align=4096; align<=65536; align*=2) {
+        g_host_align=align;
+        for (unsigned bpp=4; bpp<=8; bpp*=2) {
+            for (size_t off=0; off<align; off+=64) {
+                const size_t row=align+64, tight=row-bpp, need=2*row+tight;
+                nvk_image image={bpp,1,1,1,1,1,(unsigned)(tight/bpp),3};
+                nvmtl_host_upload_item it={&image,(void *)(0x20000+off),row,need};
+                void *base=NULL;
+                size_t bytes=0, at=0;
+                const size_t tail=nvmtl_surfin_tail_row(&it,&base,&bytes,&at);
+                const size_t pages=(off+need)&~(align-1);
+                if (tight>65536 || pages==off+need) {
+                    assert(!tail);
+                } else {
+                    assert(tail==tight && base==(void *)0x20000 && at==off);
+                    assert(bytes==pages && at+row+tight<=bytes && bytes<at+need);
+                }
+                it.bytes=need-1;
+                assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+                it.bytes=pages+align-off;
+                assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+            }
+        }
+    }
+    g_host_align=4096;
+    nvk_image image={4,1,1,1,1,1,4267,2439};
+    nvmtl_host_upload_item it={&image,(void *)0x20000,17088,17088*image.h};
+    size_t bytes=0, at=0;
+    void *base=NULL;
+    assert(nvmtl_surfin_tail_row(&it,&base,&bytes,&at)==17068);
+    assert(at==0 && bytes==it.bytes/4096*4096 && base==it.base);
+    image.bpp=2;
+    assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+    image.bpp=4; image.samples=4;
+    assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+    image.samples=1; image.bw=4;
+    assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+    image.bw=1; image.mips=2;
+    assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+    image.mips=1;
+    image.layers=2;
+    assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+    image.layers=1; image.h=1;
+    assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+    image.h=2439; it.row_bytes=SIZE_MAX;
+    assert(!nvmtl_surfin_tail_row(&it,&base,&bytes,&at));
+    puts("PASS: complete rows stay within imported pages and the last row fits the allocation");
+}
 int main(void) {
+    check_tail_rows();
     Surface surface={(void *)0x10000}; NVMTLTexture texture={&surface};
     assert(nvmtl_surface_host_importable(&texture,(void *)0x10040));
     assert(!nvmtl_surface_host_importable(&texture,(void *)0xffff));
@@ -148,7 +201,8 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory(prefix='nvmtl-host-span-') as tmp:
     tmp = Path(tmp)
-    (tmp / 'test.c').write_text(fixture.replace('@@BODY@@', body).replace('@@OWNER@@', owner_check).replace('@@PAIR@@', pair))
+    (tmp / 'test.c').write_text(fixture.replace('@@BODY@@', body).replace('@@OWNER@@', owner_check).replace('@@PAIR@@', pair)
+                           .replace('@@TAIL@@', tail))
     subprocess.run(['xcrun', 'clang', '-O1', '-g', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', str(tmp / 'test.c'), '-o', str(tmp / 'test')], check=True)
     subprocess.run([str(tmp / 'test')], check=True)
