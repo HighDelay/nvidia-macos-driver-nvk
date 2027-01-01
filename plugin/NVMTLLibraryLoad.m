@@ -3028,7 +3028,12 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
     }
     NSArray<NSString *> *imports = nil;
     NVMTLLibrary *owner = [fn->_lib isKindOfClass:[NVMTLLibrary class]] ? (NVMTLLibrary *)fn->_lib : nil;
-    if (owner) nvmtl_mtlb_dynamic(owner->_raw, NULL, &imports);
+    if (owner) {
+        NSData *raw = owner->_raw;
+        if (!raw.length && owner->_rawPath.length)
+            raw = [NSData dataWithContentsOfFile:owner->_rawPath options:NSDataReadingMappedIfSafe error:NULL];
+        nvmtl_mtlb_dynamic(raw, NULL, &imports);
+    }
     for (NSString *name in imports) {
         BOOL dup = NO;
         for (id dl in offered) if ([dl isKindOfClass:[NVMTLDynamicLibrary class]] && [((NVMTLDynamicLibrary *)dl)->_installName isEqualToString:name]) dup = YES;
@@ -3156,7 +3161,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound || nvmtl_air_calls_dynamic_library(fn->_air))) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;

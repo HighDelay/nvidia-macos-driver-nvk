@@ -21,6 +21,11 @@ assert 'nvmtl_air_calls_dynamic_library(_airs[name])' in first[:first.index(';')
     'a specialized function that calls a dynamic library is translated before that library is linked'
 marker = load[load.index('BOOL nvmtl_air_calls_dynamic_library(NSString *air)\n{'):]
 assert '@"@air.dyld_flat_table"' in marker[:marker.index('\n}\n')]
+stage = load[load.index('id<MTLFunction> nvmtl_link_stage('):]
+assert 'nvmtl_air_calls_dynamic_library(fn->_air)' in stage[:stage.index('\n    if (!fn->_needsLink)')]
+defer = objects[objects.index('if (!spec && _airs[name] &&'):]
+assert 'nvmtl_air_calls_dynamic_library(_airs[name])' in defer[:defer.index('\n')]
+assert 'owner->_rawPath' in link
 
 program = r'''
 #include <assert.h>
@@ -52,6 +57,8 @@ int main(void)
     is("/System/Library/core.metallib", program, library, 0, NULL);
     is("core.metallib", program, library, 0, NULL);
     is("@loader_path", program, library, 0, NULL);
+    is("@executable_path/", program, library, 0, NULL);
+    is("@loader_path/", program, library, 0, NULL);
     is("", program, library, 0, NULL);
     is(NULL, program, library, 0, NULL);
     is("@executable_path/a-name-that-does-not-fit-in-the-buffer.metallib", program, library, 0, NULL);

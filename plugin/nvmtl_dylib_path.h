@@ -14,7 +14,7 @@ static inline const char *nvmtl_dylib_candidate(const char *name, const char *pr
     if (!name || name[0] != '@' || attempt >= NVMTL_DYLIB_ATTEMPTS) return NULL;
     const char *tail = attempt ? strrchr(name, '/') : strchr(name, '/');
     const char *base = !attempt && !strncmp(name, by_program, sizeof by_program - 1) ? program : library;
-    const char *end = tail && base ? strrchr(base, '/') : NULL;
+    const char *end = tail && tail[1] && base ? strrchr(base, '/') : NULL;
     if (!end) return NULL;
     const int length = snprintf(out, size, "%.*s%s", (int)(end - base), base, tail);
     return length > 0 && (size_t)length < size ? out : NULL;
