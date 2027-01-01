@@ -2919,6 +2919,13 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
         let (name, definition) = line.split_once(" = type ")?;
         Some((name.to_string(), super::parse::parse_type(definition).ok()?))
     }).collect::<HashMap<_, _>>();
+    // A fragment with an indirect argument table can trigger raw-buffer
+    // emission for local texture/sampler handles too. Keep the normal
+    // storage path unchanged for compute, vertex, and direct arguments.
+    let indirect_sample = san_ll.contains("!air.fragment =")
+        && san_ll.contains("!\"air.indirect_buffer\"")
+        && san_ll.contains("!\"air.texture\"")
+        && san_ll.contains("!\"air.sampler\"");
     let mut changed = inlined != san_ll;
     for item in &mut items {
         let Item::Func(f) = item else { continue };
@@ -2926,7 +2933,7 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
         // a forwarded pointer can be the base of a further field address (#449), so each round re-spells addresses first
         for _ in 0..4 {
             changed |= canonicalize_local_field_addresses_in(f, &named_types);
-            if !forward_object_fields_in(f, &named_types) {
+            if !forward_object_fields_in(f, &named_types, indirect_sample) {
                 break;
             }
             changed = true;
@@ -3517,7 +3524,9 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
     changed
 }
 
-fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, super::ir::LlType>) -> bool {
+fn forward_object_fields_in(
+    f: &mut FuncBlock, named_types: &HashMap<String, super::ir::LlType>, indirect_sample: bool,
+) -> bool {
     let first_label = f
         .body
         .iter()
@@ -3590,7 +3599,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
                 let cast_ok = casts.iter().all(|c| {
                     !mentions(t, c)
                         || t.split_once(" = ").is_some_and(|(n, _)| n == c.as_str())
-                        || t.contains("@llvm.lifetime.")
+                        || if indirect_sample { is_local_lifetime_call(t) } else { t.contains("@llvm.lifetime.") }
                 });
                 field_ok && cast_ok
             })
@@ -3752,6 +3761,18 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
     }
     let mut value_map: HashMap<String, String> = HashMap::default();
     let mut drop: HashSet<usize> = HashSet::default();
+    // Once the last field load has been forwarded, ANGLE's environment and
+    // then its texture/sampler wrappers become write-only on successive
+    // passes. Leaving a handle in an unused slot can still make the raw
+    // memory emitter request a device buffer address for an opaque texture.
+    // Only remove plain pointer stores to proven write-only stack objects.
+    // The store collector excludes volatile/atomic operations. Never waive
+    // the address checks or substitute a dummy resource.
+    for ((root, _), writes) in &stores {
+        if indirect_sample && write_only.contains(root) && !escaped.contains(root) {
+            drop.extend(writes.iter().map(|(_, line)| *line));
+        }
+    }
     for (i, line) in f.body.iter().enumerate() {
         let t = line.trim();
         let Some((name, rest)) = t.split_once(" = ") else { continue };
@@ -3788,7 +3809,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
         value_map.insert(name.to_string(), value.clone());
         drop.insert(i);
     }
-    if value_map.is_empty() {
+    if drop.is_empty() {
         return false;
     }
     // a forwarded value may itself have been forwarded
