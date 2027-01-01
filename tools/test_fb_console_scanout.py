@@ -38,7 +38,7 @@ assert 'commit < (testOnly ? 1 : 2)' in modeset
 assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
 assert 'if (!waitForLatch && nvrmFlipLatchMode(gFlipLatch, gFlipLatchAuto, flipWaitUs() * 800ull) == 2 && !surround)' in fb
 assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
-assert 'if (l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
+assert 'if (l10r ? !canFlipL10r() : ((fScan30 || fScanWant30 || fScanConsole) && !directRgb10())) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
 
 fixture = r'''
 #include <cassert>

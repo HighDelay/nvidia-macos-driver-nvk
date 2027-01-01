@@ -25,6 +25,7 @@ fixture = r'''
 #include <initializer_list>
 #include "nvrm-rotation.h"
 #include "nvrm-fb-safety.h"
+#include "../../NVRM/nvrm_vrr_present.h"
 #include "nvrmfb_scaled_desktop.h"
 #define detailedTimingModeID __reservedA[0]
 using NvU32=uint32_t;using NvU64=uint64_t;
@@ -58,6 +59,7 @@ struct NVRMNVDAFramebuffer{
  bool inSurroundMode(IODisplayModeID) const {return false;}
  void finishBootConsole(){}
  unsigned fVrrMinHz=0,fVrrMaxHz=0;
+ unsigned vrrHdrRate(const IODetailedTimingInformationV2 &)const{return 0;}
  bool hdrAllowed() const {return false;}
  static const unsigned kMaxMacTimings=224;
  IODetailedTimingInformationV2 fDT[256]{},fCurDT{};

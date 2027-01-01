@@ -18,8 +18,8 @@ for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (!
              'r->flags = (fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0u)', 'mode.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
              'mode.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'nvrmHeadOlut(&head, nullptr)',
              'head.flags.hdrInfoFrameChanged = NV_TRUE',
-             # a BGRA flip never reaches a 30-bit head; only the opt-in l10r flip does, through canFlipL10r()
-             'if (l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) return false;',
+             # without directRgb10() a BGRA flip never reaches a 30-bit head; only the opt-in l10r flip does, through canFlipL10r()
+             'if (l10r ? !canFlipL10r() : ((fScan30 || fScanWant30 || fScanConsole) && !directRgb10())) return false;',
              'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
     assert need in fb, 'missing in NVRMFB: ' + need
 # the l10r scanout is the 30-bit SDR desktop only: never during HDR, a pending/console 30-bit switch or a rotated head

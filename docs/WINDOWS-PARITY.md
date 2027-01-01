@@ -29,7 +29,7 @@ asked about, and writes conf settings only into the block the installer keeps ac
 | 10 / 12-bit output | `nvfb10bit=1`, `nvfbbpc` 6/8/10/12 | none |
 | Colour format and range | `nvfbformat` (RGB, 4:2:2, 4:4:4), `nvfbrange` | none |
 | Digital vibrance | `nvfbvib` 0 to 200, live through `debug.nvrmfb_color_*` | none |
-| Variable refresh (G-Sync Compatible, Adaptive-Sync) | `nvfbvrr=1` | G-Sync with a hardware module needs NVIDIA's closed module protocol: blocked |
+| Variable refresh (G-Sync Compatible, Adaptive-Sync) | `nvfbvrr=1`, on by itself at every start; a rate too fast for HDR10 on the link is listed as fixed so the HDR10 rate can be picked | G-Sync with a hardware module needs NVIDIA's closed module protocol: blocked |
 | DSR / DLDSR | `nvfbdsr=1`, `nvfbhidpi=1` give desktops above the panel's size scaled down by the head scaler | DLDSR's neural filter is a closed NVIDIA model: blocked; the plain scaler path is built |
 | Scaling modes | head scaler, `nvfbrotscale=1` for rotated heads | none |
 | Rotation | supported, scaled modes opt-in as above | none |
