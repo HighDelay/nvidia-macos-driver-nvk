@@ -260,16 +260,22 @@ int main() {
       assert(gLongestSleep <= 250000 && "a sleep longer than 250 us between pending checks"); }
     // A flip that never lands is given up at the 100 ms stuck limit, on the frame path and on a mode set alike.
     for (int frame = 0; frame < 2; frame++) {
-      Kms k; k.mode=STUCK; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset();
+      Kms k; k.mode=STUCK; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset(); Rep rep;
+      f.fSubmissionSeen = true; f.fFlipSubmitAbs = mach_absolute_time();
       const int64_t t0 = gClock;
       assert(f.waitComplete(false, frame != 0) == NV_TRUE);
       const int64_t took = gClock - t0;
       printf("stuck flip (%s): given up after %lld us\n", frame ? "frame" : "mode set", (long long)(took / 1000));
-      assert(gFlipLatchTimeouts == 1 && !f.fSubmissionFaulted && f.fLostFlips == 1 && f.faultLogs == 0 && "one lost completion does not fault the head");
+      assert(gFlipLatchTimeouts == 1 && !f.fSubmissionFaulted && !f.fSubmissionSeen && f.fLostFlips == 1 && f.faultLogs == 0 && "one lost completion does not fault the head");
+      assert(f.priorWait(&rep, true) == NV_TRUE && f.fLostFlips == 1 && !f.fSubmissionFaulted);
       assert(took >= 100000000 && took < 125000000 && "a stuck flip is given up at the stuck limit, not before");
-      f.fLostFlips = kLostFlipLimit;
+      f.fLostFlips = kLostFlipLimit; f.fSubmissionSeen = true; f.fFlipSubmitAbs = mach_absolute_time();
       assert(f.waitComplete(false, frame != 0) == NV_FALSE && f.fSubmissionFaulted);
       assert(f.faultLogs == 1 && f.faultWhy[0] == 's' && "the fault leaves exactly one line, naming the submitted flip"); }
+    for (const Mode m : {COMPLETE, LATE}) {
+      Kms k; k.mode=m; k.lateFor = 5; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset();
+      f.fLostFlips = kLostFlipLimit;
+      assert(f.waitComplete(false, true) == NV_TRUE && f.fLostFlips == 0); }
     for (const bool grouped : {false, true}) {
       Kms k; k.mode=STUCK; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset(); f.surround = grouped;
       assert(f.waitComplete(false, true, !grouped) == NV_FALSE);
@@ -341,11 +347,23 @@ print('negative control (constant 100 ms region): FAILS as required')
 r = build_and_run(early_control)
 assert r.returncode != 0, 'negative control passed -- the test does not detect a frame completed before its flip landed'
 print('negative control (frame let go before its flip landed): FAILS as required')
-fault_control = region.replace('if (!waitForLatch && !surround) return lostFlipRecoverable("submitted completion unavailable") ? NV_TRUE : NV_FALSE;', '')
+fault_block = (
+    '    if (!waitForLatch && !surround) {\n'
+    '        if (!lostFlipRecoverable("submitted completion unavailable")) return NV_FALSE;\n'
+    '        fSubmissionSeen = false;\n'
+    '        return NV_TRUE;\n'
+    '    }\n'
+)
+fault_control = region.replace(fault_block, '')
 assert fault_control != region
 r = build_and_run(fault_control)
 assert r.returncode != 0, 'negative control passed -- the test does not detect a head faulted by one lost completion'
 print('negative control (one lost completion faults the head): FAILS as required')
+stale_control = region.replace('        fSubmissionSeen = false;\n', '')
+assert stale_control != region
+r = build_and_run(stale_control)
+assert r.returncode != 0, 'negative control passed -- the test does not detect a stale fSubmissionSeen after recovery'
+print('negative control (stale fSubmissionSeen after recovery): FAILS as required')
 # The fault line carries what a log reader needs to tell a stuck head from a late one: the time since the submit and the
 # latch counters. A line that names only the head cannot say whether the 100 ms limit was reached.
 helper = source[source.index('void NVRMNVDAFramebuffer::flipFaultLog'):]

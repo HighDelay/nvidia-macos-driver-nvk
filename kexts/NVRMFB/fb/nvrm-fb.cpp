@@ -3110,6 +3110,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     OSIncrementAtomic((volatile SInt32 *)&gFlipLatchWaits);
     const uint64_t latch0 = mach_absolute_time();
     if (waitFlipDone(flipWaitUs())) {
+        fLostFlips = 0;
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - latch0, &ns);
         const int us = (int)(ns / 1000);
         if (us > gFlipLatchMaxUs) gFlipLatchMaxUs = us;
@@ -3127,6 +3128,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
               fHead, (unsigned long long)flipWaitUs(), fLatchLateLogs);
     for (;;) {
         if (waitFlipDone(flipWaitUs())) {
+            fLostFlips = 0;
             // a late flip is reported with the whole wait it took, not the period it first missed
             uint64_t late = 0; absolutetime_to_nanoseconds(mach_absolute_time() - latch0, &late);
             if (frame && presentStatsNote(fHead, flipWaitUs(), true, true, false, (uint32_t)(late / 1000))) PRESENT_STATS_LOG();
@@ -3135,7 +3137,11 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - submit0, &ns);
         if (ns / 1000 >= kFlipStuckUs) break;
     }
-    if (!waitForLatch && !surround) return lostFlipRecoverable("submitted completion unavailable") ? NV_TRUE : NV_FALSE;
+    if (!waitForLatch && !surround) {
+        if (!lostFlipRecoverable("submitted completion unavailable")) return NV_FALSE;
+        fSubmissionSeen = false;
+        return NV_TRUE;
+    }
     flipFaultLog("submitted completion unavailable");
     fSubmissionFaulted = true; return NV_FALSE;
 }
